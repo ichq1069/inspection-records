@@ -756,6 +756,10 @@ class FillPage:
             self.todos_hint.configure(text="共 %d 条待办" % len(self.todos))
         except Exception:
             pass
+        try:
+            self._refresh_cloud_hint()
+        except Exception:
+            pass
 
     def _current_todo(self):
         tree = self.trees.get("todos")
@@ -1282,7 +1286,7 @@ class FillPage:
             cs = {}
         try:
             if not cs.get("configured"):
-                self.lbl_cloud.configure(text="云端：未设置（设置后可把表单 JSON 推送到 GitHub 仓库，队员端离线也可从仓库拉取）")
+                self.lbl_cloud.configure(text="云端：未设置（设置后可把表单、待办通知与公告推送到 GitHub 仓库，队员端离线也可从仓库拉取）")
             else:
                 last = cs.get("last_push") or {}
                 tail = " · 尚未推送"
@@ -1291,7 +1295,22 @@ class FillPage:
                     if last.get("commit"):
                         tail += " (%s)" % str(last.get("commit"))[:7]
                 tok_note = " · 已存令牌" if cs.get("has_token") else " · 未存令牌"
-                self.lbl_cloud.configure(text="云端：%s · %s/%s%s%s" % (cs.get("repo"), cs.get("branch"), cs.get("path"), tok_note, tail))
+                pending = []
+                if last.get("time"):
+                    try:
+                        _cur_todos = len(fill_store.export_cloud_todos())
+                        _last_todos = last.get("todos")
+                        if _last_todos is None or int(_last_todos) != _cur_todos:
+                            pending.append("待办通知")
+                    except Exception:
+                        pass
+                    try:
+                        if str(cs.get("notice_updated_at") or "") != str(last.get("notice_updated_at") or ""):
+                            pending.append("云端公告")
+                    except Exception:
+                        pass
+                pend_txt = (" · 待推送更新：" + "、".join(pending)) if pending else ""
+                self.lbl_cloud.configure(text="云端：%s · %s/%s%s%s%s" % (cs.get("repo"), cs.get("branch"), cs.get("path"), tok_note, tail, pend_txt))
         except Exception:
             pass
         try:
@@ -1313,7 +1332,7 @@ class FillPage:
         top.resizable(False, False)
         wrap = tk.Frame(top, bg=panel)
         wrap.pack(padx=18, pady=14, fill="both", expand=True)
-        tk.Label(wrap, text="把已发布表单与单位库打包为 bundle.json 推送到 GitHub 仓库，队员端在「导入表单 → 从链接拉取」即可拉取（离线可用，无需同一局域网）。",
+        tk.Label(wrap, text="把已发布表单、单位库、启用中的待办通知与云端公告打包为 bundle.json 推送到 GitHub 仓库；队员端在外网自动检查云端更新即可拉取（离线可用，无需同一局域网）。",
                  bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w", justify="left", wraplength=470).pack(anchor="w")
         tk.Label(wrap, text="公开仓库用 raw 链接免令牌拉取；私有仓库需要只读令牌。推送需要令牌具备该仓库 Contents 读写权限（fine-grained PAT: Contents Read and write）。令牌只保存在本机主程序数据库，不会下发给队员端。",
                  bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(4, 10))
@@ -1362,12 +1381,24 @@ class FillPage:
             except Exception as e:
                 T.show_warning(top, "无法保存", str(e))
                 return
+            _do_push = False
+            try:
+                if res.get("configured") and not T.SILENT:
+                    _do_push = T.ask_confirm(self.app.root, "推送到 GitHub",
+                                             "云端设置已保存。是否立即把已发布表单、待办通知与云端公告推送到 GitHub？\n\n仓库：%s · %s/%s" % (res.get("repo"), res.get("branch"), res.get("path")))
+            except Exception:
+                _do_push = False
             top.destroy()
             try:
                 self._refresh_cloud_hint()
             except Exception:
                 pass
             T.toast(self.app.root, "已保存云端设置：%s · %s" % (res.get("repo"), res.get("path")), "success")
+            if _do_push:
+                try:
+                    self.on_push_cloud(_skip_confirm=True)
+                except Exception:
+                    pass
 
         T.button(btns, "取消", top.destroy, small=True).pack(side="right")
         T.button(btns, "保存设置", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
@@ -1381,7 +1412,7 @@ class FillPage:
             pass
         top.grab_set()
 
-    def on_push_cloud(self):
+    def on_push_cloud(self, _skip_confirm=False):
         if self._cloud_pushing:
             return
         try:
@@ -1393,8 +1424,8 @@ class FillPage:
             T.show_warning(self.app.root, "提示", "请先点「云端设置…」填写 GitHub 仓库并保存。")
             self.on_cloud_settings()
             return
-        if not T.ask_confirm(self.app.root, "推送到云端",
-                             "把当前已发布表单、单位库快照与云端公告推送到：\n%s · %s/%s\n\n将新建或覆盖云端 bundle.json（需要令牌具备 Contents 读写权限）。\n确定推送吗？" % (cs.get("repo"), cs.get("branch"), cs.get("path"))):
+        if not _skip_confirm and not T.ask_confirm(self.app.root, "推送到云端",
+                             "把当前已发布表单、单位库快照、待办通知与云端公告推送到：\n%s · %s/%s\n\n将新建或覆盖云端 bundle.json（需要令牌具备 Contents 读写权限）。\n确定推送吗？" % (cs.get("repo"), cs.get("branch"), cs.get("path"))):
             return
         self._cloud_pushing = True
         self._cloud_push_result = None
@@ -1429,7 +1460,7 @@ class FillPage:
         if r.get("ok"):
             res = r.get("res") or {}
             try:
-                T.toast(self.app.root, "已推送到云端：%s/%s（%s 个表单，commit %s）" % (res.get("repo"), res.get("path"), res.get("forms"), str(res.get("commit") or "")[:7]), "success")
+                T.toast(self.app.root, "已推送到云端：%s/%s（%s 个表单、%s 条待办，commit %s）" % (res.get("repo"), res.get("path"), res.get("forms"), res.get("todos", 0), str(res.get("commit") or "")[:7]), "success")
             except Exception:
                 pass
             try:
@@ -1441,8 +1472,8 @@ class FillPage:
             try:
                 tk_messagebox.showinfo(
                     "推送成功",
-                    "已推送到云端：%s · %s/%s\n\n表单：%s 个    单位：%s 个    大小：%.1f KB\ncommit：%s\n\n拉取地址（公开仓库，已复制到剪贴板）：\n%s\n\n私有仓库拉取需填写只读令牌；队员端在「导入表单 → 从链接拉取」粘贴即可。"
-                    % (res.get("repo"), res.get("branch"), res.get("path"), res.get("forms"), res.get("units"),
+                    "已推送到云端：%s · %s/%s\n\n表单：%s 个    单位：%s 个    待办通知：%s 条    大小：%.1f KB\ncommit：%s\n\n拉取地址（公开仓库，已复制到剪贴板）：\n%s\n\n私有仓库拉取需填写只读令牌；队员端在外网会自动检查云端更新，也可在「导入表单 → 从链接拉取」粘贴。"
+                    % (res.get("repo"), res.get("branch"), res.get("path"), res.get("forms"), res.get("units"), res.get("todos", 0),
                        float(res.get("size") or 0) / 1024.0, str(res.get("commit") or "")[:7], res.get("raw_url") or ""),
                     parent=self.app.root)
             except Exception:

@@ -352,7 +352,7 @@
     var cRow = h('div', 'switch-row');
     var cInfo = h('div', 'switch-info');
     cInfo.appendChild(h('div', 'set-label', '自动检查云端表单与通知'));
-    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）；若 raw.githubusercontent.com 无法访问会自动改走 GitHub API（约 3 分钟/次）：有更新自动拉取新表单；管理员推送的表单 / 云端公告会弹窗、写入消息并发送系统通知。'));
+    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）；若 raw.githubusercontent.com 无法访问会自动改走 GitHub API（约 3 分钟/次）：有更新自动拉取新表单、待办通知与云端公告；新表单 / 待办 / 公告会弹窗、写入消息并发送系统通知。'));
     cRow.appendChild(cInfo);
     var cLabel = h('label', 'switch');
     var cInput = h('input');
@@ -419,7 +419,7 @@
         ui.toast('云端检查失败：' + ((res && res.error) || '未知错误'), 'err');
       } else if (res.changed) {
         var ap = res.applied || {};
-        ui.toast('云端已更新：表单 ' + ((ap.imported || []).length) + ' 个' + (ap.announcement ? '，含管理员通知' : ''), 'ok');
+        ui.toast('云端已更新：表单 ' + ((ap.imported || []).length) + ' 个' + (ap.todos ? ('，待办 ' + ap.todos + ' 条') : '') + (ap.announcement ? '，含管理员通知' : ''), 'ok');
       } else {
         ui.toast('云端已是最新，没有新内容', 'ok');
       }

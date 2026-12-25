@@ -1003,8 +1003,24 @@ def _gh_api(url, method="GET", body=None, token="", allow_404=False):
         raise ValueError("连接 GitHub 失败：%s" % e)
 
 
+def export_cloud_todos():
+    """供云端 bundle 分发的待办通知：仅启用的待办（不含完成回执；指定队员用 member_ids 过滤）。"""
+    with db.connect() as c:
+        rows = c.execute("SELECT * FROM fill_todos WHERE enabled=1 ORDER BY id").fetchall()
+    out = []
+    for r in rows:
+        try:
+            ids = [int(x) for x in json.loads(r["member_ids"] or "[]")]
+        except Exception:
+            ids = []
+        out.append({"id": int(r["id"]), "title": r["title"] or "", "content": r["content"] or "",
+                    "due_at": r["due_at"] or "", "member_ids": ids, "all_members": len(ids) == 0,
+                    "updated_at": r["updated_at"] or ""})
+    return out
+
+
 def push_bundle_to_cloud():
-    """把当前全部已发布表单 + 单位库快照推送到 GitHub 仓库（Contents API 新建或更新文件）。"""
+    """把当前全部已发布表单 + 单位库快照 + 云端公告 + 启用中的待办通知推送到 GitHub 仓库（Contents API 新建或更新文件）。"""
     raw = _load_cloud_raw()
     repo, branch, directory, filename = _clean_cloud_cfg(
         raw.get("repo"), raw.get("branch"), raw.get("dir", "fill-forms"), raw.get("file", "bundle.json"))
@@ -1015,6 +1031,7 @@ def push_bundle_to_cloud():
         raise ValueError("当前没有已发布的表单，请先发布至少一个表单再推送到云端")
     bundle["announcement"] = {"text": str(raw.get("notice_text") or "").strip(),
                               "updated_at": str(raw.get("notice_updated_at") or "")}
+    bundle["todos"] = export_cloud_todos()
     text = json.dumps(bundle, ensure_ascii=False, indent=1)
     raw_bytes = text.encode("utf-8")
     if len(raw_bytes) > 5 * 1024 * 1024:
@@ -1037,12 +1054,14 @@ def push_bundle_to_cloud():
     html_url = str((resp.get("content") or {}).get("html_url") or "")
     last = {"time": iso_now(), "commit": commit[:40], "html_url": html_url,
             "raw_url": urls["raw_url"], "api_url": urls["api_url"],
-            "forms": len(bundle["forms"]), "units": len(bundle["units"]), "size": len(raw_bytes)}
+            "forms": len(bundle["forms"]), "units": len(bundle["units"]),
+            "todos": len(bundle["todos"]), "notice_updated_at": bundle["announcement"]["updated_at"],
+            "size": len(raw_bytes)}
     db.set_meta(CLOUD_LAST_KEY, json.dumps(last, ensure_ascii=False))
     return {"ok": True, "repo": repo, "branch": branch, "path": urls["path"],
             "raw_url": urls["raw_url"], "api_url": urls["api_url"], "html_url": html_url,
             "commit": commit[:40], "forms": len(bundle["forms"]), "units": len(bundle["units"]),
-            "size": len(raw_bytes), "created": sha is None}
+            "todos": len(bundle["todos"]), "size": len(raw_bytes), "created": sha is None}
 
 
 # ---------------------------------------------------------------------------

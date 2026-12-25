@@ -2493,6 +2493,8 @@ def run_selftest(outfile, app_cls=None):
             _cs_a4 = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json",
                                             token=None, notice_text="自检云端公告二_%d" % _fts)
             assert _cs_a4.get("notice_updated_at") == _cs_a3.get("notice_updated_at"), "fill cloud notice same text keeps time"
+            _cloud_todo = _fs.create_todo("自检云端待办_%d" % _fts, "云端通知内容", "2099-12-31", [], True)
+            _cloud_todo_off = _fs.create_todo("自检云端停用待办_%d" % _fts, "不应推送", "", [], False)
             _gh_seen = {}
             _gh_orig = _fs._gh_api
             def _gh_fake(url, method="GET", body=None, token="", allow_404=False):
@@ -2514,6 +2516,12 @@ def run_selftest(outfile, app_cls=None):
             _pform = next((x for x in (_pushed_bundle.get("forms") or []) if x.get("id") == _fpub["form_id"]), None)
             assert _pform is not None and _pform.get("notify_members") is True, "fill bundle form notify_members: %s" % _pform
             assert all(set([k for k in (u or {}).keys() if k not in ("id", "name")]) == set() for u in (_pushed_bundle.get("units") or [])), "fill bundle units minimal"
+            _ptodos = _pushed_bundle.get("todos") or []
+            assert any(t.get("id") == _cloud_todo["id"] and t.get("title", "").startswith("自检云端待办") and t.get("content") == "云端通知内容" and t.get("all_members") is True and t.get("updated_at") for t in _ptodos), "fill bundle cloud todos: %s" % _ptodos
+            assert not any(t.get("id") == _cloud_todo_off["id"] for t in _ptodos), "fill bundle excludes disabled todo"
+            assert _push_res.get("todos") == len(_ptodos) and (_fs.get_cloud_settings().get("last_push") or {}).get("todos") == len(_ptodos), "fill cloud push todos meta: %s" % (_fs.get_cloud_settings().get("last_push") or {})
+            _fs.delete_todo(_cloud_todo["id"])
+            _fs.delete_todo(_cloud_todo_off["id"])
             result["checks"].append("fill_cloud_announcement_push")
 
             # APK 更新地址：云端绝对链接（.apk 直链 / 发布页）、本地缺失回退、局域网默认
@@ -2794,7 +2802,7 @@ def run_selftest(outfile, app_cls=None):
                 pass
             try:
                 with db.connect() as _tc:
-                    for _tdel in _tc.execute("SELECT id FROM fill_todos WHERE title LIKE '自检待办%'").fetchall():
+                    for _tdel in _tc.execute("SELECT id FROM fill_todos WHERE title LIKE '自检待办%' OR title LIKE '自检云端%'").fetchall():
                         _tc.execute("DELETE FROM fill_todo_receipts WHERE todo_id=?", (_tdel["id"],))
                         _tc.execute("DELETE FROM fill_todos WHERE id=?", (_tdel["id"],))
             except Exception:

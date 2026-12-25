@@ -121,6 +121,35 @@
     };
   }
 
+  function normalizeBundleTodos(arr) {
+    var out = [];
+    if (!Array.isArray(arr)) return out;
+    for (var i = 0; i < arr.length; i++) {
+      var t = arr[i];
+      if (!t || typeof t !== 'object') continue;
+      var id = Math.floor(Number(t.id));
+      if (!isFinite(id) || id <= 0) continue;
+      var ids = [];
+      if (Array.isArray(t.member_ids)) {
+        for (var j = 0; j < t.member_ids.length; j++) {
+          var m = Math.floor(Number(t.member_ids[j]));
+          if (isFinite(m) && m > 0 && ids.indexOf(m) < 0) ids.push(m);
+        }
+      }
+      var allM = (t.all_members === undefined || t.all_members === null) ? (ids.length === 0) : truthy(t.all_members);
+      out.push({
+        id: id,
+        title: util.trim(str(t.title)) || '待办事项',
+        content: str(t.content),
+        due_at: str(t.due_at),
+        member_ids: ids,
+        all_members: allM,
+        updated_at: str(t.updated_at)
+      });
+    }
+    return out;
+  }
+
   function normalizeForm(f, seed) {
     var version = Math.floor(Number(f.version));
     if (!isFinite(version) || version < 1) version = 1;
@@ -211,7 +240,8 @@
             updated_at: str(parsed.announcement.updated_at)
           } : null,
           plans: bPlans,
-          units: normalizeUnits(parsed.units)
+          units: normalizeUnits(parsed.units),
+          todos: Array.isArray(parsed.todos) ? normalizeBundleTodos(parsed.todos) : null
         }
       };
     }

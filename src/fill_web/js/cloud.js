@@ -134,7 +134,9 @@
     }).sort().join('|');
     var ann = (bundle.announcement && typeof bundle.announcement === 'object')
       ? (String(bundle.announcement.updated_at || '') + '|' + String(bundle.announcement.text || '')) : '';
-    return 'v2|' + String(bundle.exported_at || '') + '|' + forms + '|u' + ((bundle.units || []).length) + '|' + ann;
+    var todos = Array.isArray(bundle.todos) ? bundle.todos : null;
+    var todoSig = todos ? todos.map(function (t) { return String(t.id) + '@' + String(t.updated_at || ''); }).sort().join('|') : 'none';
+    return 'v3|' + String(bundle.exported_at || '') + '|' + forms + '|u' + ((bundle.units || []).length) + '|' + ann + '|t' + todoSig;
   }
 
   async function applyBundle(bundle) {
@@ -177,6 +179,72 @@
       /* 清空局域网表单签名：回到队站局域网后心跳会触发一次同步，与主程序表单状态对齐 */
       try { await store.kvSet('forms_ver', ''); } catch (eFv) { /* 忽略 */ }
     }
+    /* 云端待办通知：按队员身份过滤（全部 / 指定队员），保留本机已完成的 done 状态，并提醒新待办 / 更新 */
+    var todoCount = 0;
+    var todoNoticeCount = 0;
+    if (Array.isArray(bundle.todos)) {
+      var ident = null;
+      try { ident = store.pairedIdentity() || store.currentIdentity(); } catch (eId) { ident = null; }
+      var mid = (ident && ident.member && ident.member.id !== null && ident.member.id !== undefined) ? String(ident.member.id) : '';
+      var localTodos = [];
+      try { localTodos = (await store.kvGet('todos', [])) || []; } catch (eT0) { localTodos = []; }
+      if (!Array.isArray(localTodos)) localTodos = [];
+      var localById = {};
+      for (var lt = 0; lt < localTodos.length; lt++) {
+        if (localTodos[lt] && localTodos[lt].id !== null && localTodos[lt].id !== undefined) localById[String(localTodos[lt].id)] = localTodos[lt];
+      }
+      var mergedTodos = [];
+      for (var ti = 0; ti < bundle.todos.length; ti++) {
+        var bt = bundle.todos[ti];
+        if (!bt || bt.id === null || bt.id === undefined) continue;
+        var bIds = Array.isArray(bt.member_ids) ? bt.member_ids : [];
+        var allM = (bt.all_members === undefined || bt.all_members === null) ? (bIds.length === 0) : !!bt.all_members;
+        if (!allM) {
+          if (!mid) continue;
+          var hitM = false;
+          for (var bi = 0; bi < bIds.length; bi++) {
+            if (String(bIds[bi]) === mid) { hitM = true; break; }
+          }
+          if (!hitM) continue;
+        }
+        var prev = localById[String(bt.id)] || null;
+        var rec = {
+          id: bt.id,
+          title: bt.title || '待办事项',
+          content: bt.content || '',
+          due_at: bt.due_at || '',
+          member_ids: bIds,
+          all_members: allM,
+          enabled: true,
+          created_at: (prev && prev.created_at) || bt.updated_at || now,
+          updated_at: bt.updated_at || '',
+          done: !!(prev && prev.done),
+          done_at: (prev && prev.done_at) || ''
+        };
+        mergedTodos.push(rec);
+        var same = prev && String(prev.updated_at || '') === String(bt.updated_at || '') && String(prev.title || '') === String(rec.title) && String(prev.content || '') === String(rec.content) && String(prev.due_at || '') === String(rec.due_at);
+        if (!same) {
+          todoNoticeCount++;
+          notices.push({
+            type: 'todo',
+            key: 'cloudtodo:' + bt.id + ':' + (bt.updated_at || ''),
+            title: (prev ? '待办已更新：' : '新待办：') + rec.title,
+            body: (rec.content || '') + (rec.due_at ? ((rec.content ? '\n' : '') + '截止日期：' + rec.due_at) : ''),
+            todo_id: bt.id,
+            created_at: bt.updated_at || now
+          });
+        }
+      }
+      try {
+        var beforeSig = localTodos.map(function (t) { return String(t && t.id) + '@' + String((t && t.updated_at) || '') + '@' + (t && t.done ? 1 : 0); }).sort().join('|');
+        var afterSig = mergedTodos.map(function (t) { return String(t.id) + '@' + String(t.updated_at || '') + '@' + (t.done ? 1 : 0); }).sort().join('|');
+        if (beforeSig !== afterSig) {
+          await store.kvSet('todos', mergedTodos);
+          try { MF.bus.emit('todos', mergedTodos); } catch (eTb) { /* 忽略 */ }
+        }
+      } catch (eTs) { /* 忽略 */ }
+      todoCount = mergedTodos.length;
+    }
     var annNotice = false;
     var ann = (bundle.announcement && typeof bundle.announcement === 'object') ? bundle.announcement : null;
     var annText = ann ? String(ann.text || '').trim() : '';
@@ -200,7 +268,7 @@
     if (notices.length && MF.notices) {
       try { await MF.notices.notify(notices, { popup: true, system: true }); } catch (eN) { /* 忽略 */ }
     }
-    return { imported: imported, latest: latest, units: unitCount, announcement: annNotice, notices: notices.length };
+    return { imported: imported, latest: latest, units: unitCount, todos: todoCount, todo_notices: todoNoticeCount, announcement: annNotice, notices: notices.length };
   }
 
   async function check(manual) {
@@ -240,6 +308,7 @@
       meta.error = '';
       meta.url = cfg.url;
       meta.forms_imported = applied.imported.length;
+      meta.todos = applied.todos || 0;
       meta.last_changed_at = now;
       try { await store.kvSet('cloud_meta', meta); } catch (eM3) { /* 忽略 */ }
       try { MF.bus.emit('cloud:update', applied); } catch (eB) { /* 忽略 */ }
