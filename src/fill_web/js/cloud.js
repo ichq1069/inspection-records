@@ -119,6 +119,7 @@
         address: u.address ? String(u.address) : (old.address || ''),
         contact: u.contact ? String(u.contact) : (old.contact || ''),
         phone: u.phone ? String(u.phone) : (old.phone || ''),
+        license_code: (u.license_code !== undefined && u.license_code !== null && String(u.license_code)) ? String(u.license_code) : (old.license_code || ''),
         updated_at: u.updated_at || old.updated_at || ''
       });
     }

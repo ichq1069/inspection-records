@@ -5,9 +5,16 @@ import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -16,7 +23,9 @@ import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.util.Base64;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -32,14 +41,29 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
+import com.google.android.gms.tasks.OnFailureListener;
+import com.google.android.gms.tasks.OnSuccessListener;
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.Text;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.TextRecognizer;
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
+
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -70,6 +94,9 @@ public class MainActivity extends Activity {
     private int notifSeq = 0;
     private ConnectivityManager connMgr;
     private ConnectivityManager.NetworkCallback netCallback;
+    private TextRecognizer ocrRecognizer;
+    private volatile String pendingShareName = "";
+    private volatile String pendingShareText = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -192,9 +219,11 @@ public class MainActivity extends Activity {
         });
 
         setContentView(webView);
+        handleShareIntent(getIntent());
         if (savedInstanceState != null) {
             try {
                 if (webView.restoreState(savedInstanceState) != null) {
+                    emitShareEvent();
                     return;
                 }
             } catch (Exception ignored) {
@@ -279,6 +308,227 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 从其他应用分享 / 打开文件（营业执照、JSON 表单等）：读取 URI 或文本，待页面通过 consumeSharedJson 取走 */
+    private void handleShareIntent(Intent intent) {
+        if (intent == null) {
+            return;
+        }
+        try {
+            String action = intent.getAction();
+            if (Intent.ACTION_VIEW.equals(action)) {
+                Uri uri = intent.getData();
+                if (uri != null) {
+                    loadSharedUri(uri);
+                }
+            } else if (Intent.ACTION_SEND.equals(action)) {
+                Uri stream = null;
+                try {
+                    stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                } catch (Exception ignored) {
+                }
+                if (stream == null) {
+                    try {
+                        ClipData clip = intent.getClipData();
+                        if (clip != null && clip.getItemCount() > 0) {
+                            stream = clip.getItemAt(0).getUri();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (stream != null) {
+                    loadSharedUri(stream);
+                } else {
+                    String txt = intent.getStringExtra(Intent.EXTRA_TEXT);
+                    if (txt != null) {
+                        String t = txt.trim();
+                        if ((t.startsWith("{") || t.startsWith("[")) && t.length() <= 3 * 1024 * 1024) {
+                            pendingShareName = "分享的文本.json";
+                            pendingShareText = t;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void loadSharedUri(Uri uri) {
+        try {
+            String name = "分享的文件.json";
+            try {
+                ContentResolver cr = getContentResolver();
+                Cursor cur = cr.query(uri, null, null, null, null);
+                if (cur != null) {
+                    try {
+                        if (cur.moveToFirst()) {
+                            int idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                            if (idx >= 0) {
+                                String dn = cur.getString(idx);
+                                if (dn != null && !dn.trim().isEmpty()) {
+                                    name = dn.trim();
+                                }
+                            }
+                        }
+                    } finally {
+                        try {
+                            cur.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (name == null || name.trim().isEmpty()) {
+                String lp = uri.getLastPathSegment();
+                if (lp != null && !lp.trim().isEmpty()) {
+                    name = lp.trim();
+                }
+            }
+            byte[] data = readStreamLimited(uri, 3 * 1024 * 1024);
+            if (data == null || data.length == 0) {
+                return;
+            }
+            String text = decodeShareBytes(data);
+            if (text == null || text.trim().isEmpty()) {
+                return;
+            }
+            pendingShareName = name;
+            pendingShareText = text;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private byte[] readStreamLimited(Uri uri, int maxBytes) {
+        InputStream in = null;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) {
+                return null;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) {
+                    return null;
+                }
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private String decodeShareBytes(byte[] data) {
+        int off = 0;
+        if (data.length >= 3 && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
+            off = 3;
+        }
+        try {
+            CharsetDecoder dec = StandardCharsets.UTF_8.newDecoder();
+            dec.onMalformedInput(CodingErrorAction.REPORT);
+            dec.onUnmappableCharacter(CodingErrorAction.REPORT);
+            return dec.decode(ByteBuffer.wrap(data, off, data.length - off)).toString();
+        } catch (Exception e) {
+            try {
+                return new String(data, off, data.length - off, Charset.forName("GB18030"));
+            } catch (Exception e2) {
+                return new String(data, StandardCharsets.UTF_8);
+            }
+        }
+    }
+
+    private void emitShareEvent() {
+        try {
+            if (webView == null || pendingShareText == null || pendingShareText.isEmpty()) {
+                return;
+            }
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (webView != null) {
+                            webView.evaluateJavascript("window.XFShareEvent && window.XFShareEvent();", null);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    private synchronized TextRecognizer getOcrRecognizer() {
+        if (ocrRecognizer == null) {
+            ocrRecognizer = TextRecognition.getClient(new ChineseTextRecognizerOptions.Builder().build());
+        }
+        return ocrRecognizer;
+    }
+
+    private Bitmap fixImageOrientation(byte[] bytes, Bitmap bmp) {
+        try {
+            ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+            int ori = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            int deg = 0;
+            if (ori == ExifInterface.ORIENTATION_ROTATE_90) {
+                deg = 90;
+            } else if (ori == ExifInterface.ORIENTATION_ROTATE_180) {
+                deg = 180;
+            } else if (ori == ExifInterface.ORIENTATION_ROTATE_270) {
+                deg = 270;
+            }
+            if (deg == 0) {
+                return bmp;
+            }
+            Matrix m = new Matrix();
+            m.postRotate(deg);
+            Bitmap out = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+            if (out != bmp) {
+                try {
+                    bmp.recycle();
+                } catch (Exception ignored) {
+                }
+            }
+            return out;
+        } catch (Exception e) {
+            return bmp;
+        }
+    }
+
+    /** OCR 识别结果回调页面：window.XFOcrEvent({id, ok, text, error}) */
+    private void emitOcrEvent(final String reqId, final boolean ok, final String text, final String error) {
+        try {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (webView == null) {
+                            return;
+                        }
+                        JSONObject o = new JSONObject();
+                        o.put("id", reqId == null ? "" : reqId);
+                        o.put("ok", ok);
+                        o.put("text", text == null ? "" : text);
+                        o.put("error", error == null ? "" : error);
+                        webView.evaluateJavascript("window.XFOcrEvent && window.XFOcrEvent(" + o.toString() + ");", null);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
     private boolean acceptsImage(WebChromeClient.FileChooserParams params) {
         try {
             String[] types = params.getAcceptTypes();
@@ -337,6 +587,97 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public boolean isNetworkOnline() {
             return isNetworkOnlineNative();
+        }
+
+        /** 页面启动 / 回到前台时取走通过分享 / 打开方式传入的 JSON 文件（JSON 字符串 {"name","text"}；无则返回空串） */
+        @JavascriptInterface
+        public String consumeSharedJson() {
+            String text = pendingShareText;
+            if (text == null || text.isEmpty()) {
+                return "";
+            }
+            String name = pendingShareName == null ? "" : pendingShareName;
+            pendingShareText = "";
+            pendingShareName = "";
+            try {
+                JSONObject o = new JSONObject();
+                o.put("name", name);
+                o.put("text", text);
+                return o.toString();
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        /** 离线 OCR 识别营业执照图片（dataURL base64）；结果通过 window.XFOcrEvent 回调页面 */
+        @JavascriptInterface
+        public void ocrImageBase64(final String rawData, final String reqId) {
+            final String rid = reqId == null ? "" : reqId;
+            final String raw = rawData == null ? "" : rawData;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    final TextRecognizer rec;
+                    try {
+                        rec = getOcrRecognizer();
+                    } catch (Exception e) {
+                        emitOcrEvent(rid, false, "", "初始化文字识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                        return;
+                    }
+                    new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                String b64 = raw;
+                                int comma = b64.indexOf(',');
+                                if (b64.startsWith("data:") && comma >= 0) {
+                                    b64 = b64.substring(comma + 1);
+                                }
+                                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                                if (bytes == null || bytes.length == 0) {
+                                    emitOcrEvent(rid, false, "", "图片数据为空");
+                                    return;
+                                }
+                                if (bytes.length > 12 * 1024 * 1024) {
+                                    emitOcrEvent(rid, false, "", "图片过大（超过 12MB）");
+                                    return;
+                                }
+                                BitmapFactory.Options probe = new BitmapFactory.Options();
+                                probe.inJustDecodeBounds = true;
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, probe);
+                                int maxSide = Math.max(probe.outWidth, probe.outHeight);
+                                int sample = 1;
+                                while (maxSide > 0 && (maxSide / sample) > 2400) {
+                                    sample *= 2;
+                                }
+                                BitmapFactory.Options opts = new BitmapFactory.Options();
+                                opts.inSampleSize = sample;
+                                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                                if (bmp == null) {
+                                    emitOcrEvent(rid, false, "", "无法解析图片，请确认选择了有效的图片文件");
+                                    return;
+                                }
+                                bmp = fixImageOrientation(bytes, bmp);
+                                InputImage image = InputImage.fromBitmap(bmp, 0);
+                                rec.process(image).addOnSuccessListener(new OnSuccessListener<Text>() {
+                                    @Override
+                                    public void onSuccess(Text text) {
+                                        String all = text == null ? "" : text.getText();
+                                        emitOcrEvent(rid, true, all == null ? "" : all, "");
+                                    }
+                                }).addOnFailureListener(new OnFailureListener() {
+                                    @Override
+                                    public void onFailure(Exception e) {
+                                        emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                                    }
+                                });
+                            } catch (Exception e) {
+                                emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                            }
+                        }
+                    }).start();
+                }
+            });
         }
 
         /** 发送 Android 系统通知（待办事项 / 记录退回 / 到期提醒）；Android 13+ 首次会请求通知权限 */
@@ -749,10 +1090,29 @@ public class MainActivity extends Activity {
             emitNetEvent(isNetworkOnlineNative());
         } catch (Exception ignored) {
         }
+        emitShareEvent();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        try {
+            setIntent(intent);
+        } catch (Exception ignored) {
+        }
+        handleShareIntent(intent);
+        emitShareEvent();
     }
 
     @Override
     protected void onDestroy() {
+        try {
+            if (ocrRecognizer != null) {
+                ocrRecognizer.close();
+            }
+        } catch (Exception ignored) {
+        }
+        ocrRecognizer = null;
         try {
             if (connMgr != null && netCallback != null) {
                 connMgr.unregisterNetworkCallback(netCallback);

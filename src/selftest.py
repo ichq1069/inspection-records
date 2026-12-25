@@ -3129,6 +3129,236 @@ def run_selftest(outfile, app_cls=None):
             assert hasattr(_dpage, "btn_quota") and hasattr(_dpage, "quota_label"), "design quota ui"
             assert "单位配额" in str(_dpage.btn_quota.cget("text")) and "每单位限填" in str(_dpage.quota_label.cget("text")), "design quota label: %s" % _dpage.quota_label.cget("text")
             result["checks"].append("fill_design_quota_ui")
+
+            # v2.2.14：配额已满强制推送 + 管理员合并 / 删除 + 队员端新增单位同步 + 营业执照代码
+            _qc_suf = int(time.time() * 1000)
+            _qc_unit = "自检冲突单位_%d" % _qc_suf
+            _qc_lic = "91320100MA1SELF001"
+            _qc_u0 = db.create_unit(_qc_unit, "联系人甲", "13800000001", "冲突路1号", "自检", tags=["重点"], license_code=_qc_lic)
+            unit_ids_cleanup.append(_qc_u0["id"])
+            assert db.get_unit_by_name(_qc_unit)["license_code"] == _qc_lic, "unit license_code"
+            assert any(u["id"] == _qc_u0["id"] for u in db.list_units(_qc_lic)), "unit search by license_code"
+            _qc_tpl = db.create_template("自检配额冲突_%d" % _qc_suf, "自检", [
+                {"id": "f_qcu", "label": "受检单位", "type": "unit", "required": True},
+                {"id": "f_qca", "label": "检查情况", "type": "text"},
+                {"id": "f_qcb", "label": "备注", "type": "text"},
+            ])
+            cleanup_template_ids.append(_qc_tpl["id"])
+            _qc_pub = _fs.publish_form(_qc_tpl["id"])
+            _fs.update_form_settings(_qc_tpl["id"], assign_all=True, member_ids=[], quota_per_member=0, auto_sync=True,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[_qc_unit],
+                                     unit_field_id="f_qcu")
+            _qc_chk0 = _fs.check_forms({}, _fs.units_hash(), member={"id": _f_mid, "name": "自检"})
+            _qc_form = next((f for f in _qc_chk0["forms"] if f["id"] == _qc_pub["form_id"]), None)
+            assert _qc_form is not None and (_qc_form.get("unit_quota") or {}).get("enabled") is True, "quota conflict form snapshot: %s" % (_qc_form or {})
+            _qc_fver = int(_qc_form["version"])
+            _qc_prev = db.create_record(_qc_tpl["id"], {
+                "f_qcu": {"name": _qc_unit, "address": "", "contact": "", "phone": ""},
+                "f_qca": "前期A", "f_qcb": "前期B"})
+            created_ids.append(_qc_prev["id"])
+
+            def _qc_rec(uid, a, b, force=False):
+                r = {"record_uid": uid, "form_id": _qc_pub["form_id"], "form_version": _qc_fver,
+                     "filled_at": "2026-12-26T06:00:00+08:00",
+                     "data": {"f_qcu": {"name": _qc_unit, "address": "", "contact": "", "phone": ""}, "f_qca": a, "f_qcb": b}}
+                if force:
+                    r["force_quota"] = True
+                return r
+
+            _qc_member = {"id": _f_mid, "name": "自检队员"}
+            _qc_uid_nf = "qc-no-force-%d" % _qc_suf
+            _qc_r0 = _fs.receive_record(_qc_member, _qc_rec(_qc_uid_nf, "拒收A", "拒收B"))
+            assert _qc_r0.get("status") == "rejected" and _qc_r0.get("code") == "UNIT_QUOTA_EXCEEDED", "quota full without force still rejected: %s" % _qc_r0
+            _qc_u1 = "qc-force-1-%d" % _qc_suf
+            _qc_r1 = _fs.receive_record(_qc_member, _qc_rec(_qc_u1, "新A1", "新B1", force=True))
+            assert _qc_r1.get("status") == "accepted" and _qc_r1.get("quota_conflict") is True and _qc_r1.get("pending") is True and _qc_r1.get("record_id"), "force quota accepted: %s" % _qc_r1
+            _qc_rid1 = int(_qc_r1["record_id"])
+            assert db.unit_quota_usage_count(_qc_tpl["id"], "f_qcu", _qc_unit, form_id=_qc_pub["form_id"]) == 1, "conflict pending should not count quota"
+            _qc_sub1 = _fs.get_submission(_qc_u1)
+            assert _qc_sub1["status"] == "accepted" and int(_qc_sub1["conflict"]) == 1 and _qc_sub1.get("unit_name") == _qc_unit, "conflict submission row: %s" % _qc_sub1
+            _qc_m1 = next((x for x in _fs.my_submissions(_f_mid) if x.get("record_uid") == _qc_u1), None)
+            assert _qc_m1 is not None and int(_qc_m1.get("conflict") or 0) == 1 and _qc_m1.get("quota_conflict") is True and _qc_m1.get("record_deleted") is False, "my submissions conflict flags: %s" % _qc_m1
+            _qc_ctx = _fs.get_quota_conflict_context(_qc_u1)
+            assert _qc_ctx.get("unit_name") == _qc_unit and any(int(p["id"]) == int(_qc_prev["id"]) for p in _qc_ctx.get("prev_records") or []), "conflict ctx prev: %s" % (_qc_ctx.get("prev_records") or [])
+            _qc_merge = _fs.resolve_quota_conflict(_qc_u1, "merge", existing_record_id=_qc_prev["id"],
+                                                   choices={"f_qcu": "prev", "f_qca": "new", "f_qcb": "prev"})
+            assert _qc_merge.get("ok") and int(_qc_merge["record_id"]) == int(_qc_prev["id"]), "merge result: %s" % _qc_merge
+            _qc_gone1 = False
+            try:
+                db.get_record(_qc_rid1)
+            except Exception:
+                _qc_gone1 = True
+            assert _qc_gone1, "merged new record should be purged"
+            _qc_pd = db.get_record(_qc_prev["id"])
+            assert _qc_pd["data"].get("f_qca") == "新A1" and _qc_pd["data"].get("f_qcb") == "前期B", "merge choices result: %s" % _qc_pd["data"]
+            _qc_s1 = _fs.get_submission(_qc_u1)
+            assert int(_qc_s1["conflict"]) == 0 and int(_qc_s1["record_id"]) == int(_qc_prev["id"]), "submission after merge: %s" % _qc_s1
+            assert db.unit_quota_usage_count(_qc_tpl["id"], "f_qcu", _qc_unit, form_id=_qc_pub["form_id"]) == 1, "usage after merge"
+            _qc_u2 = "qc-force-2-%d" % _qc_suf
+            _qc_r2 = _fs.receive_record(_qc_member, _qc_rec(_qc_u2, "新A2", "新B2", force=True))
+            assert _qc_r2.get("status") == "accepted" and _qc_r2.get("quota_conflict") is True, "force2 accepted: %s" % _qc_r2
+            _qc_rid2 = int(_qc_r2["record_id"])
+            _qc_del = _fs.resolve_quota_conflict(_qc_u2, "delete_new")
+            assert _qc_del.get("ok") and _qc_del.get("record_id") is None, "delete_new result: %s" % _qc_del
+            _qc_gone2 = False
+            try:
+                db.get_record(_qc_rid2)
+            except Exception:
+                _qc_gone2 = True
+            assert _qc_gone2, "deleted new record should be purged"
+            _qc_s2 = _fs.get_submission(_qc_u2)
+            assert _qc_s2["status"] == "rejected" and int(_qc_s2["conflict"]) == 2 and not _qc_s2.get("record_id"), "submission after delete_new: %s" % _qc_s2
+            _qc_m2 = next((x for x in _fs.my_submissions(_f_mid) if x.get("record_uid") == _qc_u2), None)
+            assert _qc_m2 is not None and _qc_m2.get("record_deleted") is True and int(_qc_m2.get("conflict") or 0) == 2, "my submissions deleted flag: %s" % _qc_m2
+            assert db.unit_quota_usage_count(_qc_tpl["id"], "f_qcu", _qc_unit, form_id=_qc_pub["form_id"]) == 1, "usage after delete_new"
+
+            # 队员端新增单位同步到主程序（本地 local_units → 新增 / 补空字段 / 返回更新后的单位库）
+            _qc_local_name = "队员新增单位_%d" % _qc_suf
+            _qc_unit2 = "自检补全单位_%d" % _qc_suf
+            _qc_u0b = db.create_unit(_qc_unit2, "", "", "", "", tags=[])
+            unit_ids_cleanup.append(_qc_u0b["id"])
+            _qc_http_name = "接口新增单位_%d" % _qc_suf
+            _qc_chk = _fs.check_forms({}, "sha256:" + "0" * 64, member=_qc_member, local_units=[
+                {"name": _qc_local_name, "contact": "王五", "phone": "13900000000", "address": "同步路1号", "license_code": "91320100MA1NEW001"},
+                {"name": _qc_unit, "contact": "不应覆盖", "phone": "", "address": "", "license_code": "不应覆盖"},
+                {"name": _qc_unit2, "contact": "补齐联系人", "phone": "13700000000", "address": "", "license_code": "91320100MA1FILL001"},
+            ])
+            _qc_lres = _qc_chk.get("local_units") or {}
+            assert _qc_local_name in (_qc_lres.get("added") or []), "local_units added: %s" % _qc_lres
+            assert _qc_unit2 in (_qc_lres.get("updated") or []) and _qc_unit not in (_qc_lres.get("updated") or []), "local_units updated: %s" % _qc_lres
+            _qc_newu = db.get_unit_by_name(_qc_local_name)
+            assert _qc_newu is not None and _qc_newu["license_code"] == "91320100MA1NEW001" and _qc_newu["note"] == "由队员端新增" and _qc_newu["contact"] == "王五", "local new unit saved: %s" % _qc_newu
+            unit_ids_cleanup.append(_qc_newu["id"])
+            _qc_exu = db.get_unit_by_name(_qc_unit)
+            assert _qc_exu["contact"] == "联系人甲" and _qc_exu["license_code"] == _qc_lic, "existing unit not overwritten: %s" % _qc_exu
+            _qc_fillu = db.get_unit_by_name(_qc_unit2)
+            assert _qc_fillu["contact"] == "补齐联系人" and _qc_fillu["license_code"] == "91320100MA1FILL001", "existing unit empty fields filled: %s" % _qc_fillu
+            assert _qc_chk.get("units") and any(u.get("name") == _qc_local_name and u.get("license_code") == "91320100MA1NEW001" for u in _qc_chk["units"]), "check_forms returns units with license"
+            assert _qc_chk.get("units_hash") == _fs.units_hash(), "check_forms units_hash refreshed"
+            _qc_http_body = _json.dumps({"forms": {}, "units_hash": "sha256:" + "0" * 64, "local_units": [
+                {"name": _qc_http_name, "contact": "赵六", "phone": "13600000000", "address": "", "license_code": "91320100MA1HTTP01"}]}).encode("utf-8")
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _qc_http_body, _fjson2)
+            _qc_http_res = _json.loads(_fbd)
+            assert _fst == 200 and _qc_http_name in ((_qc_http_res.get("local_units") or {}).get("added") or []) and _qc_http_res.get("units"), "forms/check local_units api: %s" % _fbd[:200]
+            _qc_hu = db.get_unit_by_name(_qc_http_name)
+            assert _qc_hu is not None and _qc_hu["license_code"] == "91320100MA1HTTP01", "http local unit saved: %s" % _qc_hu
+            unit_ids_cleanup.append(_qc_hu["id"])
+            assert any(u.get("id") == _qc_u0["id"] and u.get("license_code") == _qc_lic for u in db.export_units()), "export units license_code"
+            assert all(set(u.keys()) <= {"id", "name"} for u in _fs.units_minimal()), "public units minimal still id+name"
+            result["checks"].append("fill_quota_conflict")
+
+            # v2.2.14：主程序配额冲突对话框 / 收件筛选与按钮 / 单位营业执照代码界面
+            import quota_conflict_ui as _qcu
+            import page_units as _pu_qc
+            _qc_u3 = "qc-force-3-%d" % _qc_suf
+            _qc_r3 = _fs.receive_record(_qc_member, _qc_rec(_qc_u3, "新A3", "新B3", force=True))
+            assert _qc_r3.get("status") == "accepted" and _qc_r3.get("quota_conflict") is True, "force3 accepted: %s" % _qc_r3
+            app.show_page("fill", _force=True)
+            root.update()
+            _qc_page = app.current_obj
+            assert getattr(_qc_page, "btn_conflict", None) is not None, "fill page conflict button"
+            _qc_page.switch_tab("inbox")
+            _qc_page.inbox_status_var.set("配额冲突")
+            _qc_page.reload_inbox()
+            root.update()
+            _qc_tree = _qc_page.trees["inbox"]
+            _qc_row = next((s for s in _qc_page.submissions if s.get("record_uid") == _qc_u3), None)
+            assert _qc_row is not None and _qc_page._inbox_state(_qc_row) == "配额冲突" and _qc_tree.exists(_qc_u3), "inbox conflict filter row"
+            assert "配额冲突" in str(_qc_page.inbox_hint.cget("text")), "inbox hint conflict count: %s" % _qc_page.inbox_hint.cget("text")
+            assert "已有前期数据" in _qc_page._inbox_msg(_qc_row, "配额冲突"), "inbox conflict msg"
+            _qc_tree.selection_set(_qc_u3)
+            root.update()
+            assert str(_qc_page.btn_conflict["state"]) != "disabled", "conflict button enabled for single row"
+            _qc_dlg = _qc_page.on_resolve_conflict()
+            root.update()
+            assert _qc_dlg is not None and not _qc_dlg.closed and len(_qc_dlg.prev_records) >= 1 and int(_qc_dlg.prev_records[0]["id"]) == int(_qc_prev["id"]), "conflict dialog opened: %s" % (_qc_dlg.prev_records if _qc_dlg else None)
+            _qc_fids = [r["fid"] for r in _qc_dlg.rows]
+            assert _qc_fids == ["f_qcu", "f_qca", "f_qcb"], "conflict dialog rows: %s" % _qc_fids
+            assert len(_qc_dlg.tree.get_children()) == 3, "conflict dialog tree rows"
+            _qc_dlg.set_all("prev")
+            assert all(r["pick"] == "prev" for r in _qc_dlg.rows), "conflict dialog set all prev"
+            _qc_dlg.set_all("new")
+            assert all(r["pick"] == "new" for r in _qc_dlg.rows), "conflict dialog set all new"
+            for _qi, _qr in enumerate(_qc_dlg.rows):
+                if _qr["fid"] == "f_qcb":
+                    assert _qc_dlg.toggle_row(_qi, force="prev") and _qc_dlg.rows[_qi]["pick"] == "prev", "conflict dialog toggle prev"
+            assert _qc_dlg.rows[0]["pick"] == "new", "conflict dialog default new"
+            _qc_dmerge = _qc_dlg.do_merge(confirm=False)
+            root.update()
+            assert _qc_dmerge and _qc_dmerge.get("action") == "merge" and int(_qc_dmerge["record_id"]) == int(_qc_prev["id"]) and _qc_dlg.closed, "dialog merge: %s" % _qc_dmerge
+            _qc_pd2 = db.get_record(_qc_prev["id"])
+            assert _qc_pd2["data"].get("f_qca") == "新A3" and _qc_pd2["data"].get("f_qcb") == "前期B", "dialog merge data: %s" % _qc_pd2["data"]
+            assert str(_qc_page.btn_conflict["state"]) == "disabled", "conflict button disabled after resolve"
+            _qc_u4 = "qc-force-4-%d" % _qc_suf
+            _qc_r4 = _fs.receive_record(_qc_member, _qc_rec(_qc_u4, "新A4", "新B4", force=True))
+            assert _qc_r4.get("status") == "accepted" and _qc_r4.get("quota_conflict") is True, "force4 accepted"
+            _qc_rid4 = int(_qc_r4["record_id"])
+            _qc_dlg2 = _qcu.QuotaConflictDialog(app, _qc_u4)
+            root.update()
+            assert _qc_dlg2.prev_records and _qc_dlg2.rows and _qc_dlg2.rows[1]["pick"] == "new", "dialog2 defaults to new non-empty"
+            _qc_ddel = _qc_dlg2.do_delete_new(confirm=False)
+            root.update()
+            assert _qc_ddel and _qc_ddel.get("action") == "delete_new" and _qc_dlg2.closed, "dialog delete_new: %s" % _qc_ddel
+            _qc_gone4 = False
+            try:
+                db.get_record(_qc_rid4)
+            except Exception:
+                _qc_gone4 = True
+            assert _qc_gone4, "dialog delete_new purged record"
+            _qc_u5 = "qc-force-5-%d" % _qc_suf
+            _qc_r5 = _fs.receive_record(_qc_member, _qc_rec(_qc_u5, "新A5", "新B5", force=True))
+            assert _qc_r5.get("status") == "accepted" and _qc_r5.get("quota_conflict") is True, "force5 accepted"
+            _qc_rid5 = int(_qc_r5["record_id"])
+            _qc_dlg3 = _qcu.QuotaConflictDialog(app, _qc_u5)
+            root.update()
+            _qc_drep = _qc_dlg3.do_replace_prev(confirm=False)
+            root.update()
+            assert _qc_drep and _qc_drep.get("action") == "replace_prev" and int(_qc_drep["record_id"]) == _qc_rid5 and _qc_dlg3.closed, "dialog replace_prev: %s" % _qc_drep
+            _qc_old = db.get_record(_qc_prev["id"])
+            assert _qc_old.get("deleted_at"), "replace_prev soft deletes prev record"
+            _qc_new5 = db.get_record(_qc_rid5)
+            assert int(_qc_new5.get("pending") or 0) == 0 and _qc_new5["data"].get("f_qca") == "新A5", "replace_prev new record confirmed: %s" % _qc_new5
+            assert db.unit_quota_usage_count(_qc_tpl["id"], "f_qcu", _qc_unit, form_id=_qc_pub["form_id"]) == 1, "usage after replace_prev"
+            _qc_m5 = next((x for x in _fs.my_submissions(_f_mid) if x.get("record_uid") == _qc_u5), None)
+            assert _qc_m5 is not None and int(_qc_m5.get("record_id") or 0) == _qc_rid5 and int(_qc_m5.get("pending") or 0) == 0 and _qc_m5.get("record_deleted") is False, "my submissions after replace: %s" % _qc_m5
+
+            app.show_page("units", _force=True)
+            root.update()
+            _qc_up = app.current_obj
+            _qc_ud = _qc_up.on_add()
+            root.update()
+            assert "license_code" in _qc_ud.vars, "unit dialog license entry"
+            _qc_ud_name = "自检执照弹窗单位_%d" % _qc_suf
+            _qc_ud.vars["name"].set(_qc_ud_name)
+            _qc_ud.vars["license_code"].set("91320100MA1UI0001")
+            _qc_uds = _qc_ud.save()
+            root.update()
+            assert _qc_uds and _qc_uds.get("license_code") == "91320100MA1UI0001", "unit dialog license save: %s" % (_qc_uds or {})
+            unit_ids_cleanup.append(_qc_uds["id"])
+            _qc_up.reload()
+            root.update()
+            assert _qc_up.tree.exists(str(_qc_uds["id"])), "units page reload new license unit"
+            _qc_vals = [str(x) for x in _qc_up.tree.item(str(_qc_uds["id"]), "values")]
+            assert "91320100MA1UI0001" in _qc_vals, "units tree license column: %s" % _qc_vals
+            _qc_xp = os.path.join(_tempfile_uio.gettempdir(), "selftest_units_lic_%s.xlsx" % _qc_suf)
+            _qc_cp = os.path.join(_tempfile_uio.gettempdir(), "selftest_units_lic_%s.csv" % _qc_suf)
+            cleanup_files.extend([_qc_xp, _qc_cp])
+            _pu_qc.write_units_export_file(_qc_xp, db.export_units())
+            _pu_qc.write_units_export_file(_qc_cp, db.export_units())
+            from openpyxl import load_workbook as _lw_qc
+            _qc_wb = _lw_qc(_qc_xp, read_only=True)
+            _qc_hdr = [c.value for c in next(_qc_wb.active.iter_rows(min_row=1, max_row=1))]
+            _qc_wb.close()
+            assert "营业执照代码" in _qc_hdr, "units export xlsx header license: %s" % _qc_hdr
+            _qc_xitems = _pu_qc.parse_units_import_file(_qc_xp)
+            _qc_xi = next((it for it in _qc_xitems if str(it.get("id")) == str(_qc_uds["id"])), None)
+            assert _qc_xi is not None and _qc_xi.get("license_code") == "91320100MA1UI0001", "units xlsx parse license: %s" % _qc_xi
+            assert any(str(it.get("id")) == str(_qc_uds["id"]) and it.get("license_code") == "91320100MA1UI0001" for it in _pu_qc.parse_units_import_file(_qc_cp)), "units csv parse license"
+            with open(_qc_cp, "w", encoding="utf-8-sig", newline="") as _qfh:
+                _qfh.write("单位名称,统一社会信用代码,联系人\n自检别名执照单位_%s,91320100MA1ALIAS1,钱七\n" % _qc_suf)
+            _qc_alias = _pu_qc.parse_units_import_file(_qc_cp)
+            assert _qc_alias and _qc_alias[0].get("license_code") == "91320100MA1ALIAS1" and _qc_alias[0].get("name") == "自检别名执照单位_%s" % _qc_suf, "units import license alias: %s" % _qc_alias
+            result["checks"].append("quota_conflict_ui")
         finally:
             try:
                 _fs.set_auto_import(_f_orig_auto)

@@ -8,7 +8,7 @@ import tkinter as tk
 import db
 import tkutil as T
 
-UNIT_XLSX_HEADERS = ("编号(id)", "单位名称", "标签", "联系人", "联系电话", "地址", "备注")
+UNIT_XLSX_HEADERS = ("编号(id)", "单位名称", "营业执照代码", "标签", "联系人", "联系电话", "地址", "备注")
 
 
 def build_units_export_json(units=None):
@@ -42,9 +42,9 @@ def write_units_export_file(path, units=None):
             cell.fill = PatternFill("solid", fgColor="1A56DB")
             cell.alignment = Alignment(horizontal="center")
         for u in units:
-            ws.append([u.get("id"), u.get("name") or "", "、".join(u.get("tags") or []),
+            ws.append([u.get("id"), u.get("name") or "", u.get("license_code") or "", "、".join(u.get("tags") or []),
                        u.get("contact") or "", u.get("phone") or "", u.get("address") or "", u.get("note") or ""])
-        for i, w in enumerate((10, 30, 24, 12, 16, 34, 24), start=1):
+        for i, w in enumerate((10, 28, 22, 20, 12, 16, 32, 22), start=1):
             ws.column_dimensions[chr(64 + i)].width = w
         ws.freeze_panes = "A2"
         wb.save(path)
@@ -54,7 +54,7 @@ def write_units_export_file(path, units=None):
             w = csv.writer(fh)
             w.writerow(list(UNIT_XLSX_HEADERS))
             for u in units:
-                w.writerow([u.get("id"), u.get("name") or "", "、".join(u.get("tags") or []),
+                w.writerow([u.get("id"), u.get("name") or "", u.get("license_code") or "", "、".join(u.get("tags") or []),
                             u.get("contact") or "", u.get("phone") or "", u.get("address") or "", u.get("note") or ""])
     else:
         raise ValueError("仅支持导出 .json / .xlsx / .csv 文件")
@@ -97,6 +97,8 @@ def parse_units_import_file(path):
             return "id"
         if s in ("name", "单位名称", "名称", "单位"):
             return "name"
+        if s in ("license_code", "营业执照代码", "统一社会信用代码", "信用代码", "营业执照代码(统一社会信用代码)"):
+            return "license_code"
         if s in ("tags", "标签", "单位标签", "tag"):
             return "tags"
         if s in ("contact", "联系人"):
@@ -111,7 +113,7 @@ def parse_units_import_file(path):
 
     keys = [map_header(h) for h in headers]
     if "name" not in keys and "id" not in keys:
-        raise ValueError("未识别到「编号(id)」或「单位名称」列，请使用主程序导出的单位名录模板（表头：编号(id)、单位名称、标签、联系人、联系电话、地址、备注）")
+        raise ValueError("未识别到「编号(id)」或「单位名称」列，请使用主程序导出的单位名录模板（表头：编号(id)、单位名称、营业执照代码、标签、联系人、联系电话、地址、备注）")
     out = []
     for r in rows:
         item = {}
@@ -134,8 +136,8 @@ class UnitDialog:
         self.closed = False
         self.vars = {}
         title = "编辑单位" if unit else "新增单位"
-        win = T.make_dialog(app.root, title, 560, 700)
-        win.minsize(500, 620)
+        win = T.make_dialog(app.root, title, 580, 740)
+        win.minsize(520, 660)
         self.win = win
         bg = T.COLORS["bg"]
         panel = T.COLORS["panel"]
@@ -185,9 +187,10 @@ class UnitDialog:
             return e
 
         self.name_entry = add_entry("name", "单位名称", (unit or {}).get("name", ""), required=True, row=0, col=0, span=2)
-        add_entry("contact", "联系人", (unit or {}).get("contact", ""), row=1, col=0, span=1, padx=(0, 5))
-        add_entry("phone", "联系电话", (unit or {}).get("phone", ""), row=1, col=1, span=1, padx=(5, 0))
-        add_entry("address", "地址", (unit or {}).get("address", ""), row=2, col=0, span=2)
+        add_entry("license_code", "营业执照代码 / 统一社会信用代码", (unit or {}).get("license_code", ""), row=1, col=0, span=2)
+        add_entry("contact", "联系人", (unit or {}).get("contact", ""), row=2, col=0, span=1, padx=(0, 5))
+        add_entry("phone", "联系电话", (unit or {}).get("phone", ""), row=2, col=1, span=1, padx=(5, 0))
+        add_entry("address", "地址", (unit or {}).get("address", ""), row=3, col=0, span=2)
         _old_tags = unit.get("tags") if isinstance(unit, dict) else []
         if isinstance(_old_tags, str):
             try:
@@ -196,7 +199,7 @@ class UnitDialog:
                 _old_tags = []
         self.tags = [str(x) for x in (_old_tags or []) if str(x).strip()]
         tag_cell = tk.Frame(grid, bg=panel)
-        tag_cell.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        tag_cell.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         tag_cell.columnconfigure(0, weight=1)
         tk.Label(tag_cell, text="单位标签（输入一个标签后按回车添加，可连续添加多个）", bg=panel, fg=T.COLORS["ink2"],
                  font=T.f(9, True), anchor="w").pack(fill="x")
@@ -227,17 +230,17 @@ class UnitDialog:
         else:
             _tag_hint = "输入后按回车添加一个标签（每个最多 20 字，最多 30 个）；用于表单单位配额按标签筛选（如给宾馆加「宾馆」标签）"
         tk.Label(grid, text=_tag_hint, bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w",
-                 justify="left", wraplength=460).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+                 justify="left", wraplength=460).grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell = tk.Frame(grid, bg=panel)
-        note_cell.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        note_cell.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell.columnconfigure(0, weight=1)
         tk.Label(note_cell, text="备注", bg=panel, fg=T.COLORS["ink2"], font=T.f(9, True), anchor="w").pack(fill="x")
-        self.note_text = T.text_area(note_cell, height=3)
+        self.note_text = T.text_area(note_cell, height=2)
         self.note_text.insert("1.0", str((unit or {}).get("note", "") or ""))
         self.note_text.pack(fill="x", pady=(5, 0))
         self.err = tk.Label(grid, text="", bg=panel, fg=T.COLORS["danger"], font=T.f(9), anchor="w",
                             justify="left", wraplength=420)
-        self.err.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.err.grid(row=7, column=0, columnspan=2, sticky="ew")
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda e: self.close())
         if T.SILENT:
@@ -303,6 +306,7 @@ class UnitDialog:
         if self.closed:
             return None
         name = (self.vars["name"].get() or "").strip()
+        license_code = (self.vars["license_code"].get() or "").strip()
         contact = (self.vars["contact"].get() or "").strip()
         phone = (self.vars["phone"].get() or "").strip()
         address = (self.vars["address"].get() or "").strip()
@@ -326,10 +330,10 @@ class UnitDialog:
             return None
         try:
             if self.unit:
-                saved = db.update_unit(self.unit["id"], name, contact, phone, address, note, tags=tags)
+                saved = db.update_unit(self.unit["id"], name, contact, phone, address, note, tags=tags, license_code=license_code)
                 msg = "已保存单位「%s」" % saved["name"]
             else:
-                saved = db.create_unit(name, contact, phone, address, note, tags=tags)
+                saved = db.create_unit(name, contact, phone, address, note, tags=tags, license_code=license_code)
                 msg = "已添加单位「%s」" % saved["name"]
         except ValueError as e:
             self.err.configure(text=str(e))
@@ -607,7 +611,7 @@ class UnitsPage:
         bar.pack(fill="x", padx=16, pady=(12, 8))
         self.search_entry = T.entry(bar, textvariable=self.search_var, width=30)
         self.search_entry.pack(side="left", ipady=5)
-        tk.Label(bar, text="搜索名称 / 标签 / 备注", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(6, 0))
+        tk.Label(bar, text="搜索名称 / 代码 / 标签 / 备注", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(6, 0))
         self.search_var.trace_add("write", lambda *a: self.reload())
         T.button(bar, "清除", self.clear_search, kind="ghost", small=True).pack(side="left", padx=(6, 0))
         self.hint_label = tk.Label(bar, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
@@ -621,9 +625,9 @@ class UnitsPage:
         self.sel_label = tk.Label(bar, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
         self.sel_label.pack(side="right", padx=(0, 10))
 
-        frame, tree = T.make_tree(card, ("name", "tags", "contact", "phone", "address", "note", "updated"),
-                                  ("单位名称", "标签", "联系人", "联系电话", "地址", "备注", "更新时间"),
-                                  widths=(180, 130, 85, 105, 165, 135, 120), height=14)
+        frame, tree = T.make_tree(card, ("name", "tags", "license", "contact", "phone", "address", "note", "updated"),
+                                  ("单位名称", "标签", "营业执照代码", "联系人", "联系电话", "地址", "备注", "更新时间"),
+                                  widths=(160, 110, 150, 75, 100, 145, 115, 105), height=14)
         frame.pack(fill="both", expand=True, padx=16, pady=(0, 12))
         self.tree_frame = frame
         self.tree = tree
@@ -644,8 +648,9 @@ class UnitsPage:
         for u in self.units:
             _utags = "、".join(u.get("tags") or []) or "—"
             self.tree.insert("", "end", iid=str(u["id"]),
-                             values=(u["name"], T.truncate(_utags, 18), u.get("contact") or "—", u.get("phone") or "—",
-                                     T.truncate(u.get("address") or "—", 24), T.truncate(u.get("note") or "—", 20),
+                             values=(u["name"], T.truncate(_utags, 18), u.get("license_code") or "—",
+                                     u.get("contact") or "—", u.get("phone") or "—",
+                                     T.truncate(u.get("address") or "—", 22), T.truncate(u.get("note") or "—", 18),
                                      T.fmt_time(u.get("updated_at"))))
         total = len(db.list_units(""))
         self.hint_label.configure(text=("筛选出 %d 个 / 共 %d 个单位" % (len(self.units), total)) if q else ("共 %d 个单位" % total))

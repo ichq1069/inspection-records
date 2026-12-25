@@ -196,7 +196,10 @@
       var fid = drafts[dc].form_id || '';
       draftCountByForm[fid] = (draftCountByForm[fid] || 0) + 1;
     }
-    var outboxCount = outbox.length;
+    var outboxCount = 0;
+    for (var obc = 0; obc < outbox.length; obc++) {
+      if (outbox[obc] && outbox[obc].status !== 'ignored') outboxCount++;
+    }
     var syncing = !!(MF.state && MF.state.syncing);
 
     container.textContent = '';
@@ -482,6 +485,11 @@
     if (!app.isCurrent(seq)) return;
     var syncing = !!(MF.state && MF.state.syncing) || MF.sync.isRunning();
     var paired = !!store.pairedIdentity();
+    var activeOutboxCount = 0, ignoredOutboxCount = 0;
+    for (var oac = 0; oac < outbox.length; oac++) {
+      if (outbox[oac] && outbox[oac].status === 'ignored') ignoredOutboxCount++;
+      else activeOutboxCount++;
+    }
 
     function doPullMine(btn) {
       if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
@@ -507,7 +515,7 @@
     var hl = h('div', 'ph-left');
     hl.appendChild(h('div', 'ph-title', '我的记录'));
     hl.appendChild(h('div', 'ph-sub', tab === 'outbox'
-      ? ('待同步 ' + outbox.length + ' 条 · 按提交时间从早到晚上传，每批最多 10 条且附件 ≤ 40MB')
+      ? ('待同步 ' + activeOutboxCount + ' 条' + (ignoredOutboxCount ? ('（已忽略 ' + ignoredOutboxCount + ' 条）') : '') + ' · 按提交时间从早到晚上传，每批最多 10 条且附件 ≤ 40MB')
       : ('已同步 ' + synced.length + ' 条 · 卸载重装 / 换机后配对同步即可从主程序拉回')));
     head.appendChild(hl);
     var syncBtn = h('button', 'btn btn-primary ph-btn', syncing ? '同步中…' : '同步');
@@ -530,7 +538,7 @@
       });
       return b;
     }
-    seg.appendChild(segBtn('outbox', '待同步', outbox.length));
+    seg.appendChild(segBtn('outbox', '待同步', activeOutboxCount));
     seg.appendChild(segBtn('synced', '已同步', synced.length));
     page.appendChild(seg);
 
@@ -614,11 +622,12 @@
             tt.appendChild(h('span', 'ob-name', name));
             tt.appendChild(h('span', 'ver', 'v' + (Number(rec.form_version) || 1)));
             top.appendChild(tt);
-            /* 状态配色：蓝=待同步（含同步中 / 修改待同步），黄=管理员退回或拒收后待编辑 */
-            var bText = rec.revise ? '修改待同步' : '待同步';
+            /* 状态配色：蓝=待同步（含同步中 / 修改待同步 / 强制推送），黄=管理员退回或拒收后待编辑，灰=已忽略 */
+            var bText = rec.revise ? '修改待同步' : (rec.force_quota ? '待同步 · 强制推送' : '待同步');
             var bCls = 'badge-blue';
             var stCls = 'st-blue';
-            if (rec.status === 'uploading') { bText = '同步中'; bCls = 'badge-blue'; stCls = 'st-blue'; }
+            if (rec.status === 'ignored') { bText = '已忽略'; bCls = 'badge-muted'; stCls = 'st-gray'; }
+            else if (rec.status === 'uploading') { bText = '同步中'; bCls = 'badge-blue'; stCls = 'st-blue'; }
             else if (rec.status === 'returned') { bText = '已退回 · 待编辑'; bCls = 'badge-yellow'; stCls = 'st-yellow'; }
             else if (rec.status === 'rejected') { bText = '被拒绝 · 待修改'; bCls = 'badge-yellow'; stCls = 'st-yellow'; }
             card.className = 'card ob-item ' + stCls;
@@ -631,21 +640,71 @@
               card.appendChild(oTitleBox);
             }
             card.appendChild(h('div', 'ob-meta', '填报时间：' + (util.formatTime(rec.filled_at) || '—') +
-              (rec.revise ? ' · 修改已入库记录（同步后原记录内容更新）' : '')));
-            if (rec.status === 'rejected' || rec.status === 'returned') {
+              (rec.revise ? ' · 修改已入库记录（同步后原记录内容更新）' : '') +
+              (rec.force_quota && rec.status !== 'ignored' ? ' · 强制推送（管理员将对比前期数据后合并或删除）' : '')));
+            if (rec.status === 'ignored') {
+              card.appendChild(h('div', 'ob-ignored', '已忽略：不会自动上传，也不计入待同步数量；可点「恢复」重新加入待同步。'));
+            } else if (rec.status === 'rejected' || rec.status === 'returned') {
               card.appendChild(h('div', 'ob-reason', (rec.status === 'returned' ? '退回原因：' : '原因：') + (rec.last_error || (rec.revise ? '请编辑后重新同步' : '请编辑后重新同步'))));
             }
             var acts = h('div', 'ob-actions');
-            var editBtn = h('button', 'btn btn-ghost', '编辑');
-            editBtn.type = 'button';
-            editBtn.disabled = syncing;
-            editBtn.addEventListener('click', function () {
-              if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
-              if (MF.notices && MF.notices.markReturnRead) {
-                try { MF.notices.markReturnRead(rec.record_uid); } catch (eMR1) { /* 忽略 */ }
-              }
-              app.navigate('#/fill?record=' + encodeURIComponent(rec.record_uid));
-            });
+            if (rec.status === 'ignored') {
+              var restoreBtn = h('button', 'btn btn-ghost', '恢复');
+              restoreBtn.type = 'button';
+              restoreBtn.disabled = syncing;
+              restoreBtn.addEventListener('click', function () {
+                if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
+                store.get('outbox', rec.record_uid).then(function (cur) {
+                  if (!cur) throw new Error('记录不存在');
+                  cur.status = cur.prev_status || 'pending';
+                  cur.ignored_at = '';
+                  cur.updated_at = util.isoWithOffset(new Date());
+                  return store.put('outbox', cur);
+                }).then(function () {
+                  ui.toast('已恢复为' + (rec.revise ? '修改待同步' : '待同步'), 'ok');
+                  app.refreshBadge();
+                  app.rerender();
+                }).catch(function (e) {
+                  ui.toast('恢复失败：' + util.errMsg(e), 'err');
+                });
+              });
+              acts.appendChild(restoreBtn);
+            } else {
+              var editBtn = h('button', 'btn btn-ghost', '编辑');
+              editBtn.type = 'button';
+              editBtn.disabled = syncing;
+              editBtn.addEventListener('click', function () {
+                if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
+                if (MF.notices && MF.notices.markReturnRead) {
+                  try { MF.notices.markReturnRead(rec.record_uid); } catch (eMR1) { /* 忽略 */ }
+                }
+                app.navigate('#/fill?record=' + encodeURIComponent(rec.record_uid));
+              });
+              var ignoreBtn = h('button', 'btn btn-ghost', '忽略问题');
+              ignoreBtn.type = 'button';
+              ignoreBtn.disabled = syncing;
+              ignoreBtn.addEventListener('click', function () {
+                if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
+                var okIg = window.confirm('忽略这条记录的问题吗？\n\n忽略后该记录不再自动上传，也不计入待同步数量，可随时在列表中点「恢复」重新加入待同步。\n表单：' + name);
+                if (!okIg) return;
+                store.get('outbox', rec.record_uid).then(function (cur) {
+                  if (!cur) throw new Error('记录不存在');
+                  cur.prev_status = cur.status || 'pending';
+                  cur.status = 'ignored';
+                  cur.ignored_at = util.isoWithOffset(new Date());
+                  cur.updated_at = util.isoWithOffset(new Date());
+                  return store.put('outbox', cur);
+                }).then(function () {
+                  ui.toast('已忽略该记录（可点「恢复」重新加入待同步）', 'ok');
+                  app.refreshBadge();
+                  app.rerender();
+                }).catch(function (e) {
+                  ui.toast('忽略失败：' + util.errMsg(e), 'err');
+                });
+              });
+              acts.appendChild(editBtn);
+              acts.appendChild(ignoreBtn);
+            }
             var delBtn = h('button', 'btn btn-danger-ghost', '删除');
             delBtn.type = 'button';
             delBtn.disabled = syncing;
@@ -664,7 +723,6 @@
                 ui.toast('删除失败：' + util.errMsg(e), 'err');
               });
             });
-            acts.appendChild(editBtn);
             acts.appendChild(delBtn);
             card.appendChild(acts);
             oWrap.appendChild(card);
@@ -719,6 +777,11 @@
             tt.appendChild(h('span', 'ver', 'v' + (Number(rec.form_version) || 1)));
             top.appendChild(tt);
             var sRight = h('span', 'sy-right');
+            if (Number(rec.conflict) === 1 || Number(rec.quota_conflict) === 1) {
+              sRight.appendChild(h('span', 'badge badge-yellow', '配额冲突'));
+            } else if (Number(rec.pending) === 1 && rec.flags !== 'deleted') {
+              sRight.appendChild(h('span', 'badge badge-yellow', '待处理'));
+            }
             sRight.appendChild(h('span', 'badge badge-green', '已同步'));
             sRight.appendChild(h('span', 'sy-no', rec.record_id !== null && rec.record_id !== undefined ? ('#' + rec.record_id) : '#—'));
             top.appendChild(sRight);
@@ -736,6 +799,11 @@
             var latest = formsById[rec.form_id];
             if (latest && (Number(latest.version) || 0) > (Number(rec.form_version) || 0) && !latest.withdrawn) {
               card.appendChild(h('div', 'sy-meta', '表单已更新到 v' + latest.version + '，点开可查看版本对比并编辑'));
+            }
+            if (Number(rec.conflict) === 1 || Number(rec.quota_conflict) === 1) {
+              card.appendChild(h('div', 'sy-flag', '强制推送：同一单位已有前期数据，等待管理员对比前期数据后合并或删除（处理结果会在下次同步更新）'));
+            } else if (Number(rec.pending) === 1 && rec.flags !== 'deleted') {
+              card.appendChild(h('div', 'sy-flag', '等待管理员确认入库（确认后计入正式记录）'));
             }
             if (rec.flags === 'deleted') {
               card.appendChild(h('div', 'sy-flag', '主程序记录已移入回收站或删除（此处保留最后一次接收内容）'));
@@ -1270,9 +1338,9 @@
       if (!or || !or.record_uid) continue;
       var oname = await resolveFormName(formsById, or.form_id, or.form_version);
       var odata = flattenSearchData(or.data || {});
-      var ost = or.status === 'returned' ? '管理员退回' : (or.status === 'rejected' ? '被拒绝' : (or.revise ? '修改已同步（待同步）' : '待同步'));
+      var ost = or.status === 'ignored' ? '已忽略' : (or.status === 'returned' ? '管理员退回' : (or.status === 'rejected' ? '被拒绝' : (or.revise ? '修改已同步（待同步）' : (or.force_quota ? '待同步（强制推送）' : '待同步'))));
       entries.push({
-        group: 'outbox', groupLabel: '待同步', badgeCls: 'badge-blue',
+        group: 'outbox', groupLabel: (or.status === 'ignored' ? '已忽略' : '待同步'), badgeCls: (or.status === 'ignored' ? 'badge-muted' : 'badge-blue'),
         title: oname || '未知表单',
         meta: 'v' + (Number(or.form_version) || 1) + ' · ' + ost + ' · 填报 ' + (util.formatTime(or.filled_at) || '—'),
         dataText: odata,
@@ -1447,7 +1515,7 @@
 
   function unitMatches(u, q) {
     if (!q) return true;
-    var s = [u.name, u.address, u.contact, u.phone, u.note].map(function (x) { return String(x == null ? '' : x); }).join('\n').toLowerCase();
+    var s = [u.name, u.address, u.contact, u.phone, u.license_code, u.note].map(function (x) { return String(x == null ? '' : x); }).join('\n').toLowerCase();
     return s.indexOf(q) >= 0;
   }
 
@@ -1487,21 +1555,29 @@
 
     container.textContent = '';
     var page = h('div', 'page');
-    var head = h('div', 'page-head');
+    var head = h('div', 'page-head units-head');
     var hl = h('div', 'ph-left');
     hl.appendChild(h('div', 'ph-title', '单位库'));
-    hl.appendChild(h('div', 'ph-sub', '共 ' + units.length + ' 家' + (localCount ? (' · 手动新增 ' + localCount + ' 家') : '') + ' · 手动新增的单位同步时会保留'));
+    var licCount = 0;
+    for (var li = 0; li < units.length; li++) if (units[li].license_code) licCount++;
+    hl.appendChild(h('div', 'ph-sub', '共 ' + units.length + ' 家' + (localCount ? (' · 手动 ' + localCount + ' 家') : '') + (licCount ? (' · 含执照代码 ' + licCount + ' 家') : '') + ' · 手动新增会自动同步到主程序'));
     head.appendChild(hl);
+    var hbtns = h('div', 'head-btns');
+    var ocrBtn = h('button', 'btn btn-ghost ph-btn', '识别营业执照');
+    ocrBtn.type = 'button';
+    ocrBtn.addEventListener('click', function () { startOcr(null); });
+    hbtns.appendChild(ocrBtn);
     var addBtn = h('button', 'btn btn-primary ph-btn', '新增单位');
     addBtn.type = 'button';
     addBtn.addEventListener('click', function () { openUnitForm(null); });
-    head.appendChild(addBtn);
+    hbtns.appendChild(addBtn);
+    head.appendChild(hbtns);
     page.appendChild(head);
 
     var searchWrap = h('div', 'units-search');
     var searchInp = h('input', 'inp');
     searchInp.type = 'search';
-    searchInp.placeholder = '搜索单位名称 / 地址 / 联系人 / 电话';
+    searchInp.placeholder = '搜索单位名称 / 执照代码 / 地址 / 联系人';
     searchInp.value = unitFilter;
     searchWrap.appendChild(searchInp);
     page.appendChild(searchWrap);
@@ -1509,10 +1585,88 @@
     var listBox = h('div', 'unit-list-box');
     page.appendChild(listBox);
 
-    function openUnitForm(existing) {
+    /* 营业执照 OCR：选择/拍摄图片 → 原生离线识别 → 解析名称、营业执照代码、地址 */
+    var ocrInput = h('input', 'file-hidden');
+    ocrInput.type = 'file';
+    ocrInput.accept = 'image/*';
+    page.appendChild(ocrInput);
+    var ocrTarget = null;
+    function ocrAvailable() {
+      return !!(MF.licenseOcr && MF.licenseOcr.isAvailable && MF.licenseOcr.isAvailable());
+    }
+    function startOcr(target) {
+      if (!ocrAvailable()) {
+        ui.toast('营业执照识别仅支持安卓客户端（App）；网页版请手动填写单位信息', 'info', 3200);
+        return;
+      }
+      ocrTarget = target || null;
+      try { ocrInput.click(); } catch (eOc) { ui.toast('无法打开图片选择：' + util.errMsg(eOc), 'err'); }
+    }
+    function triggerUnitsSync() {
+      try {
+        if (!store.pairedIdentity || !store.pairedIdentity()) return;
+        if (!MF.sync || MF.sync.isRunning()) return;
+        setTimeout(function () {
+          try { MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ }); } catch (eS) { /* 忽略 */ }
+        }, 90);
+      } catch (eS0) { /* 忽略 */ }
+    }
+    async function doLicenseOcr(file, target) {
+      var osheet = null;
+      var statusEl = target && target.statusEl ? target.statusEl : null;
+      if (!statusEl) {
+        osheet = ui.openSheet('识别营业执照');
+        statusEl = h('div', 'ocr-status', '正在识别营业执照，请稍候…');
+        osheet.body.appendChild(statusEl);
+        osheet.body.appendChild(h('div', 'ocr-tip', '通过拍摄或从相册选择营业执照图片，自动提取单位名称、营业执照代码（统一社会信用代码）和地址；识别完成后请核对再保存。'));
+      } else {
+        statusEl.textContent = '正在识别营业执照，请稍候…';
+      }
+      try {
+        var res = await MF.licenseOcr.recognizeImage(file);
+        var pr = (res && res.parsed) || {};
+        if (osheet) osheet.close();
+        if (!pr.name && !pr.code) {
+          if (statusEl) statusEl.textContent = '';
+          ui.toast('未能从图片中识别出单位名称或营业执照代码，请重试或手动填写', 'err', 3600);
+          return;
+        }
+        if (target && target.apply) {
+          target.apply(pr);
+        } else {
+          openUnitForm(null, { prefill: pr, ocr: true });
+        }
+      } catch (e) {
+        if (osheet) osheet.close();
+        if (statusEl) statusEl.textContent = '识别失败：' + util.errMsg(e);
+        ui.toast('识别失败：' + util.errMsg(e), 'err', 3600);
+      }
+    }
+    ocrInput.addEventListener('change', function () {
+      var file = ocrInput.files && ocrInput.files[0];
+      ocrInput.value = '';
+      if (!file) return;
+      var target = ocrTarget;
+      ocrTarget = null;
+      doLicenseOcr(file, target);
+    });
+
+    function openUnitForm(existing, opts) {
+      opts = opts || {};
+      var prefill = opts.prefill || null;
       var sheet = ui.openSheet(existing ? '编辑单位' : '新增单位');
       var body = sheet.body;
-      body.appendChild(h('div', 'set-hint', '手动新增的单位只保存在本机（标记「手动」），填写表单时可直接选择；同步和云端更新不会覆盖它，提交包含该单位的记录后主程序会自动收录。'));
+      body.appendChild(h('div', 'set-hint', '手动新增的单位保存在本机（标记「手动」），保存后会自动同步提交到主程序单位库；同步和云端更新不会覆盖它，填写表单时可直接选择。'));
+      if (opts.ocr) {
+        body.appendChild(h('div', 'ocr-note', '已从营业执照识别并填入，请核对（识别可能有误，可直接修改）后保存。'));
+      }
+      var ocrRow = h('div', 'ocr-row');
+      var ocrBtn2 = h('button', 'btn btn-ghost btn-mini', '营业执照识别（拍摄 / 相册）');
+      ocrBtn2.type = 'button';
+      var ocrStat = h('span', 'ocr-inline-status', '');
+      ocrRow.appendChild(ocrBtn2);
+      ocrRow.appendChild(ocrStat);
+      body.appendChild(ocrRow);
       function field(label, id, value, placeholder, required) {
         var wrap = h('div', 'unit-form-field set-field');
         var lb = h('label', 'set-label', label + (required ? ' *' : ''));
@@ -1527,10 +1681,23 @@
         body.appendChild(wrap);
         return inp;
       }
-      var nameInp = field('单位名称', 'unitName', existing ? existing.name : '', '请输入单位名称（必填）', true);
+      var nameInp = field('单位名称', 'unitName', existing ? existing.name : ((prefill && prefill.name) || ''), '请输入单位名称（必填）', true);
+      var licenseInp = field('营业执照代码（统一社会信用代码）', 'unitLicense', existing ? (existing.license_code || '') : ((prefill && prefill.code) || ''), '选填，可由营业执照识别自动填入');
       var contactInp = field('联系人', 'unitContact', existing ? (existing.contact || '') : '', '选填');
       var phoneInp = field('联系电话', 'unitPhone', existing ? (existing.phone || '') : '', '选填');
-      var addrInp = field('地址', 'unitAddress', existing ? (existing.address || '') : '', '选填');
+      var addrInp = field('地址', 'unitAddress', existing ? (existing.address || '') : ((prefill && prefill.address) || ''), '选填');
+      ocrBtn2.addEventListener('click', function () {
+        startOcr({
+          statusEl: ocrStat,
+          apply: function (pr) {
+            if (pr && pr.name) nameInp.value = pr.name;
+            if (pr && pr.code) licenseInp.value = pr.code;
+            if (pr && pr.address && !util.trim(addrInp.value)) addrInp.value = pr.address;
+            ocrStat.textContent = '已识别填入，请核对';
+            ui.toast('已识别并填入，请核对后保存', 'ok');
+          }
+        });
+      });
       var errBox = h('div', 'set-result err');
       body.appendChild(errBox);
       var saveBtn = h('button', 'btn btn-primary btn-block', existing ? '保存修改' : '保存单位');
@@ -1550,12 +1717,14 @@
             return;
           }
         }
+        var licenseCode = util.trim(licenseInp.value).replace(/\s+/g, '').toUpperCase().slice(0, 40);
         var rec = {
           name: name,
           id: existing && existing.id !== undefined ? existing.id : null,
           address: util.trim(addrInp.value),
           contact: util.trim(contactInp.value),
           phone: util.trim(phoneInp.value),
+          license_code: licenseCode,
           note: existing && existing.note ? String(existing.note) : '',
           local: true,
           updated_at: util.isoWithOffset(new Date())
@@ -1565,7 +1734,8 @@
           if (existing && oldName && oldName !== name) await store.del('units', oldName);
           await store.put('units', rec);
           sheet.close();
-          ui.toast(existing ? '已保存单位「' + name + '」' : '已新增单位「' + name + '」', 'ok');
+          ui.toast(existing ? '已保存单位「' + name + '」（正在同步到主程序…）' : '已新增单位「' + name + '」（正在同步到主程序…）', 'ok');
+          triggerUnitsSync();
           app.rerender();
         } catch (e) {
           saveBtn.disabled = false;
@@ -1595,6 +1765,7 @@
           hd.appendChild(chips);
           card.appendChild(hd);
           var subs = [];
+          if (u.license_code) subs.push('营业执照代码：' + u.license_code);
           if (u.address) subs.push('地址：' + u.address);
           var l2 = [];
           if (u.contact) l2.push('联系人：' + u.contact);
@@ -1990,6 +2161,16 @@
         btn.disabled = false;
         btn.textContent = oldText;
       }
+    }
+
+    /* 从分享 / 其他应用打开 JSON：进入导入页后直接填入并弹出解析预览 */
+    if (MF.state && MF.state.pendingShareImport) {
+      var shImp = MF.state.pendingShareImport;
+      MF.state.pendingShareImport = null;
+      fileName = shImp.name || '分享的文件.json';
+      textarea.value = shImp.text || '';
+      hidePreview();
+      try { doPreview(textarea.value, 'file'); } catch (eSh) { ui.toast('导入分享文件失败：' + util.errMsg(eSh), 'err'); }
     }
 
     fileInput.addEventListener('change', function () {

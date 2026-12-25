@@ -130,14 +130,16 @@
   };
 
   /* 3. 表单 / 单位库增量检查 */
-  api.formsCheck = function (baseUrl, token, forms, unitsHash) {
+  api.formsCheck = function (baseUrl, token, forms, unitsHash, localUnits) {
     var url;
     try {
       url = api.apiUrl(baseUrl, '/forms/check');
     } catch (e) {
       return Promise.reject(e);
     }
-    return jsonRequest('POST', url, { forms: forms || {}, units_hash: unitsHash || '' }, token, 15000).then(function (data) {
+    var body = { forms: forms || {}, units_hash: unitsHash || '' };
+    if (Array.isArray(localUnits) && localUnits.length) body.local_units = localUnits;
+    return jsonRequest('POST', url, body, token, 15000).then(function (data) {
       if (!data || data.ok === false || !Array.isArray(data.forms)) {
         throw api.makeError('BAD_RESPONSE', '表单同步响应异常', 200, data);
       }

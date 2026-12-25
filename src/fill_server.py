@@ -326,7 +326,8 @@ def _handle_forms_check(handler):
         return
     if not isinstance(body, dict):
         body = {}
-    res = fill_store.check_forms(body.get("forms") or {}, body.get("units_hash") or "", member=member)
+    res = fill_store.check_forms(body.get("forms") or {}, body.get("units_hash") or "", member=member,
+                                 local_units=body.get("local_units"))
     res["member"] = {"id": member["id"], "name": member["name"]}
     res["server_time"] = fill_store.iso_now()
     _json(handler, res, 200)

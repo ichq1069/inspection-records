@@ -283,6 +283,29 @@
     return { per_unit: Math.max(1, Math.floor(Number(uq.per_unit) || 1)), units: units, used: used };
   }
 
+  /* 所选单位是否已占满单位配额（占满时仍允许填写，提交时确认是否强制推送到主程序） */
+  function unitNeedsForce(session, field, unitName) {
+    var qinfo = quotaUnitInfo(session.form, field, session);
+    if (!qinfo) return false;
+    var un = util.trim(String(unitName == null ? '' : unitName));
+    if (!un || qinfo.units.indexOf(un) < 0) return false;
+    return (Math.floor(Number(qinfo.used[un]) || 0)) >= qinfo.per_unit;
+  }
+
+  function computeForceQuota(session) {
+    var fields = session.form.fields || [];
+    for (var i = 0; i < fields.length; i++) {
+      var field = fields[i];
+      if (!field || ftype(field) !== 'unit') continue;
+      if (!quotaUnitInfo(session.form, field, session)) continue;
+      var u = session.data[field.id];
+      var un = util.trim((u && typeof u === 'object') ? (u.name == null ? '' : String(u.name)) : '');
+      if (!un) continue;
+      if (unitNeedsForce(session, field, un)) return { fid: field.id, unit: un };
+    }
+    return null;
+  }
+
   function plainForm(f) {
     return {
       id: String(f.id),
@@ -336,6 +359,10 @@
       snapshotFallback: false,
       reviseOfAccepted: false,
       excludeUnit: '',
+      forceQuota: false,
+      forceQuotaUnit: '',
+      forceQuotaField: '',
+      forceQuotaAck: false,
       baseStamp: '',
       dropExtra: false,
       syncedRecord: null,
@@ -672,11 +699,7 @@
         if (!uqInfo.units.length) return '可填报单位名单为空，请先同步表单和单位库';
         if (uname === '') return '请选择「' + label + '」的单位（仅限配额单位名单）';
         if (uqInfo.units.indexOf(uname) < 0) return '「' + uname + '」不在本次可填报的单位名单中';
-        var nUsed = Math.floor(Number(uqInfo.used[uname]) || 0);
-        if (nUsed >= uqInfo.per_unit) {
-          if (uqInfo.per_unit === 1) return '「' + uname + '」已填报（每个单位限 1 份）';
-          return '「' + uname + '」已填报 ' + nUsed + '/' + uqInfo.per_unit + ' 份，名额已满';
-        }
+        /* 已填满的单位仍可选择，提交时确认后强制推送，由管理员对比前期数据选择合并或删除 */
         return '';
       }
       if (req && uname === '') return '请填写「' + label + '」的单位名称';
@@ -1128,7 +1151,7 @@
     sheet.body.appendChild(search);
     var tip = null;
     if (restrict) {
-      tip = h('div', 'unit-quota-tip', '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + perUnit + ' 份（已满的单位不可选择）');
+      tip = h('div', 'unit-quota-tip', '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + perUnit + ' 份；已填满的单位仍可选择并强制推送，由管理员对比前期数据后合并或删除');
       sheet.body.appendChild(tip);
     }
     var listEl = h('div', 'unit-list');
@@ -1151,16 +1174,22 @@
           var full = restrict && used >= perUnit;
           var item = h('button', 'unit-item' + (full ? ' unit-item-full' : ''));
           item.type = 'button';
-          item.appendChild(h('div', 'unit-item-name', full ? (unit.name + '（名额已满）') : unit.name));
+          item.appendChild(h('div', 'unit-item-name', full ? (unit.name + '（名额已满 · 可强制推送）') : unit.name));
           var sub = [];
-          if (restrict) sub.push('已填 ' + used + '/' + perUnit + (full ? ' · 已满' : ''));
+          if (restrict) sub.push('已填 ' + used + '/' + perUnit + (full ? ' · 已满，可选强制推送' : ''));
           if (unit.address) sub.push(String(unit.address));
           if (unit.contact) sub.push('联系人：' + unit.contact);
           if (unit.phone) sub.push('电话：' + unit.phone);
           if (sub.length) item.appendChild(h('div', 'unit-item-sub', sub.join(' · ')));
           item.addEventListener('click', function () {
             if (full) {
-              ui.toast('「' + unit.name + '」名额已满（每个单位限 ' + perUnit + ' 份）', 'info');
+              var okForce = false;
+              try {
+                okForce = window.confirm('「' + unit.name + '」已填报 ' + used + '/' + perUnit + ' 份（单位配额名额已满）。\n\n仍要选择该单位并强制推送到主程序吗？\n推送后由管理员对比前期数据，选择合并或删除。');
+              } catch (eCf) { okForce = false; }
+              if (!okForce) return;
+              sheet.close();
+              onPick(unit, true);
               return;
             }
             sheet.close();
@@ -1365,7 +1394,18 @@
           subInputs[sd.key] = inp2;
         })(subDefs[si]);
       }
-      function applyPickedUnit(unit) {
+      var qtip = null;
+      function refreshForceTip() {
+        if (!qtip) return;
+        if (session.forceQuota && session.forceQuotaField === field.id) {
+          qtip.className = 'field-tip unit-quota-force';
+          qtip.textContent = '「' + (session.forceQuotaUnit || '') + '」已填报数据：提交时将强制推送到主程序，由管理员对比前期数据后选择合并或删除。';
+        } else {
+          qtip.className = 'field-tip';
+          qtip.textContent = '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + (uqInfo ? uqInfo.per_unit : 1) + ' 份（已满单位仍可选择强制推送，由管理员对比前期数据后处理）';
+        }
+      }
+      function applyPickedUnit(unit, force) {
         var prev = (session.data[field.id] && typeof session.data[field.id] === 'object') ? session.data[field.id] : {};
         var same = String(prev.name || '') === String(unit.name || '');
         var nu = {
@@ -1379,6 +1419,15 @@
         subInputs.contact.value = nu.contact;
         subInputs.phone.value = nu.phone;
         setValue(session, field, nu);
+        if (quotaField) {
+          var needForce = unitNeedsForce(session, field, nu.name);
+          var useForce = !!force && needForce;
+          session.forceQuota = useForce;
+          session.forceQuotaField = useForce ? field.id : '';
+          session.forceQuotaUnit = useForce ? nu.name : '';
+          session.forceQuotaAck = false;
+          refreshForceTip();
+        }
       }
       pickBtn.addEventListener('click', function () {
         var qinfo = quotaUnitInfo(session.form, field, session);
@@ -1396,8 +1445,14 @@
       });
       if (quotaField) {
         nameInp.addEventListener('click', function () { pickBtn.click(); });
-        var qtip = h('div', 'field-tip', '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + uqInfo.per_unit + ' 份（已满的单位不可选择）');
+        qtip = h('div', 'field-tip', '');
         ctl.insertBefore(qtip, subInputs.address || null);
+        if (u.name && unitNeedsForce(session, field, u.name)) {
+          session.forceQuota = true;
+          session.forceQuotaField = field.id;
+          session.forceQuotaUnit = u.name;
+        }
+        refreshForceTip();
       }
       dom.focusEl = nameInp;
     } else if (t === 'image') {
@@ -1703,6 +1758,31 @@
       showErrors(session, errs);
       return;
     }
+    /* 单位配额已满：确认后强制推送，由主程序管理员对比前期数据后合并或删除 */
+    if (session.mode !== 'synced') {
+      var fqNeed = computeForceQuota(session);
+      if (fqNeed) {
+        if (!session.forceQuotaAck) {
+          var okFq = false;
+          try {
+            okFq = window.confirm('「' + fqNeed.unit + '」已填报数据（单位配额名额已满）。\n\n确定强制推送到主程序吗？\n推送后由管理员对比前期数据，选择合并或删除。');
+          } catch (eFq) { okFq = false; }
+          if (!okFq) return;
+          session.forceQuotaAck = true;
+        }
+        session.forceQuota = true;
+        session.forceQuotaField = fqNeed.fid;
+        session.forceQuotaUnit = fqNeed.unit;
+      } else {
+        session.forceQuota = false;
+        session.forceQuotaField = '';
+        session.forceQuotaUnit = '';
+      }
+    } else {
+      session.forceQuota = false;
+      session.forceQuotaField = '';
+      session.forceQuotaUnit = '';
+    }
     var data = collectData(session);
     if (session.mode === 'synced') {
       var changes = buildChangeList(session, data);
@@ -1736,7 +1816,7 @@
       }
       var record;
       if (prev) {
-        record = Object.assign({}, prev, { data: data, status: 'pending', last_error: '', updated_at: now });
+        record = Object.assign({}, prev, { data: data, status: 'pending', last_error: '', force_quota: !!session.forceQuota, updated_at: now });
         if (record.attempts === null || record.attempts === undefined) record.attempts = 0;
       } else if (session.mode === 'synced') {
         record = {
@@ -1751,6 +1831,7 @@
           original_version: session.originalVersion || (session.syncedRecord && session.syncedRecord.form_version) || session.form.version,
           original_unit: session.excludeUnit || '',
           original_data: session.originalData ? util.clone(session.originalData) : null,
+          force_quota: false,
           attempts: 0,
           last_error: '',
           created_at: now,
@@ -1764,6 +1845,7 @@
           filled_at: now,
           data: data,
           status: 'pending',
+          force_quota: !!session.forceQuota,
           attempts: 0,
           last_error: '',
           created_at: now,
@@ -1792,6 +1874,9 @@
       } else if (prev) {
         ui.toast('修改已保存，等待同步', 'ok');
         target = '#/records?tab=outbox';
+      } else if (session.forceQuota) {
+        ui.toast('已保存，待同步 1 条（强制推送，管理员将对比前期数据后合并或删除）', 'ok', 3400);
+        target = '#/home';
       } else {
         ui.toast('已保存，待同步 1 条', 'ok');
         target = '#/home';

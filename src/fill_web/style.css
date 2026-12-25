@@ -574,4 +574,20 @@ body.route-messages .view { padding-bottom: 30px; }
 .unit-form-field .set-label { display: block; margin-bottom: 5px; }
 .units-search { margin-bottom: 10px; }
 .todo-meta-pending { color: #b45309; font-weight: 600; }
+.st-gray { border-left-color: #94a3b8; }
+.ob-ignored { font-size: 13.5px; color: #64748b; margin-top: 6px; line-height: 1.5; word-break: break-word; background: #f1f5f9; border-radius: 8px; padding: 6px 9px; }
+.unit-quota-force { color: #92400e; background: #fef3c7; border-radius: 8px; padding: 6px 9px; line-height: 1.5; margin-top: 6px; }
+.units-head { flex-wrap: wrap; }
+.units-head .ph-left { flex: 1 1 100%; margin-right: 0; }
+.units-head .head-btns { width: 100%; margin-top: 8px; }
+.units-head .head-btns .btn { flex: 1; padding: 0 10px; }
+.head-btns { display: flex; flex: none; align-items: center; }
+.head-btns .btn { padding: 0 12px; }
+.head-btns .btn + .btn { margin-left: 8px; }
+.ocr-row { display: flex; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.ocr-row .btn { margin-right: 8px; }
+.ocr-inline-status { font-size: 12.5px; color: #1a4392; }
+.ocr-status { font-size: 14px; color: #1a4392; text-align: center; padding: 10px 6px; }
+.ocr-tip { font-size: 13px; color: #5b6b82; line-height: 1.6; }
+.ocr-note { font-size: 13px; color: #92400e; background: #fef3c7; border-radius: 8px; padding: 6px 9px; line-height: 1.5; margin-bottom: 8px; }
 

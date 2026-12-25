@@ -86,7 +86,7 @@
       var n = 0;
       for (var i = 0; i < (list || []).length; i++) {
         var st = list[i] && list[i].status;
-        if (st !== 'uploading') n++;
+        if (st !== 'uploading' && st !== 'ignored') n++;
       }
       return n;
     } catch (e) { return 0; }

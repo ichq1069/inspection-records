@@ -160,13 +160,14 @@
           if (!it || typeof it !== 'object') continue;
           var nm = (it.name === null || it.name === undefined) ? '' : util.trim(it.name);
           if (!nm) continue;
+          var prevUnit = oldUnitByName[nm];
           var srvUnit = {
             name: nm,
             address: it.address == null ? '' : String(it.address),
             contact: it.contact == null ? '' : String(it.contact),
-            phone: it.phone == null ? '' : String(it.phone)
+            phone: it.phone == null ? '' : String(it.phone),
+            license_code: it.license_code == null ? ((prevUnit && prevUnit.license_code) ? String(prevUnit.license_code) : '') : String(it.license_code)
           };
-          var prevUnit = oldUnitByName[nm];
           if (prevUnit && prevUnit.id !== undefined && prevUnit.id !== null) srvUnit.id = prevUnit.id;
           units.push(srvUnit);
         }
@@ -393,6 +394,8 @@
         server_stamp: it.record_updated_at || '',
         snapshot_fallback: !!it.snapshot_fallback,
         pending: Number(it.pending) || 0,
+        conflict: Number(it.conflict) || 0,
+        quota_conflict: (Number(it.conflict) === 1) ? 1 : 0,
         data: (it.data && typeof it.data === 'object') ? it.data : {},
         flags: flags,
         from_server: true
@@ -769,6 +772,7 @@
           payloadRec.revise = true;
           if (cc.rec.base_stamp) payloadRec.base_stamp = String(cc.rec.base_stamp);
         }
+        if (cc.rec.force_quota) payloadRec.force_quota = true;
         payload.records.push(payloadRec);
       }
       fd.append('payload', JSON.stringify(payload));
@@ -857,6 +861,7 @@
           var prevSynced = null;
           try { prevSynced = await store.get('synced', rec2.record_uid); } catch (e3b) { prevSynced = null; }
           var isUpdated = rr.status === 'updated';
+          var isConflict = !!rr.quota_conflict;
           var synced = {
             record_uid: rec2.record_uid,
             record_id: (rr.record_id !== undefined && rr.record_id !== null) ? rr.record_id : (prevSynced ? prevSynced.record_id : null),
@@ -869,7 +874,9 @@
             revised_at: rr.revised_at || (isUpdated ? nowDone : ((prevSynced && prevSynced.revised_at) || '')),
             server_stamp: rr.record_updated_at || (prevSynced && prevSynced.server_stamp) || '',
             snapshot_fallback: false,
-            pending: (prevSynced && prevSynced.pending) ? prevSynced.pending : 0,
+            pending: isConflict ? 1 : ((rr.pending && !isUpdated) ? 1 : 0),
+            conflict: isConflict ? 1 : 0,
+            quota_conflict: isConflict ? 1 : 0,
             flags: rr.content_mismatch && !isUpdated ? 'conflict' : ''
           };
           await store.put('synced', synced);
@@ -878,6 +885,7 @@
             try { await store.del('blobs', item.atts[z].uid); } catch (e4) { /* 忽略 */ }
           }
           summary.uploaded++;
+          if (isConflict) summary.conflicts = (summary.conflicts || 0) + 1;
         } else if (rr.status === 'rejected') {
           var lrec = null;
           try { lrec = await store.get('outbox', rec2.record_uid); } catch (e5) { lrec = rec2; }
@@ -906,7 +914,7 @@
 
   async function doRun(opts) {
     var manual = !!(opts && opts.manual);
-    var summary = { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, pulled: 0, total: 0, error: '', offline: false, unauthorized: false, disabled: false };
+    var summary = { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, pulled: 0, total: 0, conflicts: 0, units_added: 0, units_msg: '', error: '', offline: false, unauthorized: false, disabled: false };
     var ident = store.currentIdentity();
     var baseUrl = baseUrlFor(ident);
     MF.bus.emit('sync:start', { manual: manual });
@@ -960,9 +968,26 @@
     }
     var unitsHash = '';
     try { unitsHash = await store.kvGet('units_hash', ''); } catch (e2) { unitsHash = ''; }
+    /* 本机手动新增（未同步）的单位随本次同步提交到主程序单位库 */
+    var localUnitsPayload = [];
+    try {
+      var allLocalUnits = await store.getAll('units');
+      for (var lui = 0; lui < (allLocalUnits || []).length; lui++) {
+        var luIt = allLocalUnits[lui];
+        if (!luIt || !luIt.local || !luIt.name) continue;
+        localUnitsPayload.push({
+          name: String(luIt.name),
+          contact: String(luIt.contact || ''),
+          phone: String(luIt.phone || ''),
+          address: String(luIt.address || ''),
+          note: String(luIt.note || ''),
+          license_code: String(luIt.license_code || '')
+        });
+      }
+    } catch (eLu0) { localUnitsPayload = []; }
     var res = null;
     try {
-      res = await api.formsCheck(baseUrl, ident.token, reqForms, unitsHash || '');
+      res = await api.formsCheck(baseUrl, ident.token, reqForms, unitsHash || '', localUnitsPayload);
     } catch (e3) {
       var st = e3 && e3.status ? e3.status : 0;
       if (st === 401) {
@@ -1004,6 +1029,17 @@
       summary.error = 'apply_failed';
       if (manual) MF.ui.toast('保存表单数据失败：' + util.errMsg(e4), 'err');
       return summary;
+    }
+    if (res && res.local_units) {
+      var luAdded = Array.isArray(res.local_units.added) ? res.local_units.added.length : 0;
+      var luUpdated = Array.isArray(res.local_units.updated) ? res.local_units.updated.length : 0;
+      if (luAdded || luUpdated) {
+        var luBits = [];
+        if (luAdded) luBits.push('新增 ' + luAdded + ' 家');
+        if (luUpdated) luBits.push('补充 ' + luUpdated + ' 家');
+        summary.units_added = luAdded;
+        summary.units_msg = '已把本机新增单位同步到主程序单位库（' + luBits.join('，') + '）';
+      }
     }
 
     /* 3.5 管理员退回的记录：拉取并放入待同步，等待队员修改后重新提交 */
@@ -1054,6 +1090,12 @@
     if (!summary.error) {
       summary.ok = true;
       if (manual) MF.ui.toast('同步完成：' + txt, summary.rejected > 0 ? 'info' : 'ok');
+    }
+    if (!summary.error && summary.units_msg) {
+      try { MF.ui.toast(summary.units_msg, 'ok', 3400); } catch (eUm) { /* 忽略 */ }
+    }
+    if (!summary.error && summary.conflicts > 0) {
+      try { MF.ui.toast('有 ' + summary.conflicts + ' 条强制推送记录已送达主程序，等待管理员对比前期数据后合并或删除', 'info', 4600); } catch (eCm) { /* 忽略 */ }
     }
     return summary;
   }

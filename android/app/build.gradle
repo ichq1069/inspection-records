@@ -10,8 +10,8 @@ android {
         applicationId 'com.ichq1069.memberfill'
         minSdk 24
         targetSdk 34
-        versionCode 14
-        versionName '1.13.0'
+        versionCode 15
+        versionName '1.14.0'
     }
 
     compileOptions {
@@ -51,6 +51,8 @@ android {
 dependencies {
     implementation 'androidx.webkit:webkit:1.11.0'
     implementation 'androidx.core:core:1.13.1'
+    // ML Kit 中文离线文字识别（营业执照 OCR，首次使用时可能需下载模型或随 APK 打包）
+    implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
     // ZXing core 3.5.3（Apache-2.0）内置为本地 jar，避免 CI 解析 Maven Central 时被 429 限流
     implementation files('libs/zxing-core-3.5.3.jar')
 }

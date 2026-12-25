@@ -13,6 +13,7 @@
     syncing: false,
     syncProgress: null,
     renderSeq: 0,
+    pendingShareImport: null,
     settingsInputs: { serverUrl: '', pairCode: '' }
   };
   MF.state = state;
@@ -103,7 +104,9 @@
     try {
       if (store.hasDb()) {
         var list = await store.getAll('outbox');
-        n = (list || []).length;
+        for (var i = 0; i < (list || []).length; i++) {
+          if (list[i] && list[i].status !== 'ignored') n++;
+        }
       }
     } catch (e) {
       n = 0;
@@ -257,6 +260,103 @@
     MF.sync.run({ manual: true }).catch(function () {});
   }
 
+  /* ---------------- 分享 / 其他应用打开 JSON 文件 ---------------- */
+  async function importSharedUnits(units, fileName) {
+    var now = util.isoWithOffset(new Date());
+    var n = 0;
+    for (var i = 0; i < units.length; i++) {
+      var u = units[i];
+      if (!u || typeof u !== 'object') continue;
+      var nm = util.trim(u.name != null ? String(u.name) : '');
+      if (!nm || nm.length > 60) continue;
+      var existing = null;
+      try { existing = await store.get('units', nm); } catch (e0) { existing = null; }
+      var rec = {
+        name: nm,
+        id: (existing && existing.id !== undefined && existing.id !== null) ? existing.id : ((u.id !== undefined && u.id !== null) ? u.id : null),
+        address: (existing && existing.address) ? String(existing.address) : String(u.address || ''),
+        contact: (existing && existing.contact) ? String(existing.contact) : String(u.contact || ''),
+        phone: (existing && existing.phone) ? String(existing.phone) : String(u.phone || ''),
+        license_code: (existing && existing.license_code) ? String(existing.license_code) : String(u.license_code || ''),
+        note: (existing && existing.note) ? String(existing.note) : String(u.note || ''),
+        local: existing ? !!existing.local : true,
+        updated_at: now
+      };
+      await store.put('units', rec);
+      n++;
+    }
+    if (n) {
+      try {
+        if (MF.sync && store.pairedIdentity && store.pairedIdentity()) {
+          setTimeout(function () {
+            try { if (!MF.sync.isRunning()) MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ }); } catch (eS) { /* 忽略 */ }
+          }, 150);
+        }
+      } catch (eS0) { /* 忽略 */ }
+    }
+    return n;
+  }
+
+  function handleSharedImport(rawText, fileName) {
+    var text = String(rawText == null ? '' : rawText);
+    var name = String(fileName || '分享的文件.json');
+    if (!util.trim(text)) { ui.toast('分享的文件内容为空', 'err'); return false; }
+    if (!store.hasDb()) { ui.toast('请先配对后再导入数据', 'info'); navigate('#/settings'); return false; }
+    var parsed = null;
+    try { parsed = JSON.parse(util.trim(text).replace(/^\ufeff/, '')); } catch (e1) { parsed = null; }
+    if (parsed && typeof parsed === 'object' && parsed.format === 'xf-units' && Array.isArray(parsed.units)) {
+      var cnt = parsed.units.length;
+      var okU = false;
+      try {
+        okU = window.confirm('收到分享的单位名录「' + name + '」（' + cnt + ' 家单位）。\n\n是否导入到本机单位库？导入后会随同步提交到主程序单位库。');
+      } catch (e2) { okU = false; }
+      if (!okU) return false;
+      (async function () {
+        try {
+          var added = await importSharedUnits(parsed.units, name);
+          ui.toast('已导入 ' + added + ' 家单位到本机单位库', 'ok', 3200);
+          if (state.route.name === 'units') renderRoute(); else navigate('#/units');
+        } catch (e3) {
+          ui.toast('导入单位名录失败：' + util.errMsg(e3), 'err');
+        }
+      })();
+      return true;
+    }
+    var res = MF.importer.parseAnyText(text, 'file');
+    if (!res || !res.ok) {
+      ui.toast('分享的文件无法识别为可导入的表单数据' + (res && res.message ? ('：' + res.message) : ''), 'err', 3800);
+      return false;
+    }
+    var desc = res.bundle
+      ? ('云端表单包（' + ((res.bundle.plans || []).length) + ' 个表单）')
+      : ('表单「' + (res.plan.form.name || '未命名表单') + '」v' + (res.plan.form.version || 1));
+    var ok = false;
+    try {
+      ok = window.confirm('收到分享的文件「' + name + '」\n识别为：' + desc + '\n\n是否进入「导入表单」并导入数据？');
+    } catch (e4) { ok = false; }
+    if (!ok) return false;
+    state.pendingShareImport = { text: text, name: name };
+    if (state.route.name === 'import') renderRoute(); else navigate('#/import');
+    return true;
+  }
+
+  function checkSharedJson() {
+    try {
+      if (!window.XFNative || typeof window.XFNative.consumeSharedJson !== 'function') return false;
+      var raw = window.XFNative.consumeSharedJson();
+      if (!raw) return false;
+      var obj = null;
+      try { obj = JSON.parse(String(raw)); } catch (e0) { return false; }
+      if (!obj || !obj.text) return false;
+      return handleSharedImport(obj.text, obj.name || '分享的文件.json');
+    } catch (e) { return false; }
+  }
+  try {
+    window.XFShareEvent = function () {
+      try { checkSharedJson(); } catch (e1) { /* 忽略 */ }
+    };
+  } catch (e2) { /* 忽略 */ }
+
   function applyProgress(p) {
     if (!p) return;
     var nodes = document.querySelectorAll('.js-sync-progress');
@@ -326,6 +426,7 @@
     renderRoute();
     refreshBadge();
     refreshMsgBadge();
+    setTimeout(function () { try { checkSharedJson(); } catch (eSh0) { /* 忽略 */ } }, 260);
     if (dbOk && ident && ident.token && MF.presence) {
       try { MF.presence.start(); } catch (ePr) { /* 忽略 */ }
     }
@@ -397,6 +498,8 @@
     startSync: startSync,
     openCurrentDb: openCurrentDb,
     onQrScanned: onQrScanned,
+    checkSharedJson: checkSharedJson,
+    handleSharedImport: handleSharedImport,
     isCurrent: function (seq) { return state.renderSeq === seq; }
   };
   try {

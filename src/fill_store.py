@@ -62,9 +62,58 @@ def units_snapshot():
     out = []
     for u in db.list_units():
         out.append({"name": u.get("name") or "", "address": u.get("address") or "",
-                    "contact": u.get("contact") or "", "phone": u.get("phone") or ""})
+                    "contact": u.get("contact") or "", "phone": u.get("phone") or "",
+                    "license_code": u.get("license_code") or ""})
     out.sort(key=lambda x: x["name"])
     return out
+
+
+def ingest_member_units(local_units):
+    """把队员端手动新增的单位同步到主程序单位库：不存在则新增；已存在则只补齐空字段（不覆盖管理员已有内容）。"""
+    added, updated = [], []
+    if not isinstance(local_units, (list, tuple)):
+        return {"added": added, "updated": updated}
+    for it in list(local_units)[:300]:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "").strip()[:60]
+        if not name:
+            continue
+        try:
+            contact = str(it.get("contact") or "").strip()[:40]
+            phone = str(it.get("phone") or "").strip()[:40]
+            address = str(it.get("address") or "").strip()[:120]
+            note = str(it.get("note") or "").strip()[:200]
+            lic = str(it.get("license_code") or "").strip().replace(" ", "").upper()[:40]
+            existing = db.get_unit_by_name(name)
+            if existing is None:
+                db.create_unit(name, contact, phone, address, note or "由队员端新增", tags=[], license_code=lic)
+                added.append(name)
+                continue
+            nc = existing.get("contact") or ""
+            np = existing.get("phone") or ""
+            na = existing.get("address") or ""
+            nl = existing.get("license_code") or ""
+            changed = False
+            if not nc and contact:
+                nc = contact
+                changed = True
+            if not np and phone:
+                np = phone
+                changed = True
+            if not na and address:
+                na = address
+                changed = True
+            if not nl and lic:
+                nl = lic
+                changed = True
+            if changed:
+                db.update_unit(existing["id"], name, nc, np, na, existing.get("note") or "",
+                               tags=existing.get("tags") or [], license_code=nl)
+                updated.append(name)
+        except Exception:
+            continue
+    return {"added": added, "updated": updated}
 
 
 def units_minimal():
@@ -356,23 +405,25 @@ def quota_used(member_id, form_id):
                              (int(member_id), form_id)).fetchone()[0])
 
 
-def check_forms(have, client_units_hash, member=None):
+def check_forms(have, client_units_hash, member=None, local_units=None):
     """队员端同步检查：按指定队员过滤表单；返回高于本地版本的表单、不可填表单 id、当前有效表单 id、
-    每人配额用量（quotas）、单位配额名单与用量（unit_quotas）、单位库（变更时）及 units_hash。"""
+    每人配额用量（quotas）、单位配额名单与用量（unit_quotas）、单位库（变更时）及 units_hash。
+    local_units：队员端手动新增的单位（会先导入主程序单位库，再返回更新后的单位库与哈希）。"""
     if not isinstance(have, dict):
         have = {}
     member_id = int(member["id"]) if member else 0
     forms, withdrawn, active, quotas, unit_quotas, notify_map = [], [], [], {}, {}, {}
+    local_units_res = ingest_member_units(local_units) if local_units else {"added": [], "updated": []}
     all_units = db.list_units()
     db_unit_names = sorted([str(u.get("name") or "").strip() for u in all_units if str(u.get("name") or "").strip()])
     with db.connect() as c:
         rows = c.execute("SELECT * FROM fill_forms").fetchall()
         used_map = {}
         if member_id:
-            for ur in c.execute("SELECT form_id, COUNT(*) AS n FROM fill_submissions WHERE member_id=? AND status='accepted' GROUP BY form_id", (member_id,)).fetchall():
+            for ur in c.execute("SELECT form_id, COUNT(*) AS n FROM fill_submissions WHERE member_id=? AND status='accepted' AND conflict=0 GROUP BY form_id", (member_id,)).fetchall():
                 used_map[ur["form_id"]] = int(ur["n"])
         unit_used = {}
-        for ur in c.execute("SELECT form_id, unit_name, COUNT(*) AS n FROM fill_submissions WHERE status='accepted' AND unit_name<>'' GROUP BY form_id, unit_name").fetchall():
+        for ur in c.execute("SELECT form_id, unit_name, COUNT(*) AS n FROM fill_submissions WHERE status='accepted' AND conflict=0 AND unit_name<>'' GROUP BY form_id, unit_name").fetchall():
             unit_used.setdefault(ur["form_id"], {})[ur["unit_name"]] = int(ur["n"])
     for r in rows:
         fid = r["id"]
@@ -423,7 +474,7 @@ def check_forms(have, client_units_hash, member=None):
     units, uh = _units_if_changed(client_units_hash)
     return {"ok": True, "forms": forms, "withdrawn": withdrawn, "active": active, "quotas": quotas,
             "unit_quotas": unit_quotas, "notify_members": notify_map, "forms_ver": forms_signature(member_id),
-            "units": units, "units_hash": uh}
+            "units": units, "units_hash": uh, "local_units": local_units_res}
 
 
 def forms_signature(member_id):
@@ -1510,7 +1561,7 @@ def my_submissions(member_id, limit=500):
         rows = c.execute(
             "SELECT s.*, r.data AS rec_data, r.updated_at AS rec_updated_at, r.pending AS rec_pending, "
             "r.deleted_at AS rec_deleted_at FROM fill_submissions s LEFT JOIN records r ON r.id = s.record_id "
-            "WHERE s.member_id=? AND s.status='accepted' "
+            "WHERE s.member_id=? AND (s.status='accepted' OR s.conflict=2) "
             "ORDER BY COALESCE(NULLIF(s.revised_at,''), s.received_at) DESC, s.rowid DESC LIMIT ?",
             (int(member_id), lim)).fetchall()
     items = []
@@ -1524,7 +1575,11 @@ def my_submissions(member_id, limit=500):
                 rec_data = json.loads(r["rec_data"] or "{}")
             except Exception:
                 rec_data = None
-        record_deleted = bool(r["rec_deleted_at"]) or (r["record_id"] is not None and rec_data is None)
+        try:
+            conflict_n = int(r["conflict"] or 0)
+        except Exception:
+            conflict_n = 0
+        record_deleted = bool(r["rec_deleted_at"]) or (r["record_id"] is not None and rec_data is None) or conflict_n == 2
         data = {}
         if isinstance(rec_data, dict):
             data = dict(rec_data)
@@ -1556,7 +1611,9 @@ def my_submissions(member_id, limit=500):
             "revised_at": r["revised_at"] or "",
             "record_updated_at": r["rec_updated_at"] or "",
             "record_deleted": record_deleted,
-            "pending": int(r["rec_pending"] or 0),
+            "pending": int(r["rec_pending"] or 0) if conflict_n != 2 else 0,
+            "conflict": conflict_n,
+            "quota_conflict": conflict_n == 1,
             "data": data,
             "form": form,
             "snapshot_fallback": bool(fallback),
@@ -1618,7 +1675,7 @@ def _save_rejected(record_uid, member, form_id, form_name, form_version, data, a
     unit_name = str(unit_name or "").strip()[:60]
     with db.connect() as c:
         if existing and c.execute("SELECT 1 FROM fill_submissions WHERE record_uid=?", (record_uid,)).fetchone():
-            c.execute("UPDATE fill_submissions SET status='rejected', record_id=NULL, message=?, unit_name=? WHERE record_uid=?",
+            c.execute("UPDATE fill_submissions SET status='rejected', record_id=NULL, conflict=0, message=?, unit_name=? WHERE record_uid=?",
                       (text, unit_name, record_uid))
         else:
             c.execute(
@@ -1706,6 +1763,205 @@ def _collect_attachment_uids(obj, out=None):
     return out
 
 
+def _conflict_form_fields(sub):
+    fid_v = int(sub.get("form_version") or 0)
+    form, fallback = _form_snapshot_for(sub.get("form_id"), fid_v)
+    return (form or {}), ((form or {}).get("fields") or []), bool(fallback)
+
+
+def _quota_conflict_prev_records(template_id, field_id, unit_name, exclude_rid):
+    """查找同一表单、同一受检单位已入库的前期记录（非待确认、未删除）。"""
+    out = []
+    target = str(unit_name or "").strip()
+    with db.connect() as c:
+        rows = c.execute("SELECT id, data, created_at, updated_at, owner_name FROM records "
+                         "WHERE template_id=? AND deleted_at IS NULL AND pending=0 ORDER BY id DESC",
+                         (template_id,)).fetchall()
+    for r in rows:
+        try:
+            rid = int(r["id"])
+            if exclude_rid and rid == int(exclude_rid):
+                continue
+            d = json.loads(r["data"] or "{}")
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if target:
+            nm = db.quota_unit_name_from_data(field_id, d) if field_id else ""
+            if str(nm or "").strip() != target:
+                continue
+        out.append({"id": rid, "data": d, "owner_name": r["owner_name"] or "",
+                    "created_at": r["created_at"] or "", "updated_at": r["updated_at"] or ""})
+    return out
+
+
+def get_quota_conflict_context(record_uid):
+    """配额冲突处理对话框所需数据：本次提交（待确认记录）与同单位前期记录列表。"""
+    s = get_submission(record_uid)
+    if not s:
+        raise ValueError("收件记录不存在")
+    if int(s.get("conflict") or 0) != 1:
+        raise ValueError("该提交不是待处理的配额冲突，可能已处理")
+    new_rid = int(s.get("record_id") or 0)
+    new_data = {}
+    if new_rid:
+        try:
+            nr = db.get_record(new_rid)
+            new_data = nr.get("data") or {}
+        except Exception:
+            new_data = {}
+    form, fields, fallback = _conflict_form_fields(s)
+    with db.connect() as c:
+        frow = c.execute("SELECT * FROM fill_forms WHERE id=?", (s.get("form_id"),)).fetchone()
+    if frow is None:
+        raise ValueError("表单不存在或已删除")
+    uq = _unit_quota_public(frow)
+    field_id = _quota_field_id_for_form_row(frow, uq)
+    prev_records = _quota_conflict_prev_records(frow["template_id"], field_id, s.get("unit_name") or "", new_rid)
+    return {"submission": s, "form": form, "fields": fields, "snapshot_fallback": fallback,
+            "template_id": frow["template_id"], "unit_quota": uq, "unit_field_id": field_id,
+            "unit_name": s.get("unit_name") or "", "new_record_id": new_rid, "new_data": new_data,
+            "prev_records": prev_records}
+
+
+def _merge_conflict_value(field, prev_v, new_v, pick):
+    t = field.get("type")
+    empty_val = [] if t in ("image", "file", "checkbox", "multiselect") else ""
+    if pick == "prev":
+        return prev_v if prev_v is not None else empty_val
+    if pick == "new":
+        return new_v if new_v is not None else empty_val
+
+    def is_empty(v):
+        if v is None:
+            return True
+        if isinstance(v, str):
+            return v.strip() == ""
+        if isinstance(v, (list, dict)):
+            return len(v) == 0
+        return False
+
+    if not is_empty(new_v):
+        return new_v
+    if prev_v is not None:
+        return prev_v
+    return empty_val
+
+
+def resolve_quota_conflict(record_uid, action, existing_record_id=None, choices=None):
+    """处理强制推送产生的配额冲突。
+
+    action = "merge"        按 choices（字段 id → "prev" / "new"）合并为一条，更新前期记录并删除本次待确认记录；
+             "delete_new"   删除本次提交，保留前期数据；
+             "replace_prev" 删除前期记录（移入回收站）并采用本次提交入库。
+    返回 {"ok": True, "action", "record_id", "record_uid"}；失败抛 ValueError。
+    """
+    action = str(action or "").strip()
+    s = get_submission(record_uid)
+    if not s:
+        raise ValueError("收件记录不存在")
+    if int(s.get("conflict") or 0) != 1:
+        raise ValueError("该提交不是待处理的配额冲突，可能已处理")
+    if s.get("status") != "accepted" or not s.get("record_id"):
+        raise ValueError("该提交状态异常，无法处理")
+    new_rid = int(s["record_id"])
+    try:
+        nr = db.get_record(new_rid)
+    except Exception:
+        raise ValueError("本次提交对应的待确认记录不存在")
+    form, fields, _fb = _conflict_form_fields(s)
+    with db.connect() as c:
+        frow = c.execute("SELECT * FROM fill_forms WHERE id=?", (s.get("form_id"),)).fetchone()
+    if frow is None:
+        raise ValueError("表单不存在或已删除")
+    template_id = frow["template_id"]
+    uq = _unit_quota_public(frow)
+    field_id = _quota_field_id_for_form_row(frow, uq)
+    unit_name = s.get("unit_name") or ""
+    prev_list = _quota_conflict_prev_records(template_id, field_id, unit_name, new_rid)
+    ts = db.now_str()
+    ts_iso = iso_now()
+    if action == "delete_new":
+        db.purge_records([new_rid])
+        with db.connect() as c:
+            c.execute("UPDATE fill_submissions SET status='rejected', conflict=2, record_id=NULL, message=? WHERE record_uid=?",
+                      ("[QUOTA_CONFLICT_DELETED] 配额冲突：管理员删除本次提交，保留前期数据", record_uid))
+        return {"ok": True, "action": action, "record_id": None, "record_uid": record_uid}
+    if not prev_list and action == "merge":
+        raise ValueError("未找到前期记录（可能已被删除），请选择「删除本次提交」或「删除前期记录并采用本次」")
+    target_id = None
+    if prev_list:
+        if existing_record_id is not None:
+            try:
+                target_id = int(existing_record_id)
+            except Exception:
+                target_id = None
+        if target_id is None or not any(int(p["id"]) == target_id for p in prev_list):
+            target_id = int(prev_list[0]["id"])
+    if action == "merge":
+        target = next(p for p in prev_list if int(p["id"]) == target_id)
+        prev_data = target.get("data") or {}
+        new_data = nr.get("data") or {}
+        choices = choices if isinstance(choices, dict) else {}
+        merged = {}
+        field_ids = set()
+        for f in fields:
+            if not isinstance(f, dict) or not f.get("id"):
+                continue
+            fid = str(f.get("id"))
+            field_ids.add(fid)
+            pick = choices.get(fid)
+            merged[fid] = _merge_conflict_value(f, prev_data.get(fid), new_data.get(fid), pick)
+        for k, v in (prev_data or {}).items():
+            if k not in field_ids:
+                merged[k] = v
+        for k, v in (new_data or {}).items():
+            if k not in field_ids and k not in merged:
+                merged[k] = v
+        try:
+            clean = db.clean_record_data({"id": template_id, "name": s.get("form_name") or "", "fields": fields}, merged)
+        except Exception as e:
+            raise ValueError("合并后的数据校验失败：%s" % str(e)[:120])
+        old_clean = prev_data if isinstance(prev_data, dict) else {}
+        with db.connect() as c:
+            c.execute("UPDATE records SET data=?, updated_at=?, owner_name=CASE WHEN owner_name IS NULL OR owner_name='' THEN ? ELSE owner_name END WHERE id=?",
+                      (json.dumps(clean, ensure_ascii=False), ts, s.get("member_name") or "", target_id))
+            detail = "配额冲突合并：管理员将队员「%s」强制推送的数据合并到前期记录（表单 %s，受检单位 %s）" % (
+                s.get("member_name") or "未知队员", s.get("form_name") or "", unit_name or "-")
+            db._log_change(c, target_id, template_id, "fill_edit", db.summarize(fields, clean, 80),
+                           detail, old_clean, clean, ts)
+            db._ingest_units_from_record(c, fields, clean, ts)
+            c.execute("UPDATE fill_submissions SET record_id=?, conflict=0, message=?, data_json=?, attachments_json=?, revised_at=? WHERE record_uid=?",
+                      (target_id, "配额冲突：已合并到前期记录 #%d" % target_id,
+                       json.dumps(clean, ensure_ascii=False), json.dumps(_attachments_meta(clean), ensure_ascii=False),
+                       ts_iso, record_uid))
+        db.purge_records([new_rid])
+        return {"ok": True, "action": action, "record_id": target_id, "record_uid": record_uid}
+    if action == "replace_prev":
+        old_ids = [int(p["id"]) for p in prev_list] if prev_list else []
+        if old_ids:
+            db.soft_delete_records(old_ids)
+        with db.connect() as c:
+            row = c.execute("SELECT * FROM records WHERE id=? AND deleted_at IS NULL", (new_rid,)).fetchone()
+            if row is None:
+                raise ValueError("本次提交记录不存在，无法入库")
+            try:
+                rec_d = json.loads(row["data"] or "{}")
+            except Exception:
+                rec_d = {}
+            c.execute("UPDATE records SET pending=0, updated_at=? WHERE id=?", (ts, new_rid))
+            db._log_change(c, new_rid, template_id, "confirm", db.summarize(fields, rec_d, 80),
+                           "配额冲突处理：管理员删除前期记录并采用本次提交（表单 %s，受检单位 %s）" % (
+                               s.get("form_name") or "", unit_name or "-"),
+                           rec_d, rec_d, ts)
+            db._ingest_units_from_record(c, fields, rec_d, ts)
+            c.execute("UPDATE fill_submissions SET conflict=0, message=?, record_id=?, revised_at=? WHERE record_uid=?",
+                      ("配额冲突：已删除前期记录并采用本次提交", new_rid, ts_iso, record_uid))
+        return {"ok": True, "action": action, "record_id": new_rid, "record_uid": record_uid}
+    raise ValueError("不支持的冲突处理方式：%s" % action)
+
+
 def _enrich_units_from_library(fields, data):
     """同步入库时按单位名称从主程序单位库补全缺失的地址 / 联系人 / 电话（JSON 单位库已脱敏为仅 id+名称）。"""
     out = dict(data) if isinstance(data, dict) else {}
@@ -1749,6 +2005,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         return {"record_uid": "", "status": "rejected", "code": "INVALID_DATA", "message": "记录格式不正确"}
     record_uid = str(rec.get("record_uid") or "").strip()[:64]
     form_id = str(rec.get("form_id") or "").strip()[:80]
+    force_quota = bool(rec.get("force_quota"))
     if not record_uid or not form_id:
         return {"record_uid": record_uid, "status": "rejected", "code": "INVALID_DATA",
                 "message": "缺少 record_uid 或 form_id"}
@@ -1827,6 +2084,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     form_name = frow["name"] or form.get("name") or ""
     unit_cfg = _unit_quota_public(frow)
     unit_name_pre = _unit_name_from_data(fields, data, unit_cfg.get("field_id") or "")
+    quota_conflict = False
 
     def _reject(code, msg, unit_name=""):
         if revising or prev_returned is not None:
@@ -1900,7 +2158,11 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 _umsg = "「%s」已填报，每个单位最多填报 1 份" % _uname
             else:
                 _umsg = "「%s」最多填报 %d 份，已提交 %d 份" % (_uname, _uper, _uused)
-            return _reject("UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
+            if force_quota and not revising:
+                # 队员确认强制推送：不拒收，转为待确认记录并标记配额冲突，由管理员对比前期数据后合并或删除
+                quota_conflict = True
+            else:
+                return _reject("UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
 
     # 3) 单位信息补全（按名称匹配主程序单位库）+ 附件落库 + 按快照字段清洗校验
     new_data = _enrich_units_from_library(fields, data)
@@ -2016,8 +2278,8 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         return {"record_uid": record_uid, "status": "updated", "record_id": rid, "revised_at": ts_iso,
                 "record_updated_at": ts}
 
-    # 4b) 新记录：写收件行（占位 accepted），再入库
-    pending = 0 if (get_auto_import() if auto_import is None else bool(auto_import)) else 1
+    # 4b) 新记录：写收件行（占位 accepted），再入库；配额冲突强制推送一律先进入待确认（pending=1）
+    pending = 1 if quota_conflict else (0 if (get_auto_import() if auto_import is None else bool(auto_import)) else 1)
     try:
         with db.connect() as c:
             c.execute(
@@ -2039,9 +2301,17 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                                      filled_at, pending)
         rid = int(rec_row["id"])
         with db.connect() as c:
-            c.execute("UPDATE fill_submissions SET record_id=? WHERE record_uid=?", (rid, record_uid))
-        return {"record_uid": record_uid, "status": "accepted", "record_id": rid,
-                "record_updated_at": rec_row.get("updated_at") or ""}
+            if quota_conflict:
+                c.execute("UPDATE fill_submissions SET record_id=?, conflict=1, message=? WHERE record_uid=?",
+                          (rid, "配额冲突：该单位已有前期数据，等待管理员对比前期数据后合并或删除", record_uid))
+            else:
+                c.execute("UPDATE fill_submissions SET record_id=? WHERE record_uid=?", (rid, record_uid))
+        res_ok = {"record_uid": record_uid, "status": "accepted", "record_id": rid,
+                  "record_updated_at": rec_row.get("updated_at") or ""}
+        if quota_conflict:
+            res_ok.update({"quota_conflict": True, "pending": True,
+                           "message": "该单位已有前期数据，已强制推送到主程序，等待管理员对比后合并或删除"})
+        return res_ok
     except Exception as e:
         applog.log_error("fill receive create_record", e)
         _cleanup_attachments(created_uids)

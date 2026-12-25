@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.13"
+APP_VERSION = "2.2.14"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -205,12 +205,15 @@ def init_db():
             address TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
             tags TEXT NOT NULL DEFAULT '[]',
+            license_code TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""")
         _unit_cols = [r["name"] for r in c.execute("PRAGMA table_info(units)").fetchall()]
         if "tags" not in _unit_cols:
             c.execute("ALTER TABLE units ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
+        if "license_code" not in _unit_cols:
+            c.execute("ALTER TABLE units ADD COLUMN license_code TEXT NOT NULL DEFAULT ''")
         c.execute("""CREATE TABLE IF NOT EXISTS change_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             record_id INTEGER NOT NULL,
@@ -420,7 +423,7 @@ def init_db():
         _fill_sub_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_submissions)").fetchall()]
         for _col, _ddl in (("return_reason", "TEXT NOT NULL DEFAULT ''"), ("returned_at", "TEXT NOT NULL DEFAULT ''"),
                            ("return_seen", "INTEGER NOT NULL DEFAULT 0"), ("unit_name", "TEXT NOT NULL DEFAULT ''"),
-                           ("revised_at", "TEXT NOT NULL DEFAULT ''")):
+                           ("revised_at", "TEXT NOT NULL DEFAULT ''"), ("conflict", "INTEGER NOT NULL DEFAULT 0")):
             if _col not in _fill_sub_cols:
                 c.execute("ALTER TABLE fill_submissions ADD COLUMN %s %s" % (_col, _ddl))
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_unit ON fill_submissions(form_id, unit_name)")
@@ -788,10 +791,15 @@ def unit_quota_usage_map(template_id, field_id, form_id=None, exclude_record_id=
                 form_id = None
         if form_id:
             try:
-                subs = c.execute("SELECT record_uid, record_id, unit_name FROM fill_submissions WHERE form_id=? AND status='accepted'", (form_id,)).fetchall()
+                subs = c.execute("SELECT record_uid, record_id, unit_name, conflict FROM fill_submissions WHERE form_id=? AND status='accepted'", (form_id,)).fetchall()
             except Exception:
                 subs = []
             for s in subs:
+                try:
+                    if int(s["conflict"] or 0):
+                        continue  # 配额冲突记录待管理员合并 / 删除，处理前不占配额名额
+                except Exception:
+                    pass
                 if exclude_record_uid is not None and str(s["record_uid"] or "") == str(exclude_record_uid):
                     continue
                 rid = s["record_id"]
@@ -3624,7 +3632,7 @@ def list_units(q=""):
         rows = c.execute("SELECT * FROM units ORDER BY id").fetchall()
     out = [_unit_dict(r) for r in rows]
     if q:
-        out = [u for u in out if q in (u["name"] + "\n" + u["contact"] + "\n" + u["phone"] + "\n" + u["address"] + "\n" + u["note"] + "\n" + "、".join(u.get("tags") or [])).lower()]
+        out = [u for u in out if q in (u["name"] + "\n" + u["contact"] + "\n" + u["phone"] + "\n" + u["address"] + "\n" + u["note"] + "\n" + str(u.get("license_code") or "") + "\n" + "、".join(u.get("tags") or [])).lower()]
     return out
 
 
@@ -3651,7 +3659,21 @@ def get_unit(uid):
     return _unit_dict(r)
 
 
-def create_unit(name, contact="", phone="", address="", note="", tags=None):
+def get_unit_by_name(name):
+    """按单位名称精确查找（忽略首尾空格），不存在返回 None。"""
+    nm = (name or "").strip()
+    if not nm:
+        return None
+    with connect() as c:
+        r = c.execute("SELECT * FROM units WHERE name=?", (nm,)).fetchone()
+    return _unit_dict(r) if r else None
+
+
+def _clean_license_code(code):
+    return str(code or "").strip().replace(" ", "").upper()[:40]
+
+
+def create_unit(name, contact="", phone="", address="", note="", tags=None, license_code=""):
     name = (name or "").strip()
     if not name:
         raise ValueError("请输入单位名称")
@@ -3662,13 +3684,13 @@ def create_unit(name, contact="", phone="", address="", note="", tags=None):
     with connect() as c:
         if c.execute("SELECT 1 FROM units WHERE name=?", (name,)).fetchone():
             raise ValueError("已存在同名单位：%s" % name)
-        cur = c.execute("INSERT INTO units(name, contact, phone, address, note, tags, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
-                        (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), ts, ts))
+        cur = c.execute("INSERT INTO units(name, contact, phone, address, note, tags, license_code, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), _clean_license_code(license_code), ts, ts))
         uid = cur.lastrowid
     return get_unit(uid)
 
 
-def update_unit(uid, name, contact="", phone="", address="", note="", tags=None):
+def update_unit(uid, name, contact="", phone="", address="", note="", tags=None, license_code=None):
     name = (name or "").strip()
     if not name:
         raise ValueError("请输入单位名称")
@@ -3685,8 +3707,12 @@ def update_unit(uid, name, contact="", phone="", address="", note="", tags=None)
             tag_list = parse_unit_tags(cur_row["tags"] if "tags" in cur_row.keys() else "[]")
         else:
             tag_list = normalize_unit_tags(tags)
-        c.execute("UPDATE units SET name=?, contact=?, phone=?, address=?, note=?, tags=?, updated_at=? WHERE id=?",
-                  (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), now_str(), uid))
+        if license_code is None:
+            lic = _clean_license_code(cur_row["license_code"] if "license_code" in cur_row.keys() else "")
+        else:
+            lic = _clean_license_code(license_code)
+        c.execute("UPDATE units SET name=?, contact=?, phone=?, address=?, note=?, tags=?, license_code=?, updated_at=? WHERE id=?",
+                  (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), lic, now_str(), uid))
     return get_unit(uid)
 
 
@@ -3729,8 +3755,11 @@ def merge_units(target_id, source_ids):
         if not srcs:
             raise ValueError("被合并的单位不存在或已被删除")
         merged = {k: str(tgt.get(k) or "").strip() for k in ("name", "contact", "phone", "address", "note")}
+        merged_license = _clean_license_code(tgt.get("license_code") or "")
         merged_tags = parse_unit_tags(tgt.get("tags") or "[]")
         for s in srcs:
+            if not merged_license:
+                merged_license = _clean_license_code(s.get("license_code") or "")
             for tg in parse_unit_tags(s.get("tags") or "[]"):
                 if tg not in merged_tags:
                     merged_tags.append(tg)
@@ -3752,8 +3781,8 @@ def merge_units(target_id, source_ids):
                     cand = merged["note"] + "；" + sn
                     if len(cand) <= 200:
                         merged["note"] = cand
-        c.execute("UPDATE units SET contact=?, phone=?, address=?, note=?, tags=?, updated_at=? WHERE id=?",
-                  (merged["contact"], merged["phone"], merged["address"], merged["note"], json.dumps(merged_tags, ensure_ascii=False), ts, target_id))
+        c.execute("UPDATE units SET contact=?, phone=?, address=?, note=?, tags=?, license_code=?, updated_at=? WHERE id=?",
+                  (merged["contact"], merged["phone"], merged["address"], merged["note"], json.dumps(merged_tags, ensure_ascii=False), merged_license, ts, target_id))
         target_name = tgt["name"]
         old_names = [s["name"] for s in srcs if s["name"] != target_name]
         old_to_new = {n: target_name for n in old_names}
@@ -3887,6 +3916,7 @@ def export_units():
             "id": int(u["id"]),
             "name": u.get("name") or "",
             "tags": list(u.get("tags") or []),
+            "license_code": u.get("license_code") or "",
             "contact": u.get("contact") or "",
             "phone": u.get("phone") or "",
             "address": u.get("address") or "",
@@ -3943,7 +3973,7 @@ def import_units(items):
     def _has_any(raw):
         for k in ("name", "单位名称", "名称", "id", "编号", "编号(id)", "unit_id", "单位id", "单位ID",
                   "contact", "联系人", "phone", "联系电话", "电话", "address", "地址", "note", "备注",
-                  "tags", "标签", "单位标签"):
+                  "tags", "标签", "单位标签", "license_code", "营业执照代码", "统一社会信用代码", "信用代码"):
             v = raw.get(k)
             if v is not None and str(v).strip() != "":
                 return True
@@ -3978,7 +4008,8 @@ def import_units(items):
                 phone = _pick_unit_field(raw, ("phone", "联系电话", "电话"), "")
                 address = _pick_unit_field(raw, ("address", "地址"), "")
                 note = _pick_unit_field(raw, ("note", "备注"), "")
-                created = create_unit(name, contact, phone, address, note, tags=tags)
+                license_code = _pick_unit_field(raw, ("license_code", "营业执照代码", "统一社会信用代码", "信用代码"), "")
+                created = create_unit(name, contact, phone, address, note, tags=tags, license_code=license_code)
                 by_id[int(created["id"])] = created["name"]
                 by_name[created["name"]] = int(created["id"])
                 added += 1
@@ -3995,7 +4026,8 @@ def import_units(items):
                 phone = _pick_unit_field(raw, ("phone", "联系电话", "电话"), existing.get("phone") or "")
                 address = _pick_unit_field(raw, ("address", "地址"), existing.get("address") or "")
                 note = _pick_unit_field(raw, ("note", "备注"), existing.get("note") or "")
-                saved = update_unit(int(existing["id"]), new_name, contact, phone, address, note, tags=tags)
+                license_code = _pick_unit_field(raw, ("license_code", "营业执照代码", "统一社会信用代码", "信用代码"), existing.get("license_code") or "")
+                saved = update_unit(int(existing["id"]), new_name, contact, phone, address, note, tags=tags, license_code=license_code)
                 if new_name != str(existing.get("name") or ""):
                     by_name.pop(str(existing.get("name") or ""), None)
                 by_id[int(saved["id"])] = saved["name"]

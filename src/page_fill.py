@@ -8,6 +8,7 @@ from tkinter import messagebox as tk_messagebox
 
 import db
 import fill_store
+import quota_conflict_ui
 import tkutil as T
 from lan_server import get_lan_urls
 
@@ -179,7 +180,7 @@ class FillPage:
         flt.pack(fill="x", padx=14, pady=(0, 6))
         tk.Label(flt, text="状态", bg=panel, fg=T.COLORS["ink3"], font=T.f(9)).pack(side="left")
         self.inbox_status_var = tk.StringVar(value="全部")
-        cb = T.combo(flt, values=["全部", "待管理员确认", "已入库", "已退回", "已拒收", "已收件", "记录已删除"], textvariable=self.inbox_status_var, width=12)
+        cb = T.combo(flt, values=["全部", "配额冲突", "待管理员确认", "已入库", "已退回", "已拒收", "已收件", "记录已删除"], textvariable=self.inbox_status_var, width=12)
         cb.pack(side="left", padx=(4, 10))
         cb.bind("<<ComboboxSelected>>", lambda e: self.on_inbox_filter_changed())
         tk.Label(flt, text="关键词", bg=panel, fg=T.COLORS["ink3"], font=T.f(9)).pack(side="left")
@@ -205,6 +206,8 @@ class FillPage:
         self.btn_confirm_sel.pack(side="left", padx=(6, 0))
         self.btn_return_sel = T.button(act, "批量退回…", self.on_return_selected, kind="danger_ghost", small=True)
         self.btn_return_sel.pack(side="left", padx=(6, 0))
+        self.btn_conflict = T.button(act, "处理配额冲突…", self.on_resolve_conflict, small=True)
+        self.btn_conflict.pack(side="left", padx=(6, 0))
         T.button(act, "刷新", self.reload_active, small=True).pack(side="left", padx=(6, 0))
 
     def _build_todos_panel(self):
@@ -380,18 +383,21 @@ class FillPage:
         kw = str(self.inbox_q_var.get() or "").strip().lower() if hasattr(self, "inbox_q_var") else ""
         shown = []
         pending_n = 0
+        conflict_n = 0
         for s in all_subs:
             state = self._inbox_state(s)
             if want != "全部" and state != want:
                 continue
             if kw:
                 hay = " ".join([str(s.get("member_name") or ""), str(s.get("form_name") or ""), str(s.get("return_reason") or ""),
-                                str(s.get("message") or ""), str(s.get("record_uid") or "")]).lower()
+                                str(s.get("message") or ""), str(s.get("unit_name") or ""), str(s.get("record_uid") or "")]).lower()
                 if kw not in hay:
                     continue
             shown.append(s)
             if state == "待管理员确认":
                 pending_n += 1
+            elif state == "配额冲突":
+                conflict_n += 1
         self.submissions = shown
         tree = self.trees.get("inbox")
         if tree is None:
@@ -408,7 +414,10 @@ class FillPage:
         if keep:
             tree.selection_set(keep)
         try:
-            self.inbox_hint.configure(text="显示 %d / %d 条 · 待管理员确认 %d 条" % (len(shown), len(all_subs), pending_n))
+            _hint = "显示 %d / %d 条 · 待管理员确认 %d 条" % (len(shown), len(all_subs), pending_n)
+            if conflict_n or any(int(s.get("conflict") or 0) == 1 for s in all_subs):
+                _hint += " · 配额冲突 %d 条" % sum(1 for s in all_subs if int(s.get("conflict") or 0) == 1)
+            self.inbox_hint.configure(text=_hint)
         except Exception:
             pass
 
@@ -418,6 +427,8 @@ class FillPage:
             return "已退回"
         if st == "rejected":
             return "已拒收"
+        if int(s.get("conflict") or 0) == 1 and s.get("record_id"):
+            return "配额冲突"
         if s.get("record_id"):
             if int(s.get("rec_pending") or 0):
                 return "待管理员确认"
@@ -431,6 +442,8 @@ class FillPage:
             return s.get("return_reason") or "管理员退回，请修改后重新提交"
         if state == "已拒收":
             return (s.get("message") or "").strip("[] ")
+        if state == "配额冲突":
+            return "单位「%s」已有前期数据：请点「处理配额冲突…」对比后合并或删除" % (s.get("unit_name") or "-")
         if state == "待管理员确认":
             return "在「待确认入库」确认或拒绝（拒绝会退回队员并附原因）"
         if state == "记录已删除":
@@ -486,7 +499,8 @@ class FillPage:
         return subs[0] if len(subs) == 1 else None
 
     def _pending_subs(self):
-        return [s for s in self._current_subs() if s.get("record_id") and int(s.get("rec_pending") or 0)]
+        return [s for s in self._current_subs() if s.get("record_id") and int(s.get("rec_pending") or 0)
+                and int(s.get("conflict") or 0) == 0]
 
     def _update_actions(self):
         if self.tab == "forms":
@@ -519,9 +533,13 @@ class FillPage:
         elif self.tab == "inbox":
             _subs = self._current_subs()
             T.set_enabled(self.btn_view_sub, len(_subs) == 1)
-            _pend = [s for s in _subs if s.get("record_id") and int(s.get("rec_pending") or 0)]
+            _pend = [s for s in _subs if s.get("record_id") and int(s.get("rec_pending") or 0)
+                     and int(s.get("conflict") or 0) == 0]
             T.set_enabled(self.btn_confirm_sel, len(_pend) >= 1)
             T.set_enabled(self.btn_return_sel, len(_pend) >= 1)
+            _conf = [s for s in _subs if s.get("record_id") and int(s.get("conflict") or 0) == 1]
+            if getattr(self, "btn_conflict", None) is not None:
+                T.set_enabled(self.btn_conflict, len(_conf) == 1)
         elif self.tab == "todos":
             td = self._current_todo()
             T.set_enabled(self.btn_todo_edit, td is not None)
@@ -1691,6 +1709,24 @@ class FillPage:
         self.reload_inbox()
         self._update_actions()
 
+    def on_resolve_conflict(self):
+        subs = self._current_subs()
+        conf = [s for s in subs if s.get("record_id") and int(s.get("conflict") or 0) == 1]
+        if len(conf) != 1:
+            T.show_warning(self.app.root, "提示", "请先选择 1 条状态为「配额冲突」的记录。")
+            return None
+        self.conflict_dialog = quota_conflict_ui.QuotaConflictDialog(
+            self.app, conf[0]["record_uid"], on_done=lambda res: self._after_conflict())
+        return self.conflict_dialog
+
+    def _after_conflict(self):
+        try:
+            self.app.refresh_badge()
+        except Exception:
+            pass
+        self.reload_inbox()
+        self._update_actions()
+
     def on_view_submission(self):
         s = self._current_sub()
         if s is None:
@@ -1706,7 +1742,9 @@ class FillPage:
         elif s.get("status") == "rejected":
             lines.append("状态：已拒收 · %s" % (s.get("message") or ""))
         elif s.get("record_id"):
-            if int(s.get("rec_pending") or 0):
+            if int(s.get("conflict") or 0) == 1:
+                lines.append("状态：配额冲突 · 记录 #%s（单位「%s」已有前期数据；请点「处理配额冲突…」对比前期数据后合并或删除）" % (s.get("record_id"), s.get("unit_name") or "-"))
+            elif int(s.get("rec_pending") or 0):
                 lines.append("状态：待管理员确认 · 记录 #%s（请在「待确认入库」确认或拒绝；拒绝会退回队员并附原因）" % s.get("record_id"))
             elif s.get("rec_deleted"):
                 lines.append("状态：记录 #%s 已移入回收站" % s.get("record_id"))
