@@ -80,7 +80,10 @@
   /* 应用 forms/check 响应；返回本地最新表单的 id → form 映射 */
   async function applyCheckResult(res, ident, summary, formsById) {
     var now = util.isoWithOffset(new Date());
-    var hadForms = Object.keys(formsById).length > 0;
+    var prevFormsVer = '';
+    try { prevFormsVer = String(await store.kvGet('forms_ver', '') || ''); } catch (eFv0) { prevFormsVer = ''; }
+    /* 首次配对同步（从未记录过 forms_ver 且本地无表单）不逐条提醒；之后即使此前没有任何表单，管理员首次推送也提醒 */
+    var hadForms = Object.keys(formsById).length > 0 || !!prevFormsVer;
     var notifyMap = (res && res.notify_members && typeof res.notify_members === 'object') ? res.notify_members : {};
     var formNotices = [];
     var notifiedIds = {};
