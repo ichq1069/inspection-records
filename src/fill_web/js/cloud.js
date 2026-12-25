@@ -236,6 +236,16 @@
           });
         }
       }
+      /* 本机还有未发送的完成回执，但云端 bundle 暂未包含该待办（如主程序尚未重新推送）：保留本地记录，等待同步补发 */
+      for (var lpi = 0; lpi < localTodos.length; lpi++) {
+        var ltIt = localTodos[lpi];
+        if (!ltIt || !ltIt.done_pending || ltIt.id === null || ltIt.id === undefined) continue;
+        var lExist = false;
+        for (var mm = 0; mm < mergedTodos.length; mm++) {
+          if (mergedTodos[mm] && String(mergedTodos[mm].id) === String(ltIt.id)) { lExist = true; break; }
+        }
+        if (!lExist) mergedTodos.push(Object.assign({}, ltIt));
+      }
       try {
         var beforeSig = localTodos.map(function (t) { return String(t && t.id) + '@' + String((t && t.updated_at) || '') + '@' + (t && t.done ? 1 : 0) + '@' + (t && t.done_pending ? 1 : 0); }).sort().join('|');
         var afterSig = mergedTodos.map(function (t) { return String(t.id) + '@' + String(t.updated_at || '') + '@' + (t.done ? 1 : 0) + '@' + (t.done_pending ? 1 : 0); }).sort().join('|');
