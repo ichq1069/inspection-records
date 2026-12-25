@@ -1032,7 +1032,9 @@ class FillPage:
         top.configure(bg=panel)
         top.transient(self.app.root)
         top.resizable(False, False)
-        wrap = tk.Frame(top, bg=panel)
+        _scroller = T.Scrollable(top, bg=panel)
+        _scroller.pack(fill="both", expand=True)
+        wrap = tk.Frame(_scroller.inner, bg=panel)
         wrap.pack(padx=18, pady=14, fill="both", expand=True)
         tk.Label(wrap, text="表单：%s（v%s）" % (t["name"], row["version"]), bg=panel, fg=T.COLORS["ink"], font=T.f(11, True)).pack(anchor="w")
         tk.Label(wrap, text="设置指定队员填报、每人限填份数、单位配额与是否自动同步；保存后队员端下次同步 / 心跳生效。", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(2, 8))
@@ -1252,6 +1254,18 @@ class FillPage:
         T.button(btns, "保存设置", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
         top.bind("<Escape>", lambda e: top.destroy())
         top.update_idletasks()
+        try:
+            _iw = max(480, _scroller.inner.winfo_reqwidth())
+            _ih = max(260, _scroller.inner.winfo_reqheight())
+            try:
+                _sh = int(self.app.root.winfo_screenheight() or 800)
+            except Exception:
+                _sh = 800
+            _maxh = max(360, int(_sh * 0.84))
+            _scroller.canvas.configure(width=_iw, height=min(_ih, _maxh))
+            top.update_idletasks()
+        except Exception:
+            pass
         try:
             x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
             y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
