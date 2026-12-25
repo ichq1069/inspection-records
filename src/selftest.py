@@ -1921,6 +1921,220 @@ def run_selftest(outfile, app_cls=None):
                 pass
         result["checks"].append("lock_auto_manual")
 
+        # 12.5) 队员填报：表单发布 / 配对 / 离线提交收件 / 版本兼容 / 撤回补传 / 权限 / 页面
+        import http.client as _fhc
+        import uuid as _fuuid
+        from PIL import Image as _FImage
+        import fill_store as _fs
+        import lan_server as _fls
+        _f_tpl_id = None
+        _f_mid = None
+        _f_srv = None
+        _f_orig_auto = _fs.get_auto_import()
+        try:
+            _fts = int(time.time() * 1000)
+            _ftpl = db.create_template("自检队员填报表单_%d" % _fts, "自检", [
+                {"id": "f_ftxt", "label": "检查人", "type": "text", "required": True, "default_from": "member"},
+                {"id": "f_fdate", "label": "检查日期", "type": "date", "required": True, "default": "today"},
+                {"id": "f_fres", "label": "检查结果", "type": "radio", "options": ["合格", "不合格"], "required": True},
+                {"id": "f_funit", "label": "受检单位", "type": "unit", "required": True},
+                {"id": "f_fimg", "label": "现场照片", "type": "image", "required": True, "max_count": 2},
+                {"id": "f_ffile", "label": "附件", "type": "file"},
+            ])
+            _f_tpl_id = _ftpl["id"]
+            cleanup_template_ids.append(_f_tpl_id)
+            _fpub = _fs.publish_form(_f_tpl_id)
+            assert _fpub["changed"] and _fpub["version"] == 1, "fill publish v1"
+            _fpub2 = _fs.publish_form(_f_tpl_id)
+            assert not _fpub2["changed"] and _fpub2["version"] == 1, "fill publish unchanged"
+            _fpkg = _fs.export_package(_f_tpl_id)
+            assert _fpkg["kind"] == "xf-fill-form" and _fpkg["schema"] == 1 and _fpkg["form"]["id"] == _fpub["form_id"], "fill export package"
+            _f_fld = {x["id"]: x for x in _fpkg["form"]["fields"]}
+            assert _f_fld["f_ftxt"].get("default_from") == "member" and _f_fld["f_fimg"]["min_count"] == 1 and _f_fld["f_fimg"]["max_count"] == 2, "fill publish attrs"
+            result["checks"].append("fill_publish_package")
+
+            _f_mem = _fs.add_member("自检队员_%d" % _fts, "自检")
+            _f_mid = _f_mem["id"]
+            _fs.set_auto_import(True)
+            _f_srv = _fls.LanServer(host="127.0.0.1", port=0)
+            _f_srv.start()
+
+            def _f_req(method, path, body=None, headers=None):
+                _conn = _fhc.HTTPConnection("127.0.0.1", _f_srv.port, timeout=15)
+                _conn.request(method, path, body=body, headers=headers or {})
+                _resp = _conn.getresponse()
+                _data = _resp.read()
+                _hs = dict(_resp.getheaders())
+                _conn.close()
+                return _resp.status, _hs, _data
+
+            def _f_multipart(payload, files):
+                _b = "----fillself" + _fuuid.uuid4().hex
+                _out = io.BytesIO()
+
+                def _w(x):
+                    _out.write(x.encode("utf-8") if isinstance(x, str) else x)
+
+                _w("--" + _b + "\r\n")
+                _w('Content-Disposition: form-data; name="payload"\r\n\r\n')
+                _w(_json.dumps(payload, ensure_ascii=False))
+                _w("\r\n")
+                for _uid, (_fn, _raw, _ct) in files.items():
+                    _w("--" + _b + "\r\n")
+                    _w('Content-Disposition: form-data; name="att:%s"; filename="%s"\r\n' % (_uid, _fn))
+                    _w("Content-Type: %s\r\n\r\n" % _ct)
+                    _w(_raw)
+                    _w("\r\n")
+                _w("--" + _b + "--\r\n")
+                return _out.getvalue(), "multipart/form-data; boundary=" + _b
+
+            _fst, _fhs, _fbd = _f_req("GET", "/api/fill/v1/ping")
+            assert _fst == 200 and _json.loads(_fbd)["ok"], "fill ping"
+            _fst, _fhs, _fbd = _f_req("GET", "/fill/")
+            assert _fst == 200 and b"<!doctype html" in _fbd.lower(), "fill static page"
+            _fst, _fhs, _fbd = _f_req("OPTIONS", "/api/fill/v1/pair")
+            assert _fst == 204 and _fhs.get("Access-Control-Allow-Origin") == "*", "fill cors options"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {}}).encode("utf-8"), {"Content-Type": "application/json"})
+            assert _fst == 401, "fill requires token"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pair", _json.dumps({"code": "000000"}).encode("utf-8"), {"Content-Type": "application/json"})
+            assert _fst == 400 and _json.loads(_fbd)["code"] == "PAIR_CODE_INVALID", "fill pair wrong code"
+            _f_srv.clear_login_failures("127.0.0.1", _fs.PAIR_LOCK_KEY)
+            _fcode = _fs.generate_pair_code(_f_mid)["code"]
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pair", _json.dumps({"code": _fcode, "device_name": "selftest", "platform": "web", "app_version": "1.0.0"}).encode("utf-8"), {"Content-Type": "application/json"})
+            assert _fst == 200, "fill pair ok: %s" % _fbd[:120]
+            _ftok = _json.loads(_fbd)["token"]
+            _fauth = {"Authorization": "Bearer " + _ftok}
+            _fjson = dict(_fauth, **{"Content-Type": "application/json"})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {}, "units_hash": ""}).encode("utf-8"), _fjson)
+            _fchk = _json.loads(_fbd)
+            assert _fst == 200 and len(_fchk["forms"]) == 1 and _fchk["forms"][0]["id"] == _fpub["form_id"], "fill forms check"
+            _fform = _fchk["forms"][0]
+            _fuh = _fchk["units_hash"]
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {_fform["id"]: 1}, "units_hash": _fuh}).encode("utf-8"), _fjson)
+            _fchk2 = _json.loads(_fbd)
+            assert _fchk2["forms"] == [] and _fchk2["units"] is None, "fill forms check unchanged"
+            result["checks"].append("fill_pair_forms_api")
+
+            _fimg_io = io.BytesIO()
+            _FImage.new("RGB", (320, 240), (200, 40, 40)).save(_fimg_io, format="JPEG")
+            _fjpg = _fimg_io.getvalue()
+            _fatt_uid = "a" + _fuuid.uuid4().hex
+            _frec = {"record_uid": str(_fuuid.uuid4()), "form_id": _fpub["form_id"], "form_version": 1,
+                     "filled_at": "2026-12-25T10:30:00+08:00",
+                     "data": {"f_ftxt": "自检队员", "f_fdate": "2026-12-25", "f_fres": "合格",
+                              "f_funit": {"name": "自检队员单位_%d" % _fts, "address": "自检路1号", "contact": "联系人", "phone": "13800000000"},
+                              "f_fimg": [{"uid": _fatt_uid, "name": "自检照片.jpg", "mime": "image/jpeg", "size": len(_fjpg), "width": 320, "height": 240}]}}
+            _fpayload = {"schema": 1, "batch_id": "b_self", "platform": "web", "app_version": "1.0.0", "device_name": "selftest", "records": [_frec]}
+            _fbody, _fctype = _f_multipart(_fpayload, {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fbody, dict(_fauth, **{"Content-Type": _fctype}))
+            _fr1 = _json.loads(_fbd)["results"][0]
+            assert _fst == 200 and _fr1["status"] == "accepted", "fill submit: %s" % _fbd[:160]
+            _frid = _fr1["record_id"]
+            created_ids.append(_frid)
+            _frec_row = db.get_record(_frid)
+            assert _frec_row.get("owner_name") == _f_mem["name"] and len(_frec_row["data"]["f_fimg"]) == 1 and db.ATTACHMENT_UID_RE.match(_frec_row["data"]["f_fimg"][0]), "fill record saved"
+            assert db.get_attachment_meta(_frec_row["data"]["f_fimg"][0]) is not None, "fill attachment saved"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fbody, dict(_fauth, **{"Content-Type": _fctype}))
+            _fr2 = _json.loads(_fbd)["results"][0]
+            assert _fr2["status"] == "duplicate" and _fr2["record_id"] == _frid, "fill idempotent duplicate"
+            _fsub = _fs.get_submission(_frec["record_uid"])
+            assert _fsub and _fsub["status"] == "accepted" and int(_fsub["record_id"]) == _frid, "fill submission row"
+            result["checks"].append("fill_submit_idempotent")
+
+            _ftpl_now = db.get_template(_f_tpl_id)
+            db.update_template(_f_tpl_id, _ftpl_now["name"], _ftpl_now["description"], _ftpl_now["fields"] + [{"id": "f_fnew", "label": "新增必填", "type": "text", "required": True}])
+            _fpub_v2 = _fs.publish_form(_f_tpl_id)
+            assert _fpub_v2["version"] == 2 and _fpub_v2["changed"], "fill publish v2"
+            _frec_old = dict(_frec, record_uid=str(_fuuid.uuid4()))
+            _fb2, _fc2 = _f_multipart(dict(_fpayload, records=[_frec_old]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb2, dict(_fauth, **{"Content-Type": _fc2}))
+            _fro = _json.loads(_fbd)["results"][0]
+            assert _fro["status"] == "accepted", "fill old version accept: %s" % _fbd[:160]
+            created_ids.append(_fro["record_id"])
+            _frec_new = dict(_frec, record_uid=str(_fuuid.uuid4()), form_version=2)
+            _fb3, _fc3 = _f_multipart(dict(_fpayload, records=[_frec_new]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb3, dict(_fauth, **{"Content-Type": _fc3}))
+            _frn = _json.loads(_fbd)["results"][0]
+            assert _frn["status"] == "rejected" and _frn["code"] == "INVALID_DATA", "fill v2 missing required"
+            _frec_new["data"] = dict(_frec["data"], f_fnew="补充")
+            _fb4, _fc4 = _f_multipart(dict(_fpayload, records=[_frec_new]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb4, dict(_fauth, **{"Content-Type": _fc4}))
+            _frn2 = _json.loads(_fbd)["results"][0]
+            assert _frn2["status"] == "accepted", "fill v2 resubmit fixed: %s" % _fbd[:160]
+            created_ids.append(_frn2["record_id"])
+            result["checks"].append("fill_version_compat")
+
+            assert _fs.withdraw_form(_f_tpl_id), "fill withdraw"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {}, "units_hash": _fuh}).encode("utf-8"), _fjson)
+            _fchk3 = _json.loads(_fbd)
+            assert _fchk3["forms"] == [] and _fpub["form_id"] in _fchk3["withdrawn"], "fill withdrawn list"
+            _frec_late = dict(_frec, record_uid=str(_fuuid.uuid4()))
+            _fb5, _fc5 = _f_multipart(dict(_fpayload, records=[_frec_late]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb5, dict(_fauth, **{"Content-Type": _fc5}))
+            _frl = _json.loads(_fbd)["results"][0]
+            assert _frl["status"] == "accepted", "fill late submit after withdraw"
+            created_ids.append(_frl["record_id"])
+            _frec_unk = dict(_frec, record_uid=str(_fuuid.uuid4()), form_id="f_notexist")
+            _fb6, _fc6 = _f_multipart(dict(_fpayload, records=[_frec_unk]), {})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb6, dict(_fauth, **{"Content-Type": _fc6}))
+            _fru = _json.loads(_fbd)["results"][0]
+            assert _fru["status"] == "rejected" and _fru["code"] == "FORM_UNKNOWN", "fill unknown form rejected"
+            result["checks"].append("fill_withdraw_late_submit")
+
+            _fs.revoke_member_tokens(_f_mid)
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {}}).encode("utf-8"), _fjson)
+            assert _fst == 401, "fill revoked token 401"
+            _fs.set_auto_import(False)
+            _fcode2 = _fs.generate_pair_code(_f_mid)["code"]
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pair", _json.dumps({"code": _fcode2, "device_name": "selftest2", "platform": "web", "app_version": "1.0.0"}).encode("utf-8"), {"Content-Type": "application/json"})
+            assert _fst == 200, "fill re-pair"
+            _fauth2 = {"Authorization": "Bearer " + _json.loads(_fbd)["token"]}
+            _frec_p = dict(_frec, record_uid=str(_fuuid.uuid4()))
+            _fb7, _fc7 = _f_multipart(dict(_fpayload, records=[_frec_p]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb7, dict(_fauth2, **{"Content-Type": _fc7}))
+            _frp = _json.loads(_fbd)["results"][0]
+            assert _frp["status"] == "accepted", "fill pending submit"
+            created_ids.append(_frp["record_id"])
+            assert int(db.get_record(_frp["record_id"]).get("pending") or 0) == 1, "fill pending flag"
+            result["checks"].append("fill_revoke_pending")
+
+            try:
+                db.delete_template(_f_tpl_id)
+                raise AssertionError("fill template delete should be blocked")
+            except ValueError:
+                pass
+            result["checks"].append("fill_template_delete_guard")
+
+            app.show_page("fill", _force=True)
+            root.update()
+            _fpage = app.current_obj
+            assert getattr(_fpage, "trees", None) and "forms" in _fpage.trees and "members" in _fpage.trees and "inbox" in _fpage.trees, "fill page ui"
+            result["checks"].append("fill_page_ui")
+        finally:
+            try:
+                _fs.set_auto_import(_f_orig_auto)
+            except Exception:
+                pass
+            if _f_srv is not None:
+                try:
+                    _f_srv.stop()
+                except Exception:
+                    pass
+            if _f_mid is not None:
+                try:
+                    with db.connect() as _fc:
+                        _fc.execute("DELETE FROM fill_submissions WHERE member_id=?", (_f_mid,))
+                except Exception:
+                    pass
+                try:
+                    _fs.delete_member(_f_mid)
+                except Exception:
+                    pass
+            try:
+                db.cleanup_unreferenced_attachments()
+            except Exception:
+                pass
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

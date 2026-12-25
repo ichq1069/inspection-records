@@ -799,9 +799,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             applog.log_error("LAN POST %s" % self.path, e)
             self._send(_error_page("服务器内部错误：%s" % str(e)[:120], status=500), status=500)
 
+    def do_OPTIONS(self):
+        try:
+            path, _query = self._parse_url()
+            if path.startswith("/api/fill/"):
+                import fill_server
+                fill_server.handle_options(self)
+                return
+        except Exception:
+            pass
+        self._send(b"", status=204, ctype="text/plain; charset=utf-8")
+
     def _handle_get(self):
         path, query = self._parse_url()
         parts = [p for p in path.split("/") if p]
+        if path.startswith("/api/fill/") or path == "/fill" or path.startswith("/fill/"):
+            import fill_server
+            fill_server.handle_get(self, path, query)
+            return
         if path == "/favicon.ico":
             self._send(b"", status=204, ctype="image/x-icon")
             return
@@ -946,6 +961,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _handle_post(self):
         path, query = self._parse_url()
         parts = [p for p in path.split("/") if p]
+        if path.startswith("/api/fill/"):
+            import fill_server
+            fill_server.handle_post(self, path, query)
+            return
         if path == "/login":
             srv = self.server.lan
             form, _files = self._read_post()

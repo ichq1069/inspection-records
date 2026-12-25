@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -290,6 +290,72 @@ def init_db():
             _migrate_attachments_to_dir(c)
         except Exception:
             pass
+        # 队员填报（v2.2.0）：发布表单与版本快照、队员、配对码、设备令牌、收件记录
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_forms (
+            id TEXT PRIMARY KEY,
+            template_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            hash TEXT NOT NULL,
+            package_json TEXT NOT NULL,
+            published INTEGER NOT NULL DEFAULT 1,
+            published_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_forms_tpl ON fill_forms(template_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_form_versions (
+            form_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            hash TEXT NOT NULL,
+            package_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (form_id, version)
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_members (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            remark TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            last_sync_at TEXT
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_pair_codes (
+            member_id INTEGER PRIMARY KEY,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_tokens (
+            token_hash TEXT PRIMARY KEY,
+            member_id INTEGER NOT NULL,
+            device_name TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
+            app_version TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            last_used_at TEXT,
+            revoked INTEGER NOT NULL DEFAULT 0
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_tokens_member ON fill_tokens(member_id)")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_submissions (
+            record_uid TEXT PRIMARY KEY,
+            member_id INTEGER,
+            member_name TEXT NOT NULL DEFAULT '',
+            form_id TEXT NOT NULL,
+            form_name TEXT NOT NULL DEFAULT '',
+            form_version INTEGER NOT NULL,
+            data_json TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            filled_at TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            platform TEXT NOT NULL DEFAULT '',
+            app_version TEXT NOT NULL DEFAULT '',
+            device_name TEXT NOT NULL DEFAULT '',
+            payload_hash TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'accepted',
+            record_id INTEGER,
+            message TEXT NOT NULL DEFAULT ''
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_form ON fill_submissions(form_id, received_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_member ON fill_submissions(member_id, received_at)")
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +456,16 @@ def normalize_fields(raw):
         }
         if ftype == "unit":
             rec["unit_modes"] = unit_modes(f)
+        if ftype == "text" and str(f.get("default_from") or "") == "member":
+            rec["default_from"] = "member"
+        if ftype in ATTACHMENT_TYPES:
+            for _k, _lo, _hi in (("min_count", 0, MAX_FIELD_ATTACHMENTS), ("max_count", 1, MAX_FIELD_ATTACHMENTS), ("max_mb", 1, 25)):
+                if f.get(_k) not in (None, ""):
+                    try:
+                        _v = int(f.get(_k))
+                    except Exception:
+                        continue
+                    rec[_k] = max(_lo, min(_hi, _v))
         out.append(rec)
     return out
 
@@ -475,6 +551,8 @@ def delete_template(tid, archive=True):
     """
     with connect() as c:
         row = _template_row(c, tid)
+        if archive and c.execute("SELECT 1 FROM fill_forms WHERE template_id=?", (tid,)).fetchone():
+            raise ValueError("该模板已发布给队员填报，不能删除；请先在「队员填报」页撤回（已发布过的模板只能撤回，保证队员离线记录仍可入库）。")
         cnt = c.execute("SELECT COUNT(*) FROM records WHERE template_id=?", (tid,)).fetchone()[0]
         archived = 0
         archive_id = None
@@ -496,6 +574,8 @@ def delete_template(tid, archive=True):
                     "INSERT INTO archive_records(archive_template_id, original_record_id, data, created_at, updated_at, deleted_at, pending, owner_user_id, owner_name, delete_pending, archived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (archive_id, r["id"], r["data"], r["created_at"], r["updated_at"], r["deleted_at"], r["pending"], r["owner_user_id"], r["owner_name"], r["delete_pending"], ts))
             archived = len(recs)
+        c.execute("DELETE FROM fill_form_versions WHERE form_id IN (SELECT id FROM fill_forms WHERE template_id=?)", (tid,))
+        c.execute("DELETE FROM fill_forms WHERE template_id=?", (tid,))
         c.execute("DELETE FROM change_logs WHERE template_id=?", (tid,))
         c.execute("DELETE FROM templates WHERE id=?", (tid,))
         try:
@@ -2768,7 +2848,8 @@ def import_template_package(payload):
 # ---------------------------------------------------------------------------
 
 LOG_ACTIONS = [("create", "新增记录"), ("update", "编辑记录"), ("overwrite", "导入覆盖"), ("import", "导入新增"),
-               ("guest", "游客提交"), ("confirm", "确认入库"), ("delete", "移入回收站"), ("delete_request", "申请删除"),
+               ("guest", "游客提交"), ("fill_sync", "队员同步入库"), ("fill_pending", "队员提交待确认"),
+               ("confirm", "确认入库"), ("delete", "移入回收站"), ("delete_request", "申请删除"),
                ("restore", "恢复记录"), ("purge", "彻底删除")]
 LOG_ACTION_LABELS = dict(LOG_ACTIONS)
 

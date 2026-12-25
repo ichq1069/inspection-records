@@ -21,6 +21,7 @@ import page_delete_requests
 import page_stats
 import page_logs
 import page_archive
+import page_fill
 import login_dialog
 import guest_entry
 import reminder_dialog
@@ -40,6 +41,7 @@ class App:
         "home": lambda self, **kw: page_home.HomePage(self),
         "records": lambda self, template_id=None, **kw: page_records.RecordsPage(self, template_id=template_id),
         "design": lambda self, template_id=None, **kw: page_design.DesignPage(self, template_id=template_id),
+        "fill": lambda self, **kw: page_fill.FillPage(self),
         "io": lambda self, template_id=None, focus_import=False, **kw: page_io.IoPage(self, template_id=template_id, focus_import=focus_import),
         "trash": lambda self, **kw: page_trash.TrashPage(self),
         "archive": lambda self, **kw: page_archive.ArchivePage(self),
@@ -52,7 +54,7 @@ class App:
     }
 
     PAGE_TITLES = {
-        "home": "概览", "records": "记录管理", "pending": "待确认入库", "design": "表单设计",
+        "home": "概览", "records": "记录管理", "pending": "待确认入库", "design": "表单设计", "fill": "队员填报",
         "units": "单位库", "io": "导入导出", "stats": "数据统计", "logs": "改动日志",
         "trash": "回收站", "archive": "归档", "delete_req": "删除确认", "settings": "设置",
     }
@@ -137,7 +139,7 @@ class App:
         tk.Frame(self.sidebar, bg="#1c3153", height=1).pack(fill="x", padx=16, pady=(0, 10))
         tk.Label(self.sidebar, text="工作台", bg=sb_bg, fg="#5f7396", font=T.f(8, True)).pack(anchor="w", padx=20, pady=(0, 5))
         nav_defs = [("home", "概览"), ("records", "记录管理"), ("pending", "待确认入库"), ("delete_req", "删除确认"),
-                    ("design", "表单设计"), ("units", "单位库"), ("io", "导入导出"), ("stats", "数据统计"),
+                    ("design", "表单设计"), ("fill", "队员填报"), ("units", "单位库"), ("io", "导入导出"), ("stats", "数据统计"),
                     ("logs", "改动日志"), ("trash", "回收站"), ("archive", "归档"), ("settings", "设置")]
         for key, text in nav_defs:
             row = tk.Frame(self.sidebar, bg=sb_bg, cursor="hand2")

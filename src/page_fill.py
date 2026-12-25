@@ -1,0 +1,628 @@
+# -*- coding: utf-8 -*-
+"""「队员填报」页面：同步服务状态、表单发布 / JSON 导出、队员与配对码、同步收件。"""
+import json
+import os
+import tkinter as tk
+
+import db
+import fill_store
+import tkutil as T
+from lan_server import get_lan_urls
+
+
+def _fmt(iso):
+    s = str(iso or "")
+    if not s:
+        return "-"
+    return T.fmt_time(s.replace("T", " "))
+
+
+class FillPage:
+    def __init__(self, app):
+        self.app = app
+        self.host = app.page_host
+        self.tab = "forms"
+        self.templates = []
+        self.form_rows = {}
+        self.members = []
+        self.submissions = []
+        self.trees = {}
+        self.tab_btns = {}
+        self.panels = {}
+        self._build()
+        self.reload()
+
+    # ------------------------------------------------------------------ 基础
+    def _urls(self):
+        srv = getattr(self.app, "lan_server", None)
+        if srv is not None and getattr(srv, "running", False):
+            try:
+                return srv.urls()
+            except Exception:
+                return []
+        return []
+
+    def _build(self):
+        bg = T.COLORS["bg"]
+        panel = T.COLORS["panel"]
+        self.frame = tk.Frame(self.host, bg=bg)
+        self.frame.pack(fill="both", expand=True)
+        head = tk.Frame(self.frame, bg=bg)
+        head.pack(fill="x", pady=(0, 10))
+        tk.Label(head, text="队员填报", bg=bg, fg=T.COLORS["ink"], font=T.f(18, True)).pack(anchor="w")
+        tk.Label(head, text="把表单发布给队员在 APK / 网页上离线填写；队员回站连局域网后点同步，记录自动归入正式记录",
+                 bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
+
+        # 同步服务状态卡
+        sc = T.card(self.frame)
+        sc.pack(fill="x", pady=(0, 10))
+        row = tk.Frame(sc, bg=panel)
+        row.pack(fill="x", padx=14, pady=(10, 4))
+        self.lan_dot = tk.Label(row, text="●", bg=panel, fg="#8a9bb5", font=T.f(12, True))
+        self.lan_dot.pack(side="left")
+        self.lan_label = tk.Label(row, text="", bg=panel, fg=T.COLORS["ink"], font=T.f(10, True))
+        self.lan_label.pack(side="left", padx=(6, 12))
+        self.addr_label = tk.Label(row, text="", bg=panel, fg=T.COLORS["ink2"], font=T.f(9))
+        self.addr_label.pack(side="left")
+        self.btn_toggle_lan = T.button(row, "开启局域网访问", self.on_toggle_lan, kind="primary", small=True)
+        self.btn_toggle_lan.pack(side="right")
+        self.btn_copy = T.button(row, "复制地址", self.on_copy_addr, small=True)
+        self.btn_copy.pack(side="right", padx=(0, 6))
+        self.web_hint = tk.Label(sc, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=980)
+        self.web_hint.pack(fill="x", padx=14, pady=(0, 10))
+
+        # 标签栏
+        tb = tk.Frame(self.frame, bg=bg)
+        tb.pack(fill="x", pady=(0, 8))
+        for key in ("forms", "members", "inbox"):
+            b = T.button(tb, "", lambda k=key: self.switch_tab(k), small=True)
+            b.pack(side="left", padx=(0, 6))
+            self.tab_btns[key] = b
+        self.body = tk.Frame(self.frame, bg=bg)
+        self.body.pack(fill="both", expand=True)
+        self._build_forms_panel()
+        self._build_members_panel()
+        self._build_inbox_panel()
+
+    def _tab_text(self, key, active):
+        label = {"forms": "表单发布", "members": "队员与配对", "inbox": "同步收件"}[key]
+        return ("● " if active else "") + label
+
+    def _build_forms_panel(self):
+        panel = T.COLORS["panel"]
+        fr = T.card(self.body)
+        self.panels["forms"] = fr
+        tk.Label(fr, text="选择一个表单模板发布给队员；修改模板后需再次点「发布 / 更新发布」才会同步到队员端。已发布的模板只能撤回、不能删除。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=960).pack(fill="x", padx=14, pady=(10, 6))
+        tf, tree = T.make_tree(fr, ("tpl", "state", "ver", "time"), ("表单模板", "发布状态", "版本", "最近发布"),
+                               widths=(240, 150, 70, 150), height=7, selectmode="browse")
+        tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.trees["forms"] = tree
+        tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
+        act = tk.Frame(fr, bg=panel)
+        act.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_publish = T.button(act, "发布 / 更新发布", self.on_publish, kind="primary", small=True)
+        self.btn_publish.pack(side="left")
+        self.btn_export = T.button(act, "导出 JSON 文件", self.on_export_json, small=True)
+        self.btn_export.pack(side="left", padx=(6, 0))
+        self.btn_copy_json = T.button(act, "复制 JSON 文本", self.on_copy_json, small=True)
+        self.btn_copy_json.pack(side="left", padx=(6, 0))
+        self.btn_withdraw = T.button(act, "撤回", self.on_withdraw, kind="danger_ghost", small=True)
+        self.btn_withdraw.pack(side="left", padx=(6, 0))
+        self.forms_hint = tk.Label(act, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
+        self.forms_hint.pack(side="right")
+
+    def _build_members_panel(self):
+        panel = T.COLORS["panel"]
+        fr = T.card(self.body)
+        self.panels["members"] = fr
+        tk.Label(fr, text="队员无需单独账号：管理员为队员生成 6 位一次性配对码（10 分钟有效），队员在自己手机的 APK 或浏览器网页版输入即可配对。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=960).pack(fill="x", padx=14, pady=(10, 6))
+        tf, tree = T.make_tree(fr, ("name", "remark", "last", "state", "count"), ("姓名", "备注", "最近同步", "状态", "已收记录"),
+                               widths=(130, 210, 150, 70, 80), height=7, selectmode="browse")
+        tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.trees["members"] = tree
+        tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
+        act = tk.Frame(fr, bg=panel)
+        act.pack(fill="x", padx=14, pady=(0, 12))
+        T.button(act, "新增队员", self.on_add_member, kind="primary", small=True).pack(side="left")
+        self.btn_code = T.button(act, "显示配对码", self.on_show_code, small=True)
+        self.btn_code.pack(side="left", padx=(6, 0))
+        self.btn_revoke = T.button(act, "撤销设备", self.on_revoke_tokens, kind="danger_ghost", small=True)
+        self.btn_revoke.pack(side="left", padx=(6, 0))
+        self.btn_toggle_member = T.button(act, "停用", self.on_toggle_member, small=True)
+        self.btn_toggle_member.pack(side="left", padx=(6, 0))
+        self.btn_rename = T.button(act, "改名 / 备注", self.on_rename_member, small=True)
+        self.btn_rename.pack(side="left", padx=(6, 0))
+
+    def _build_inbox_panel(self):
+        panel = T.COLORS["panel"]
+        fr = T.card(self.body)
+        self.panels["inbox"] = fr
+        top = tk.Frame(fr, bg=panel)
+        top.pack(fill="x", padx=14, pady=(10, 6))
+        self.auto_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(top, text="队员提交直接入正式记录（取消勾选则先进入「待确认入库」由管理员确认）", variable=self.auto_var,
+                       command=self.on_auto_changed, bg=panel, activebackground=panel, selectcolor="#ffffff",
+                       font=T.f(9), highlightthickness=0, bd=0, cursor="hand2").pack(side="left")
+        tk.Label(top, text="只显示最近 200 条", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="right")
+        tf, tree = T.make_tree(fr, ("time", "member", "form", "status", "msg"), ("接收时间", "队员", "表单", "状态", "说明"),
+                               widths=(140, 90, 190, 90, 330), height=9, selectmode="browse")
+        tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.trees["inbox"] = tree
+        tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
+        tree.bind("<Double-1>", lambda e: self.on_view_submission())
+        act = tk.Frame(fr, bg=panel)
+        act.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_view_sub = T.button(act, "查看详情（原始数据）", self.on_view_submission, kind="primary", small=True)
+        self.btn_view_sub.pack(side="left")
+        T.button(act, "刷新", self.reload_active, small=True).pack(side="left", padx=(6, 0))
+
+    # ------------------------------------------------------------------ 刷新
+    def reload(self):
+        self.reload_status()
+        self.reload_forms()
+        self.reload_members()
+        self.reload_inbox()
+        self.switch_tab(self.tab)
+
+    def reload_active(self):
+        if self.tab == "forms":
+            self.reload_forms()
+        elif self.tab == "members":
+            self.reload_members()
+        else:
+            self.reload_inbox()
+        self._update_actions()
+
+    def switch_tab(self, key):
+        self.tab = key if key in self.panels else "forms"
+        for k, fr in self.panels.items():
+            if k == self.tab:
+                fr.pack(fill="both", expand=True)
+            else:
+                fr.pack_forget()
+        for k, b in self.tab_btns.items():
+            try:
+                b.configure(text=self._tab_text(k, k == self.tab))
+            except Exception:
+                pass
+        self._update_actions()
+
+    def reload_status(self):
+        enabled = False
+        try:
+            enabled = db.get_lan_enabled()
+        except Exception:
+            pass
+        srv = getattr(self.app, "lan_server", None)
+        running = srv is not None and getattr(srv, "running", False)
+        urls = self._urls()
+        if running:
+            self.lan_dot.configure(fg="#2f855a")
+            self.lan_label.configure(text="同步服务运行中")
+            self.addr_label.configure(text=("   ".join(urls)) if urls else ("端口 %s" % getattr(srv, "port", "")))
+            first = urls[0] if urls else "http://<本机IP>:%s" % getattr(srv, "port", db.get_lan_port())
+            self.web_hint.configure(text="队员网页版：%s/fill/    ·    APK 配对：在队员端输入上方地址 + 管理员生成的 6 位配对码（10 分钟有效，一次使用）" % first)
+            self.btn_toggle_lan.configure(text="关闭局域网访问")
+            T.set_enabled(self.btn_copy, bool(urls))
+        elif enabled:
+            self.lan_dot.configure(fg="#c43d32")
+            self.lan_label.configure(text="同步服务未运行")
+            self.addr_label.configure(text=(getattr(self.app, "lan_error", "") or "端口可能被占用"))
+            self.web_hint.configure(text="已开启局域网访问但服务未启动，请点右侧按钮重试；若仍失败请到「设置 → 局域网访问」更换端口。")
+            self.btn_toggle_lan.configure(text="重新启动服务")
+            T.set_enabled(self.btn_copy, False)
+        else:
+            self.lan_dot.configure(fg="#8a9bb5")
+            self.lan_label.configure(text="局域网同步未开启")
+            self.addr_label.configure(text="开启后队员才能同步（沿用「设置 → 局域网访问」的端口）")
+            self.web_hint.configure(text="开启后这里会显示主程序地址与队员网页版入口；也可以到「设置 → 局域网访问」里开启。首次开启若弹出 Windows 防火墙提示，请选择允许。")
+            self.btn_toggle_lan.configure(text="开启局域网访问")
+            T.set_enabled(self.btn_copy, False)
+
+    def reload_forms(self):
+        try:
+            self.app.refresh_templates()
+        except Exception:
+            pass
+        self.templates = list(getattr(self.app, "templates", None) or [])
+        try:
+            rows = {r["template_id"]: r for r in fill_store.list_forms_admin()}
+        except Exception:
+            rows = {}
+        self.form_rows = rows
+        tree = self.trees.get("forms")
+        if tree is None:
+            return
+        selected = tree.selection()[0] if tree.selection() else None
+        tree.delete(*tree.get_children())
+        for t in self.templates:
+            row = rows.get(t["id"])
+            if row:
+                state = "已发布" if int(row["published"]) else "已撤回"
+                vals = (t["name"], state, "v%s" % row["version"], _fmt(row["updated_at"]))
+            else:
+                vals = (t["name"], "未发布", "-", "-")
+            tree.insert("", "end", iid=str(t["id"]), values=vals)
+        if selected and tree.exists(selected):
+            tree.selection_set(selected)
+        published = sum(1 for r in rows.values() if int(r["published"]))
+        self.forms_hint.configure(text="已发布 %d 个表单" % published if self.templates else "还没有表单模板，请先到「表单设计」创建")
+
+    def reload_members(self):
+        try:
+            self.members = fill_store.list_members()
+        except Exception:
+            self.members = []
+        tree = self.trees.get("members")
+        if tree is None:
+            return
+        selected = tree.selection()[0] if tree.selection() else None
+        tree.delete(*tree.get_children())
+        for m in self.members:
+            tree.insert("", "end", iid=str(m["id"]), values=(
+                m["name"], m.get("remark") or "", _fmt(m.get("last_sync_at")) if m.get("last_sync_at") else "从未同步",
+                "启用" if int(m["enabled"]) else "已停用", m.get("submission_count", 0)))
+        if selected and tree.exists(selected):
+            tree.selection_set(selected)
+
+    def reload_inbox(self):
+        try:
+            self.auto_var.set(fill_store.get_auto_import())
+        except Exception:
+            pass
+        try:
+            self.submissions = fill_store.list_submissions(200)
+        except Exception:
+            self.submissions = []
+        tree = self.trees.get("inbox")
+        if tree is None:
+            return
+        selected = tree.selection()[0] if tree.selection() else None
+        tree.delete(*tree.get_children())
+        for s in self.submissions:
+            if s.get("status") == "accepted":
+                state = "已入库" if s.get("record_id") else "已收件"
+            else:
+                state = "已拒收"
+            msg = s.get("message") or ""
+            if s.get("record_id"):
+                msg = "记录 #%s" % s.get("record_id")
+            tree.insert("", "end", iid=s["record_uid"], values=(
+                _fmt(s.get("received_at")), s.get("member_name") or "-",
+                "%s v%s" % (s.get("form_name") or "-", s.get("form_version")),
+                state, T.truncate(msg, 46)))
+        if selected and tree.exists(selected):
+            tree.selection_set(selected)
+
+    # ------------------------------------------------------------------ 选择与按钮状态
+    def _current_template(self):
+        tree = self.trees.get("forms")
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return None
+        try:
+            tid = int(sel[0])
+        except Exception:
+            return None
+        return next((t for t in self.templates if t["id"] == tid), None)
+
+    def _current_member(self):
+        tree = self.trees.get("members")
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return None
+        try:
+            mid = int(sel[0])
+        except Exception:
+            return None
+        return next((m for m in self.members if m["id"] == mid), None)
+
+    def _current_sub(self):
+        tree = self.trees.get("inbox")
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return None
+        uid = sel[0]
+        return next((s for s in self.submissions if s["record_uid"] == uid), None)
+
+    def _update_actions(self):
+        if self.tab == "forms":
+            t = self._current_template()
+            row = self.form_rows.get(t["id"]) if t else None
+            T.set_enabled(self.btn_publish, t is not None)
+            T.set_enabled(self.btn_export, bool(row))
+            T.set_enabled(self.btn_copy_json, bool(row))
+            T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
+        elif self.tab == "members":
+            m = self._current_member()
+            for b in (self.btn_code, self.btn_revoke, self.btn_toggle_member, self.btn_rename):
+                T.set_enabled(b, m is not None)
+            if m is not None:
+                self.btn_toggle_member.configure(text=("停用" if int(m["enabled"]) else "启用"))
+        elif self.tab == "inbox":
+            T.set_enabled(self.btn_view_sub, self._current_sub() is not None)
+
+    # ------------------------------------------------------------------ 服务状态操作
+    def on_toggle_lan(self):
+        if self._urls():
+            if not T.ask_confirm(self.app.root, "关闭局域网访问",
+                                 "关闭后队员将无法同步、网页版也无法打开。\n队员手机里未同步的数据不会丢失，重新开启后可以继续同步。\n确定关闭吗？", danger=True):
+                return
+            db.set_lan_enabled(False)
+        else:
+            db.set_lan_enabled(True)
+        try:
+            self.app.apply_lan_settings()
+        except Exception as e:
+            T.show_error(self.app.root, "操作失败", "切换局域网服务失败：%s" % e)
+        if db.get_lan_enabled() and not self._urls():
+            T.show_error(self.app.root, "开启失败", "局域网服务启动失败：\n%s" % (getattr(self.app, "lan_error", "") or "未知原因"))
+        self.reload_status()
+        self._update_actions()
+
+    def on_copy_addr(self):
+        urls = self._urls()
+        if not urls:
+            T.toast(self.app.root, "当前没有可用地址", "info")
+            return
+        url = urls[0]
+        try:
+            self.app.root.clipboard_clear()
+            self.app.root.clipboard_append(url)
+            self.app.root.update()
+            T.toast(self.app.root, "已复制主程序地址：%s" % url, "success")
+        except Exception:
+            T.show_warning(self.app.root, "复制失败", "请手动记录主程序地址：\n%s" % url)
+
+    # ------------------------------------------------------------------ 表单发布
+    def on_publish(self):
+        t = self._current_template()
+        if t is None:
+            return
+        try:
+            res = fill_store.publish_form(t["id"])
+        except Exception as e:
+            T.show_error(self.app.root, "发布失败", str(e))
+            return
+        if res.get("changed"):
+            T.toast(self.app.root, "已发布「%s」v%s" % (t["name"], res["version"]), "success")
+        else:
+            T.toast(self.app.root, "内容没有变化，无需更新发布", "info")
+        self.reload_forms()
+        self._update_actions()
+
+    def on_export_json(self):
+        t = self._current_template()
+        if t is None or t["id"] not in self.form_rows:
+            T.show_warning(self.app.root, "提示", "请先发布该表单，再导出 JSON。")
+            return
+        try:
+            pkg = fill_store.export_package(t["id"])
+        except Exception as e:
+            T.show_error(self.app.root, "导出失败", str(e))
+            return
+        form = pkg.get("form") or {}
+        default = "填报表单_%s_v%s.xform.json" % (form.get("name") or "表单", form.get("version") or 1)
+        path = T.ask_save_path(self.app.root, "导出表单 JSON", default, "json")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(pkg, ensure_ascii=False, indent=1))
+        except Exception as e:
+            T.show_error(self.app.root, "导出失败", "写入文件失败：%s" % e)
+            return
+        T.toast(self.app.root, "已导出：%s" % os.path.basename(path), "success")
+
+    def on_copy_json(self):
+        t = self._current_template()
+        if t is None or t["id"] not in self.form_rows:
+            T.show_warning(self.app.root, "提示", "请先发布该表单，再复制 JSON。")
+            return
+        try:
+            pkg = fill_store.export_package(t["id"])
+            text = json.dumps(pkg, ensure_ascii=False, indent=1)
+            self.app.root.clipboard_clear()
+            self.app.root.clipboard_append(text)
+            self.app.root.update()
+            T.toast(self.app.root, "JSON 文本已复制，可粘贴发给队员导入", "success")
+        except Exception as e:
+            T.show_error(self.app.root, "复制失败", str(e))
+
+    def on_withdraw(self):
+        t = self._current_template()
+        row = self.form_rows.get(t["id"]) if t else None
+        if not row or not int(row["published"]):
+            return
+        if not T.ask_confirm(self.app.root, "撤回表单",
+                             "撤回后队员端不再显示该表单（「%s」）；已有草稿仍可提交，主程序仍会接收补传。\n已同步入库的记录不受影响。确定撤回吗？" % t["name"], danger=True):
+            return
+        try:
+            fill_store.withdraw_form(t["id"])
+        except Exception as e:
+            T.show_error(self.app.root, "撤回失败", str(e))
+            return
+        T.toast(self.app.root, "已撤回「%s」" % t["name"], "success")
+        self.reload_forms()
+        self._update_actions()
+
+    # ------------------------------------------------------------------ 队员与配对
+    def on_add_member(self):
+        res = self._ask_member("新增队员", "", "")
+        if res is None:
+            return
+        name, remark = res
+        try:
+            fill_store.add_member(name, remark)
+        except Exception as e:
+            T.show_warning(self.app.root, "无法新增", str(e))
+            return
+        T.toast(self.app.root, "已新增队员「%s」" % name, "success")
+        self.reload_members()
+        self._update_actions()
+
+    def on_show_code(self):
+        m = self._current_member()
+        if m is None:
+            return
+        try:
+            res = fill_store.generate_pair_code(m["id"])
+        except Exception as e:
+            T.show_warning(self.app.root, "无法生成配对码", str(e))
+            return
+        urls = self._urls()
+        addr = urls[0] if urls else ("http://<本机IP>:%s" % db.get_lan_port())
+        T.ask_ok(self.app.root, "配对码 — %s" % m["name"],
+                 "队员：%s\n\n主程序地址：%s\n配对码：%s\n\n配对码 10 分钟内有效，仅可使用一次。\n请在队员端「设置 / 配对」里输入主程序地址与配对码；配对成功后即可同步表单。" % (m["name"], addr, res["code"]))
+        self.reload_members()
+
+    def on_revoke_tokens(self):
+        m = self._current_member()
+        if m is None:
+            return
+        if not T.ask_confirm(self.app.root, "撤销设备",
+                             "将让「%s」已经配对的手机 / 浏览器在下次同步时失效，需要重新输入配对码。\n队员手机里未同步的草稿和记录不会丢失。确定撤销吗？" % m["name"], danger=True):
+            return
+        try:
+            fill_store.revoke_member_tokens(m["id"])
+        except Exception as e:
+            T.show_error(self.app.root, "撤销失败", str(e))
+            return
+        T.toast(self.app.root, "已撤销「%s」的设备令牌" % m["name"], "success")
+        self.reload_members()
+
+    def on_toggle_member(self):
+        m = self._current_member()
+        if m is None:
+            return
+        new_enabled = not bool(int(m["enabled"]))
+        try:
+            fill_store.update_member(m["id"], enabled=new_enabled)
+        except Exception as e:
+            T.show_error(self.app.root, "操作失败", str(e))
+            return
+        T.toast(self.app.root, "已%s队员「%s」" % ("启用" if new_enabled else "停用", m["name"]), "success")
+        self.reload_members()
+        self._update_actions()
+
+    def on_rename_member(self):
+        m = self._current_member()
+        if m is None:
+            return
+        res = self._ask_member("修改队员信息", m["name"], m.get("remark") or "")
+        if res is None:
+            return
+        name, remark = res
+        try:
+            fill_store.update_member(m["id"], name=name, remark=remark)
+        except Exception as e:
+            T.show_warning(self.app.root, "无法保存", str(e))
+            return
+        T.toast(self.app.root, "已保存队员信息", "success")
+        self.reload_members()
+        self._update_actions()
+
+    # ------------------------------------------------------------------ 同步收件
+    def on_auto_changed(self):
+        try:
+            fill_store.set_auto_import(bool(self.auto_var.get()))
+        except Exception as e:
+            T.show_error(self.app.root, "保存失败", str(e))
+            return
+        if self.auto_var.get():
+            T.toast(self.app.root, "队员提交将直接进入正式记录", "success")
+        else:
+            T.toast(self.app.root, "队员提交将先进入「待确认入库」", "info")
+
+    def on_view_submission(self):
+        s = self._current_sub()
+        if s is None:
+            return
+        lines = []
+        lines.append("队员：%s（ID %s）" % (s.get("member_name") or "-", s.get("member_id")))
+        lines.append("表单：%s  v%s" % (s.get("form_name") or "-", s.get("form_version")))
+        lines.append("填报时间：%s" % (s.get("filled_at") or "-").replace("T", " "))
+        lines.append("接收时间：%s" % (s.get("received_at") or "-").replace("T", " "))
+        lines.append("来源：%s %s  %s" % (s.get("platform") or "-", s.get("app_version") or "", s.get("device_name") or ""))
+        if s.get("record_id"):
+            lines.append("状态：已入库 · 记录 #%s（可在「记录管理」中查看 / 修改 / 导出）" % s.get("record_id"))
+        elif s.get("status") == "rejected":
+            lines.append("状态：已拒收 · %s" % (s.get("message") or ""))
+        else:
+            lines.append("状态：已接收（未关联记录）")
+        lines.append("")
+        lines.append("—— 提交的原始数据 ——")
+        try:
+            data = json.loads(s.get("data_json") or "{}")
+            lines.append(json.dumps(data, ensure_ascii=False, indent=2))
+        except Exception:
+            lines.append(str(s.get("data_json")))
+        self._show_text_dialog("收件详情 — %s" % (s.get("member_name") or ""), "\n".join(lines))
+
+    # ------------------------------------------------------------------ 对话框
+    def _ask_member(self, title, name0, remark0):
+        root = self.app.root
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(root)
+        top.title(title)
+        top.configure(bg=panel)
+        top.transient(root)
+        top.resizable(False, False)
+        out = {"value": None}
+        tk.Label(top, text="队员姓名  *", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", padx=18, pady=(14, 2))
+        nv = tk.StringVar(value=name0)
+        ne = T.entry(top, textvariable=nv, width=32)
+        ne.pack(fill="x", padx=18, ipady=5)
+        tk.Label(top, text="备注（可选）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
+        rv = tk.StringVar(value=remark0)
+        re_ = T.entry(top, textvariable=rv, width=32)
+        re_.pack(fill="x", padx=18, ipady=5)
+        btns = tk.Frame(top, bg=panel)
+        btns.pack(fill="x", padx=18, pady=12)
+
+        def ok(*a):
+            nm = nv.get().strip()
+            if not nm:
+                T.show_warning(top, "提示", "请填写队员姓名")
+                return
+            out["value"] = (nm, rv.get().strip())
+            top.destroy()
+
+        def cancel(*a):
+            top.destroy()
+
+        T.button(btns, "取消", cancel, small=True).pack(side="right")
+        T.button(btns, "确定", ok, kind="primary", small=True).pack(side="right", padx=(0, 6))
+        ne.bind("<Return>", ok)
+        re_.bind("<Return>", ok)
+        top.bind("<Escape>", cancel)
+        top.update_idletasks()
+        try:
+            x = root.winfo_rootx() + (root.winfo_width() - top.winfo_width()) // 2
+            y = root.winfo_rooty() + (root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
+        ne.focus_set()
+        top.wait_window()
+        return out["value"]
+
+    def _show_text_dialog(self, title, text):
+        root = self.app.root
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(root)
+        top.title(title)
+        top.configure(bg=panel)
+        top.transient(root)
+        top.geometry("640x480")
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(fill="both", expand=True, padx=14, pady=(12, 8))
+        ta = T.text_area(wrap, height=18)
+        ta.pack(fill="both", expand=True)
+        ta.insert("1.0", text)
+        ta.configure(state="disabled")
+        T.button(top, "关闭", top.destroy, small=True).pack(anchor="e", padx=14, pady=(0, 12))
+        top.bind("<Escape>", lambda e: top.destroy())

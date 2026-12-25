@@ -658,6 +658,46 @@ class DesignPage:
                            selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=7)
             rmv.trace_add("write", lambda *a: self._on_insp_flag("remind", rmv))
 
+        # 队员填报属性（v2.2.0）：默认填入当前队员 / 图片附件数量与大小限制（仅对发布给队员的表单生效）
+        if f["type"] == "text":
+            tk.Label(self.insp, text="队员填报", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            dfr = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+            dfr.pack(fill="x", pady=(4, 0))
+            dfv = tk.BooleanVar(value=(f.get("default_from") == "member"))
+            self.form["default_from_var"] = dfv
+            tk.Checkbutton(dfr, text="默认填入当前填报队员姓名", variable=dfv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
+                           selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=7)
+            dfv.trace_add("write", lambda *a: self._on_insp_default_from(dfv))
+            tk.Label(self.insp, text="仅对发布给队员的表单生效；队员端会自动带入当前队员姓名，仍可修改。", bg=panel, fg=T.COLORS["ink4"],
+                     font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
+        if f["type"] in ("image", "file"):
+            is_img = (f["type"] == "image")
+            tk.Label(self.insp, text="队员填报（队员端限制）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            af = tk.Frame(self.insp, bg=panel)
+            af.pack(fill="x", pady=(4, 0))
+            def _ival(key, default):
+                v = f.get(key)
+                try:
+                    return int(v) if v not in (None, "") else default
+                except Exception:
+                    return default
+            _defs = (("min_count", "最少数量", (1 if f.get("required") else 0)),
+                     ("max_count", "最多数量", (6 if is_img else 3)),
+                     ("max_mb", "单文件上限(MB)", (8 if is_img else 20)))
+            a_vars = {}
+            for _ci, (_k, _lab, _dv) in enumerate(_defs):
+                _cell = tk.Frame(af, bg=panel)
+                _cell.pack(side="left", fill="x", expand=True, padx=((0 if _ci == 0 else 6), 0))
+                tk.Label(_cell, text=_lab, bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w").pack(fill="x")
+                _v = tk.StringVar(value=str(_ival(_k, _dv)))
+                _e = T.entry(_cell, textvariable=_v, width=6)
+                _e.pack(fill="x", ipady=3, pady=(2, 0))
+                a_vars[_k] = _v
+                _v.trace_add("write", lambda *a, k=_k, var=_v: self._on_insp_fill_num(k, var))
+            self.form["fill_num_vars"] = a_vars
+            tk.Label(self.insp, text=("图片会先在手机上压缩（最长边 1600px、JPEG 0.8）；必填时至少 1 个。" if is_img else "附件不压缩，按原文件上传；必填时至少 1 个。"),
+                     bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(4, 0))
+
         # 输入提示
         if f["type"] in ("text", "textarea", "number"):
             tk.Label(self.insp, text="输入提示（placeholder）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
@@ -818,6 +858,41 @@ class DesignPage:
         f[key] = bool(var.get())
         self._mark_dirty()
         self._refresh_tree_row(f)
+
+    def _on_insp_default_from(self, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        if var.get():
+            f["default_from"] = "member"
+        else:
+            f.pop("default_from", None)
+        self._mark_dirty()
+
+    def _on_insp_fill_num(self, key, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        s = str(var.get() or "").strip()
+        if s == "":
+            f.pop(key, None)
+        else:
+            try:
+                v = int(s)
+            except Exception:
+                return
+            if key == "max_mb":
+                lo, hi = 1, 25
+            elif key == "max_count":
+                lo, hi = 1, 20
+            else:
+                lo, hi = 0, 20
+            f[key] = max(lo, min(hi, v))
+        self._mark_dirty()
 
     def _on_insp_default_today(self, var):
         if self._loading:
@@ -1079,6 +1154,16 @@ class DesignPage:
                   "source": ("units" if is_units else "options"), "remind": bool(f.get("remind")) if ft == "date" else False}
             if ft == "unit":
                 nf["unit_modes"] = db.unit_modes(f)
+            if ft == "text" and f.get("default_from") == "member":
+                nf["default_from"] = "member"
+            if ft in ("image", "file"):
+                for _k in ("min_count", "max_count", "max_mb"):
+                    _v = f.get(_k)
+                    if _v not in (None, ""):
+                        try:
+                            nf[_k] = int(_v)
+                        except Exception:
+                            pass
             if ft in CHOICE:
                 opts = _clean_options(f.get("options"))
                 if not is_units and not opts:
