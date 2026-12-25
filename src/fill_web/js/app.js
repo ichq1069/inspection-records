@@ -1,0 +1,311 @@
+/* 队员填报 · 应用外壳：hash 路由、顶栏、底部导航、状态与初始化 */
+(function () {
+  'use strict';
+  var MF = window.MF = window.MF || {};
+  var util = MF.util;
+  var store = MF.store;
+  var ui = MF.ui;
+  var h = util.el;
+
+  var state = {
+    route: { name: 'home', params: {} },
+    conn: 'unpaired',
+    syncing: false,
+    syncProgress: null,
+    renderSeq: 0,
+    settingsInputs: { serverUrl: '', pairCode: '' }
+  };
+  MF.state = state;
+
+  function $(id) { return document.getElementById(id); }
+
+  function parseHash() {
+    var raw = window.location.hash || '';
+    if (raw.charAt(0) === '#') raw = raw.slice(1);
+    if (raw.charAt(0) === '/') raw = raw.slice(1);
+    var q = raw.indexOf('?');
+    var path = q >= 0 ? raw.slice(0, q) : raw;
+    var query = q >= 0 ? raw.slice(q + 1) : '';
+    var params = {};
+    if (query) {
+      var parts = query.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        var eq = parts[i].indexOf('=');
+        var k = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+        var v = eq >= 0 ? parts[i].slice(eq + 1) : '';
+        try {
+          params[decodeURIComponent(k.replace(/\+/g, ' '))] = decodeURIComponent(v.replace(/\+/g, ' '));
+        } catch (e) {
+          params[k] = v;
+        }
+      }
+    }
+    var name = path || 'home';
+    if (['home', 'fill', 'outbox', 'synced', 'detail', 'import', 'settings'].indexOf(name) < 0) name = 'home';
+    return { name: name, params: params };
+  }
+
+  function paintTopbar() {
+    var dot = $('connDot');
+    var text = $('connText');
+    var mem = $('memberChip');
+    if (!dot || !text || !mem) return;
+    var ident = store.pairedIdentity();
+    var conn = state.conn;
+    if (!ident) conn = 'unpaired';
+    var map = {
+      online: ['conn-ok', '已连接队站'],
+      offline: ['conn-off', '离线'],
+      checking: ['conn-wait', '检测中'],
+      unpaired: ['conn-none', '未配对']
+    };
+    var item = map[conn] || map.unpaired;
+    dot.className = 'conn-dot ' + item[0];
+    text.textContent = item[1];
+    mem.textContent = ident ? ((ident.member && ident.member.name) ? ident.member.name : '队员') : '未配对';
+    mem.className = 'member-chip' + (ident ? '' : ' is-none');
+  }
+
+  function paintNav(name) {
+    var active = name === 'detail' ? 'synced' : name;
+    var tabs = document.querySelectorAll('#tabbar .tab');
+    for (var i = 0; i < tabs.length; i++) {
+      var n = tabs[i].getAttribute('data-nav');
+      if (n === active) tabs[i].classList.add('on');
+      else tabs[i].classList.remove('on');
+    }
+  }
+
+  function setConn(conn) {
+    state.conn = conn || 'unpaired';
+    paintTopbar();
+  }
+
+  async function refreshBadge() {
+    var badge = $('tabBadge');
+    if (!badge) return;
+    var n = 0;
+    try {
+      if (store.hasDb()) {
+        var list = await store.getAll('outbox');
+        n = (list || []).length;
+      }
+    } catch (e) {
+      n = 0;
+    }
+    if (n > 0) {
+      badge.textContent = n > 99 ? '99+' : String(n);
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '0';
+      badge.classList.add('hidden');
+    }
+  }
+
+  function renderRoute() {
+    var seq = ++state.renderSeq;
+    var r = state.route;
+    document.body.className = 'route-' + r.name;
+    var back = $('btnBack');
+    if (back) {
+      if (r.name === 'fill' || r.name === 'detail') back.classList.remove('hidden');
+      else back.classList.add('hidden');
+    }
+    paintTopbar();
+    paintNav(r.name);
+    var view = $('view');
+    if (!view) return;
+    view.textContent = '';
+    try { window.scrollTo(0, 0); } catch (e) { /* 忽略 */ }
+    function showError(err) {
+      if (state.renderSeq !== seq) return;
+      view.textContent = '';
+      var p = h('div', 'page');
+      p.appendChild(ui.errorBox('页面渲染失败：' + util.errMsg(err), '重试', function () { renderRoute(); }));
+      view.appendChild(p);
+    }
+    try {
+      var ret = null;
+      if (r.name === 'fill') ret = MF.fill.render(view, r.params, seq);
+      else if (typeof MF.views[r.name] === 'function') ret = MF.views[r.name](view, r.params, seq);
+      else ret = MF.views.home(view, r.params, seq);
+      if (ret && typeof ret.catch === 'function') ret.catch(showError);
+    } catch (e2) {
+      showError(e2);
+    }
+  }
+
+  function navigate(hash) {
+    if (!hash) return;
+    if (window.location.hash === hash) {
+      var go = function () {
+        state.route = parseHash();
+        renderRoute();
+      };
+      if (state.route.name === 'fill') {
+        MF.fill.onLeave().catch(function () {}).then(go);
+      } else {
+        go();
+      }
+      return;
+    }
+    window.location.hash = hash;
+  }
+
+  function rerender() {
+    renderRoute();
+  }
+
+  var navSeq = 0;
+  async function handleRouteChange() {
+    var my = ++navSeq;
+    var next = parseHash();
+    var prev = state.route;
+    if (prev && prev.name === 'fill') {
+      try { await MF.fill.onLeave(); } catch (e) { /* 忽略 */ }
+      if (my !== navSeq) return;
+    }
+    state.route = next;
+    renderRoute();
+  }
+
+  function onBack() {
+    var r = state.route;
+    if (r.name === 'detail') {
+      navigate('#/synced');
+      return;
+    }
+    if (r.name === 'fill') {
+      var target = '#/home';
+      try { if (MF.fill && MF.fill.backTarget) target = MF.fill.backTarget(); } catch (e) { /* 忽略 */ }
+      navigate(target);
+    }
+  }
+
+  async function openCurrentDb() {
+    var ident = store.currentIdentity();
+    if (!ident) {
+      store.closeDb();
+      return false;
+    }
+    try {
+      await store.openDb(ident.server_url, ident.member.id);
+      await store.resetUploading();
+      var dev = '';
+      try { dev = await store.kvGet('device_name', ''); } catch (e) { dev = ''; }
+      if (!dev) {
+        try { await store.kvSet('device_name', (navigator.userAgent || 'Web').slice(0, 60)); } catch (e2) { /* 忽略 */ }
+      }
+      return true;
+    } catch (e3) {
+      ui.toast('打开本地数据失败：' + util.errMsg(e3), 'err');
+      return false;
+    }
+  }
+
+  function startSync() {
+    if (MF.sync.isRunning()) return;
+    var cur = store.currentIdentity();
+    if (!cur || !cur.token) {
+      ui.toast(cur ? '配对已失效，请在设置中重新输入配对码' : '尚未配对，请先在设置中输入主程序地址和配对码', 'info');
+      navigate('#/settings');
+      return;
+    }
+    MF.sync.run({ manual: true }).catch(function () {});
+  }
+
+  function applyProgress(p) {
+    if (!p) return;
+    var nodes = document.querySelectorAll('.js-sync-progress');
+    var txt = '同步中：第 ' + p.current + ' / ' + p.total + ' 条';
+    for (var i = 0; i < nodes.length; i++) nodes[i].textContent = txt;
+  }
+
+  function bindEvents() {
+    var back = $('btnBack');
+    if (back) back.addEventListener('click', onBack);
+    var tabs = document.querySelectorAll('#tabbar .tab');
+    for (var i = 0; i < tabs.length; i++) {
+      (function (tab) {
+        tab.addEventListener('click', function () {
+          var n = tab.getAttribute('data-nav');
+          if (n) navigate('#/' + n);
+        });
+      })(tabs[i]);
+    }
+    window.addEventListener('hashchange', function () { handleRouteChange(); });
+
+    MF.bus.on('sync:start', function () {
+      state.syncing = true;
+      state.syncProgress = null;
+      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced') {
+        renderRoute();
+      }
+    });
+    MF.bus.on('sync:progress', function (p) {
+      state.syncProgress = p;
+      if (state.route.name === 'outbox') applyProgress(p);
+    });
+    MF.bus.on('sync:end', function () {
+      state.syncing = false;
+      state.syncProgress = null;
+      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced') {
+        renderRoute();
+      }
+      refreshBadge();
+    });
+    MF.bus.on('identity', function () { paintTopbar(); });
+  }
+
+  async function init() {
+    if (!window.location.hash || window.location.hash === '#' || window.location.hash === '#/') {
+      try { window.history.replaceState(null, '', '#/home'); } catch (e) { /* 忽略 */ }
+    }
+    state.route = parseHash();
+    var ident = store.currentIdentity();
+    state.settingsInputs.serverUrl = ident ? (ident.server_url || '') : MF.api.defaultServerUrl();
+    state.settingsInputs.pairCode = '';
+    var dbOk = false;
+    if (ident) dbOk = await openCurrentDb();
+    state.conn = (ident && ident.token) ? 'checking' : 'unpaired';
+    bindEvents();
+    renderRoute();
+    refreshBadge();
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        var pr = navigator.storage.persist();
+        if (pr && typeof pr.catch === 'function') pr.catch(function () {});
+      }
+    } catch (e2) { /* 忽略 */ }
+    var settings = store.loadSettings();
+    if (settings.auto_sync && ident && ident.token && dbOk) {
+      setTimeout(function () {
+        MF.sync.run({ manual: false }).catch(function () {});
+      }, 40);
+    }
+  }
+
+  MF.app = {
+    navigate: navigate,
+    rerender: rerender,
+    refreshBadge: refreshBadge,
+    setConn: setConn,
+    startSync: startSync,
+    openCurrentDb: openCurrentDb,
+    isCurrent: function (seq) { return state.renderSeq === seq; }
+  };
+  try {
+    Object.defineProperty(MF.app, 'renderSeq', {
+      get: function () { return state.renderSeq; }
+    });
+  } catch (e) {
+    MF.app.renderSeq = 0;
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { init(); });
+  } else {
+    init();
+  }
+})();

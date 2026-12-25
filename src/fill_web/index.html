@@ -1,2 +1,59 @@
-<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>队员填报</title></head><body><p>队员填报加载中…</p></body></html>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#0f1e35">
+<title>队员填报</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body class="route-home">
+<header id="topbar" class="topbar">
+  <div class="tb-left">
+    <button type="button" id="btnBack" class="tb-back hidden" aria-label="返回">‹</button>
+    <h1 class="tb-title">队员填报</h1>
+  </div>
+  <div class="tb-right">
+    <span class="conn-chip"><span id="connDot" class="conn-dot conn-none"></span><span id="connText">未配对</span></span>
+    <span id="memberChip" class="member-chip is-none">未配对</span>
+  </div>
+</header>
+<main id="view" class="view"></main>
+<nav id="tabbar" class="tabbar" aria-label="底部导航">
+  <button type="button" class="tab on" data-nav="home">
+    <svg class="tab-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5"></path><path d="M5.5 9.5V20h13V9.5"></path><path d="M10 20v-5.5h4V20"></path></svg>
+    <span class="tab-label">首页</span>
+  </button>
+  <button type="button" class="tab" data-nav="outbox">
+    <svg class="tab-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4.5h16l2 9v6h-20v-6z"></path><path d="M2 13.5h5.5l1.5 3h6l1.5-3H22"></path></svg>
+    <span class="tab-label">待同步</span>
+    <span id="tabBadge" class="tab-badge hidden">0</span>
+  </button>
+  <button type="button" class="tab" data-nav="synced">
+    <svg class="tab-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"></circle><path d="m8.3 12.2 2.6 2.6 4.8-5.2"></path></svg>
+    <span class="tab-label">已同步</span>
+  </button>
+  <button type="button" class="tab" data-nav="import">
+    <svg class="tab-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v10.5"></path><path d="m8 10.5 4 4 4-4"></path><path d="M4.5 19.5h15"></path></svg>
+    <span class="tab-label">导入</span>
+  </button>
+  <button type="button" class="tab" data-nav="settings">
+    <svg class="tab-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 3.2v2.4M12 18.4v2.4M3.2 12h2.4M18.4 12h2.4M5.8 5.8l1.7 1.7M16.5 16.5l1.7 1.7M18.2 5.8l-1.7 1.7M7.5 16.5l-1.7 1.7"></path></svg>
+    <span class="tab-label">设置</span>
+  </button>
+</nav>
+<div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
+<div id="sheetRoot"></div>
+<script src="./js/util.js"></script>
+<script src="./js/ui.js"></script>
+<script src="./js/store.js"></script>
+<script src="./js/api.js"></script>
+<script src="./js/sync.js"></script>
+<script src="./js/importer.js"></script>
+<script src="./js/fill.js"></script>
+<script src="./js/views.js"></script>
+<script src="./js/settings.js"></script>
+<script src="./js/app.js"></script>
+</body>
+</html>

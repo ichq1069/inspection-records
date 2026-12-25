@@ -1,0 +1,502 @@
+/* 队员填报 · 同步引擎（全局串行、防重入：ping → forms/check → 上传 outbox） */
+(function () {
+  'use strict';
+  var MF = window.MF = window.MF || {};
+  var util = MF.util;
+  var store = MF.store;
+  var api = MF.api;
+
+  var MAX_BATCH_RECORDS = 10;
+  var MAX_BATCH_BYTES = 40 * 1024 * 1024;
+  var running = null;
+
+  function baseUrlFor(ident) {
+    if (ident && ident.server_url) return ident.server_url;
+    return api.defaultServerUrl();
+  }
+
+  function summaryText(s) {
+    var txt = '表单更新 ' + s.forms_updated + ' 个，上传 ' + s.uploaded + ' 条，拒收 ' + s.rejected + ' 条';
+    return txt;
+  }
+
+  function pickResultMap(results) {
+    var map = {};
+    if (!Array.isArray(results)) return map;
+    for (var i = 0; i < results.length; i++) {
+      var r = results[i];
+      if (r && typeof r.record_uid === 'string') map[r.record_uid] = r;
+    }
+    return map;
+  }
+
+  /* 一条记录引用的全部附件元数据（优先按表单快照的 image/file 字段收集，缺失时扫描 data 中含 uid 的数组） */
+  async function attachmentsOfRecord(rec) {
+    var out = [];
+    var seen = {};
+    function add(m) {
+      if (!m || typeof m !== 'object') return;
+      var uid = (typeof m.uid === 'string' && m.uid) ? m.uid : '';
+      if (!uid || seen[uid]) return;
+      seen[uid] = true;
+      out.push(store.normMeta(m));
+    }
+    var snap = null;
+    try { snap = await store.getSnapshot(rec.form_id, rec.form_version); } catch (e) { snap = null; }
+    var data = (rec.data && typeof rec.data === 'object') ? rec.data : {};
+    if (snap && Array.isArray(snap.fields)) {
+      for (var i = 0; i < snap.fields.length; i++) {
+        var f = snap.fields[i];
+        if (!f || (f.type !== 'image' && f.type !== 'file')) continue;
+        var v = data[f.id];
+        if (Array.isArray(v)) for (var j = 0; j < v.length; j++) add(v[j]);
+      }
+    } else {
+      var refs = store.collectUidsFromData(data);
+      var uids = Object.keys(refs);
+      for (var k = 0; k < uids.length; k++) add({ uid: uids[k], name: '', size: 0 });
+    }
+    return out;
+  }
+
+  async function resetBatchToPending(batch, lastError) {
+    var now = util.isoWithOffset(new Date());
+    for (var i = 0; i < batch.length; i++) {
+      var rec = batch[i].rec;
+      try {
+        var cur = await store.get('outbox', rec.record_uid);
+        if (!cur) continue; /* 已被处理 */
+        if (cur.status === 'uploading') {
+          cur.status = 'pending';
+          if (lastError) cur.last_error = lastError;
+          cur.updated_at = now;
+          await store.put('outbox', cur);
+        }
+      } catch (e) { /* 忽略单条恢复失败 */ }
+    }
+  }
+
+  /* 应用 forms/check 响应；返回本地最新表单的 id → form 映射 */
+  async function applyCheckResult(res, ident, summary, formsById) {
+    var now = util.isoWithOffset(new Date());
+    var incoming = Array.isArray(res.forms) ? res.forms : [];
+    for (var i = 0; i < incoming.length; i++) {
+      var rf = incoming[i];
+      if (!rf || typeof rf !== 'object' || !rf.id) continue;
+      var rv = Math.floor(Number(rf.version) || 1);
+      if (rv < 1) rv = 1;
+      var lf = formsById[rf.id];
+      var lv = lf ? (Number(lf.version) || 0) : 0;
+      if (!lf || rv > lv) {
+        var rec = Object.assign({}, rf, { id: String(rf.id), version: rv, fields: Array.isArray(rf.fields) ? rf.fields : [], withdrawn: false, source: 'sync', updated_at: now });
+        await store.put('forms', rec);
+        await store.put('form_versions', store.snapshotOf(rf));
+        formsById[rf.id] = rec;
+        summary.forms_updated++;
+      }
+    }
+    var withdrawn = Array.isArray(res.withdrawn) ? res.withdrawn : [];
+    for (var w = 0; w < withdrawn.length; w++) {
+      var wid = withdrawn[w];
+      if (!wid) continue;
+      var cur = formsById[wid];
+      if (!cur) continue; /* 只标记本地已有的表单 */
+      if (!cur.withdrawn) {
+        cur.withdrawn = true;
+        cur.updated_at = now;
+        await store.put('forms', cur);
+      }
+    }
+    if (res.units !== null && res.units !== undefined) {
+      var units = [];
+      if (Array.isArray(res.units)) {
+        for (var u = 0; u < res.units.length; u++) {
+          var it = res.units[u];
+          if (!it || typeof it !== 'object') continue;
+          var nm = (it.name === null || it.name === undefined) ? '' : util.trim(it.name);
+          if (!nm) continue;
+          units.push({
+            name: nm,
+            address: it.address == null ? '' : String(it.address),
+            contact: it.contact == null ? '' : String(it.contact),
+            phone: it.phone == null ? '' : String(it.phone)
+          });
+        }
+      }
+      await store.replaceStore('units', units);
+    }
+    if (typeof res.units_hash === 'string') {
+      await store.kvSet('units_hash', res.units_hash);
+    }
+    /* 服务端返回的队员姓名变了就更新身份 */
+    if (res.member && res.member.id !== null && res.member.id !== undefined) {
+      var changed = store.updateIdentityMember(ident.key, { id: res.member.id, name: res.member.name == null ? '' : String(res.member.name) });
+      if (changed) MF.bus.emit('identity');
+    }
+    return formsById;
+  }
+
+  /* 上传待同步 / 被拒绝的记录 */
+  async function uploadOutbox(ident, baseUrl, token, summary, manual, formsById, reached) {
+    var tokenNow = token;
+    var list = await store.getAll('outbox');
+    list = list.filter(function (r) { return r && (r.status === 'pending' || r.status === 'rejected'); });
+    list.sort(function (a, b) {
+      var x = String(a.created_at || ''), y = String(b.created_at || '');
+      if (x < y) return -1;
+      if (x > y) return 1;
+      var ax = String(a.record_uid || ''), bx = String(b.record_uid || '');
+      return ax < bx ? -1 : (ax > bx ? 1 : 0);
+    });
+    if (!list.length) return;
+
+    /* 预检：单条附件合计 > 40MB 跳过；缺 blob 标 rejected */
+    var candidates = [];
+    for (var i = 0; i < list.length; i++) {
+      var rec = list[i];
+      var atts = await attachmentsOfRecord(rec);
+      var declared = 0;
+      for (var d = 0; d < atts.length; d++) declared += Number(atts[d].size) || 0;
+      if (declared > MAX_BATCH_BYTES) {
+        rec.last_error = '单条附件超过 40MB';
+        rec.updated_at = util.isoWithOffset(new Date());
+        await store.put('outbox', rec);
+        continue;
+      }
+      var blobs = {};
+      var missing = false;
+      var actual = 0;
+      for (var j = 0; j < atts.length; j++) {
+        var be = null;
+        try { be = await store.get('blobs', atts[j].uid); } catch (e) { be = null; }
+        if (!be || !be.blob) { missing = true; break; }
+        blobs[atts[j].uid] = be;
+        actual += Number(be.blob.size) || 0;
+      }
+      if (missing) {
+        rec.status = 'rejected';
+        rec.last_error = '附件丢失';
+        rec.updated_at = util.isoWithOffset(new Date());
+        await store.put('outbox', rec);
+        summary.rejected++;
+        continue;
+      }
+      if (actual > MAX_BATCH_BYTES) {
+        rec.last_error = '单条附件超过 40MB';
+        rec.updated_at = util.isoWithOffset(new Date());
+        await store.put('outbox', rec);
+        continue;
+      }
+      candidates.push({ rec: rec, atts: atts, blobs: blobs, size: actual });
+    }
+    summary.total = candidates.length;
+    if (!candidates.length) return;
+
+    /* 分批：每批 ≤10 条且附件合计 ≤40MB */
+    var batches = [];
+    var cur = [];
+    var curSize = 0;
+    for (var c = 0; c < candidates.length; c++) {
+      var cand = candidates[c];
+      if (cur.length > 0 && (cur.length >= MAX_BATCH_RECORDS || curSize + cand.size > MAX_BATCH_BYTES)) {
+        batches.push(cur);
+        cur = [];
+        curSize = 0;
+      }
+      cur.push(cand);
+      curSize += cand.size;
+    }
+    if (cur.length) batches.push(cur);
+
+    var deviceName = '';
+    try { deviceName = await store.kvGet('device_name', ''); } catch (e) { deviceName = ''; }
+    if (!deviceName) deviceName = (navigator.userAgent || 'Web').slice(0, 60);
+
+    var done = 0;
+    for (var bi = 0; bi < batches.length; bi++) {
+      var batch = batches[bi];
+      var nowUp = util.isoWithOffset(new Date());
+      for (var m = 0; m < batch.length; m++) {
+        var r = batch[m].rec;
+        r.status = 'uploading';
+        r.updated_at = nowUp;
+        await store.put('outbox', r);
+      }
+      MF.bus.emit('sync:progress', { phase: 'upload', done: done, total: candidates.length, current: Math.min(done + 1, candidates.length) });
+
+      var fd = new FormData();
+      var payload = {
+        schema: 1,
+        batch_id: util.batchId(),
+        platform: 'web',
+        app_version: util.APP_VERSION,
+        device_name: deviceName,
+        records: []
+      };
+      for (var p = 0; p < batch.length; p++) {
+        var cc = batch[p];
+        payload.records.push({
+          record_uid: cc.rec.record_uid,
+          form_id: cc.rec.form_id,
+          form_version: cc.rec.form_version,
+          filled_at: cc.rec.filled_at,
+          data: cc.rec.data
+        });
+      }
+      fd.append('payload', JSON.stringify(payload));
+      for (var q = 0; q < batch.length; q++) {
+        var cq = batch[q];
+        for (var a = 0; a < cq.atts.length; a++) {
+          var meta = cq.atts[a];
+          var entry = cq.blobs[meta.uid];
+          var fname = meta.name || (entry && entry.meta && entry.meta.name) || 'file';
+          fd.append('att:' + meta.uid, entry.blob, fname);
+        }
+      }
+
+      var resp = null;
+      try {
+        resp = await api.submissions(baseUrl, tokenNow, fd);
+      } catch (e) {
+        var st = e && e.status ? e.status : 0;
+        if (st === 401) {
+          store.clearToken(ident.key);
+          MF.bus.emit('identity');
+          MF.app.setConn('unpaired');
+          await resetBatchToPending(batch);
+          MF.ui.toast('配对已失效，请重新输入配对码（本地数据已保留）', 'err');
+          summary.error = 'unauthorized';
+          summary.unauthorized = true;
+          return;
+        }
+        if (st === 403) {
+          await resetBatchToPending(batch);
+          MF.ui.toast('账号已停用，请联系管理员', 'err');
+          summary.error = 'disabled';
+          summary.disabled = true;
+          return;
+        }
+        if (st === 413) {
+          await resetBatchToPending(batch, '批次过大，服务端拒收（413）');
+          if (manual) MF.ui.toast('上传失败：批次过大（413），其余记录已保存在本机', 'err');
+          summary.error = 'too_large';
+          return;
+        }
+        if (st === 0 || (e && (e.code === 'NETWORK' || e.code === 'TIMEOUT' || e.code === 'ABORTED'))) {
+          await resetBatchToPending(batch);
+          MF.app.setConn('offline');
+          summary.offline = true;
+          summary.error = 'network';
+          if (manual) MF.ui.toast('网络中断，已上传 ' + done + ' / ' + candidates.length + ' 条，其余已保存在本机', 'err');
+          return;
+        }
+        await resetBatchToPending(batch, (e && e.message) || '上传失败');
+        summary.error = 'http';
+        if (manual) MF.ui.toast('上传失败：' + ((e && e.message) || '服务器错误'), 'err');
+        return;
+      }
+
+      var byUid = pickResultMap(resp.results);
+      var nowDone = util.isoWithOffset(new Date());
+      for (var b = 0; b < batch.length; b++) {
+        var item = batch[b];
+        var rec2 = item.rec;
+        var rr = byUid[rec2.record_uid];
+        if (!rr || !rr.status) {
+          try {
+            var latest = await store.get('outbox', rec2.record_uid);
+            if (latest && latest.status === 'uploading') {
+              latest.status = 'pending';
+              latest.updated_at = nowDone;
+              await store.put('outbox', latest);
+            }
+          } catch (e2) { /* 忽略 */ }
+          continue;
+        }
+        if (rr.status === 'accepted' || rr.status === 'duplicate') {
+          var fname2 = '';
+          try { fname2 = await store.formName(rec2.form_id, rec2.form_version); } catch (e3) { fname2 = ''; }
+          if (!fname2 || fname2 === '未知表单') {
+            if (formsById[rec2.form_id] && formsById[rec2.form_id].name) fname2 = String(formsById[rec2.form_id].name);
+          }
+          var synced = {
+            record_uid: rec2.record_uid,
+            record_id: (rr.record_id !== undefined && rr.record_id !== null) ? rr.record_id : null,
+            synced_at: nowDone,
+            form_id: rec2.form_id,
+            form_name: fname2 || '未知表单',
+            form_version: rec2.form_version,
+            filled_at: rec2.filled_at,
+            data: rec2.data,
+            flags: rr.content_mismatch ? 'conflict' : ''
+          };
+          await store.put('synced', synced);
+          await store.del('outbox', rec2.record_uid);
+          for (var z = 0; z < item.atts.length; z++) {
+            try { await store.del('blobs', item.atts[z].uid); } catch (e4) { /* 忽略 */ }
+          }
+          summary.uploaded++;
+        } else if (rr.status === 'rejected') {
+          var lrec = null;
+          try { lrec = await store.get('outbox', rec2.record_uid); } catch (e5) { lrec = rec2; }
+          if (!lrec) lrec = rec2;
+          lrec.status = 'rejected';
+          lrec.last_error = String(rr.message || rr.code || '服务端拒收');
+          lrec.attempts = (Number(lrec.attempts) || 0) + 1;
+          lrec.updated_at = nowDone;
+          await store.put('outbox', lrec);
+          summary.rejected++;
+        } else {
+          try {
+            var lrec2 = await store.get('outbox', rec2.record_uid);
+            if (lrec2 && lrec2.status === 'uploading') {
+              lrec2.status = 'pending';
+              lrec2.updated_at = nowDone;
+              await store.put('outbox', lrec2);
+            }
+          } catch (e6) { /* 忽略 */ }
+        }
+      }
+      done += batch.length;
+      MF.bus.emit('sync:progress', { phase: 'upload', done: done, total: candidates.length, current: Math.min(done + 1, candidates.length) });
+    }
+  }
+
+  async function doRun(opts) {
+    var manual = !!(opts && opts.manual);
+    var summary = { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, total: 0, error: '', offline: false, unauthorized: false, disabled: false };
+    var ident = store.currentIdentity();
+    var baseUrl = baseUrlFor(ident);
+    MF.bus.emit('sync:start', { manual: manual });
+
+    /* 1. ping（2.5 秒超时） */
+    var pingRes = null;
+    if (baseUrl) {
+      try { pingRes = await api.ping(baseUrl); } catch (e) { pingRes = null; }
+    }
+    if (!pingRes) {
+      if (ident && ident.token) {
+        MF.app.setConn('offline');
+        summary.error = 'offline';
+        summary.offline = true;
+        if (manual) MF.ui.toast('未连接队站网络，数据已保存在本机', 'err');
+      } else {
+        MF.app.setConn('unpaired');
+        summary.error = 'unpaired';
+        if (manual) MF.ui.toast('尚未配对，请在「设置」中输入主程序地址和配对码', 'info');
+      }
+      return summary;
+    }
+
+    /* 2. 令牌检查 */
+    if (!ident || !ident.token) {
+      MF.app.setConn('unpaired');
+      summary.error = 'unpaired';
+      if (manual) MF.ui.toast('尚未配对，请在「设置」中输入主程序地址和配对码', 'info');
+      return summary;
+    }
+    if (!store.hasDb()) {
+      summary.error = 'db';
+      if (manual) MF.ui.toast('本地数据库不可用，无法同步', 'err');
+      return summary;
+    }
+    MF.app.setConn('online');
+
+    /* 3. forms/check */
+    var localForms = [];
+    try { localForms = await store.getAll('forms'); } catch (e) { localForms = []; }
+    var formsById = {};
+    var reqForms = {};
+    for (var i = 0; i < localForms.length; i++) {
+      var f = localForms[i];
+      if (!f || !f.id) continue;
+      formsById[f.id] = f;
+      reqForms[f.id] = Number(f.version) || 0;
+    }
+    var unitsHash = '';
+    try { unitsHash = await store.kvGet('units_hash', ''); } catch (e2) { unitsHash = ''; }
+    var res = null;
+    try {
+      res = await api.formsCheck(baseUrl, ident.token, reqForms, unitsHash || '');
+    } catch (e3) {
+      var st = e3 && e3.status ? e3.status : 0;
+      if (st === 401) {
+        store.clearToken(ident.key);
+        MF.bus.emit('identity');
+        MF.app.setConn('unpaired');
+        MF.ui.toast('配对已失效，请重新输入配对码（本地数据已保留）', 'err');
+        summary.error = 'unauthorized';
+        summary.unauthorized = true;
+        return summary;
+      }
+      if (st === 403) {
+        MF.ui.toast('账号已停用，请联系管理员', 'err');
+        summary.error = 'disabled';
+        summary.disabled = true;
+        return summary;
+      }
+      if (st === 0 || (e3 && (e3.code === 'NETWORK' || e3.code === 'TIMEOUT' || e3.code === 'ABORTED'))) {
+        MF.app.setConn('offline');
+        summary.error = 'offline';
+        summary.offline = true;
+        if (manual) MF.ui.toast('未连接队站网络，数据已保存在本机', 'err');
+        return summary;
+      }
+      summary.error = 'check_failed';
+      if (manual) MF.ui.toast('同步表单失败：' + ((e3 && e3.message) || '服务器错误'), 'err');
+      return summary;
+    }
+
+    try {
+      await applyCheckResult(res, ident, summary, formsById);
+    } catch (e4) {
+      summary.error = 'apply_failed';
+      if (manual) MF.ui.toast('保存表单数据失败：' + util.errMsg(e4), 'err');
+      return summary;
+    }
+
+    /* 4. 上传 outbox */
+    try {
+      await uploadOutbox(ident, baseUrl, ident.token, summary, manual, formsById, true);
+    } catch (e5) {
+      summary.error = summary.error || 'upload_failed';
+      if (manual && summary.error === 'upload_failed') MF.ui.toast('上传中断：' + util.errMsg(e5), 'err');
+      try { await store.resetUploading(); } catch (e6) { /* 忽略 */ }
+    }
+
+    /* 5. 记录上次同步信息 */
+    var now = util.isoWithOffset(new Date());
+    var txt = summaryText(summary);
+    try {
+      await store.kvSet('last_sync_at', now);
+      await store.kvSet('last_sync_summary', txt);
+    } catch (e7) { /* 忽略 */ }
+
+    if (!summary.error) {
+      summary.ok = true;
+      if (manual) MF.ui.toast('同步完成：' + txt, summary.rejected > 0 ? 'info' : 'ok');
+    }
+    return summary;
+  }
+
+  function run(opts) {
+    if (running) return running;
+    var p = doRun(opts || {}).catch(async function (e) {
+      try { await store.resetUploading(); } catch (e2) { /* 忽略 */ }
+      var manual = !!(opts && opts.manual);
+      if (manual) MF.ui.toast('同步出错：' + util.errMsg(e), 'err');
+      return { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, total: 0, error: util.errMsg(e) };
+    }).then(function (summary) {
+      running = null;
+      MF.bus.emit('sync:end', summary);
+      return summary;
+    });
+    running = p;
+    return p;
+  }
+
+  MF.sync = {
+    run: run,
+    isRunning: function () { return !!running; }
+  };
+})();
