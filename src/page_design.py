@@ -367,7 +367,16 @@ class DesignPage:
         fmap = dict((str(f.get("id")), f.get("label") or f.get("id")) for f in fields)
         fname = fmap.get(str(uq.get("field_id") or ""), uq.get("field_id") or "未选择")
         units = uq.get("units") or []
-        ulist = "全部单位库（动态）" if not units else ("指定 %d 家单位" % len(units))
+        tags = uq.get("tags") or []
+        if not units and not tags:
+            ulist = "全部单位库（动态）"
+        else:
+            _parts = []
+            if units:
+                _parts.append("指定 %d 家单位" % len(units))
+            if tags:
+                _parts.append("标签：%s" % ("、".join(tags[:4]) + ("…" if len(tags) > 4 else "")))
+            ulist = " + ".join(_parts)
         return "已启用 · 受检单位字段「%s」· 每单位限填 %d 份 · %s" % (fname, int(uq.get("per_unit") or 1), ulist)
 
     def _render_quota_label(self):
@@ -390,7 +399,7 @@ class DesignPage:
         wrap.pack(padx=18, pady=14, fill="both", expand=True)
         tk.Label(wrap, text="模板：%s（随模板保存；已发布表单保存后自动同步）" % (self.draft.get("name") or "未命名模板"),
                  bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w").pack(anchor="w")
-        tk.Label(wrap, text="按受检单位控制填报名额（例如辖区酒店检查表，每家酒店限填 1 份）；不选单位名单 = 使用整个单位库动态名单。退回 / 拒收的记录不占名额。",
+        tk.Label(wrap, text="按受检单位控制填报名额（例如辖区酒店检查表，每家酒店限填 1 份）；可选单位名单或单位标签（取并集，按标签动态匹配单位库）；都不选 = 使用整个单位库动态名单。退回 / 拒收的记录不占名额。",
                  bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(3, 8))
         uq = self.draft.get("unit_quota") or db.default_unit_quota()
         unit_fields = [f for f in (self.draft.get("fields") or []) if f.get("type") == "unit"]
@@ -418,7 +427,7 @@ class DesignPage:
         tk.Label(urow, text="每单位限填份数", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left", padx=(14, 0))
         upervar = tk.StringVar(value=str(int(uq.get("per_unit") or 1)))
         T.entry(urow, textvariable=upervar, width=6).pack(side="left", padx=(6, 0), ipady=3)
-        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(8, 0))
+        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；与下方标签取并集；名单和标签都不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(8, 0))
         utf, utree = T.make_tree(wrap, ("name", "extra"), ("单位名称", "地址 / 联系人"), widths=(190, 200), height=5, selectmode="extended")
         utf.pack(fill="x", pady=(4, 0))
         try:
@@ -448,6 +457,33 @@ class DesignPage:
         if missing:
             tk.Label(wrap, text="原名单中以下单位已不在单位库：" + "、".join(missing[:6]) + ("…" if len(missing) > 6 else "") + "（保存后会移除）",
                      bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(2, 0))
+        tk.Label(wrap, text="单位标签（可按住 Ctrl 多选；自动包含单位库中带这些标签的全部单位）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(6, 0))
+        old_tags = list(uq.get("tags") or [])
+        try:
+            _db_tags = db.list_unit_tags()
+        except Exception:
+            _db_tags = []
+        _tag_iid_name = {}
+        if _db_tags:
+            ttf, ttree = T.make_tree(wrap, ("tag", "cnt"), ("标签", "单位数"), widths=(320, 80), height=3, selectmode="extended")
+            ttf.pack(fill="x", pady=(4, 0))
+            for _idx, _tg in enumerate(_db_tags):
+                _tiid = "t%d" % _idx
+                _tag_iid_name[_tiid] = _tg["tag"]
+                ttree.insert("", "end", iid=_tiid, values=(_tg["tag"], str(_tg["count"])))
+            _pre_t = [_tiid for _tiid, _tgname in _tag_iid_name.items() if _tgname in set(old_tags)]
+            if _pre_t:
+                try:
+                    ttree.selection_set(_pre_t)
+                except Exception:
+                    pass
+            _missing_t = [x for x in old_tags if x not in set(_tag_iid_name.values())]
+            if _missing_t:
+                tk.Label(wrap, text="原标签已没有任何单位：" + "、".join(_missing_t[:6]) + ("（保存后会移除）" if len(_missing_t) <= 6 else "…（保存后会移除）"),
+                         bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(2, 0))
+        else:
+            ttree = None
+            tk.Label(wrap, text="单位库还没有标签，可先到「单位库」编辑单位为它添加标签。", bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(3, 0))
         btns = tk.Frame(wrap, bg=panel)
         btns.pack(fill="x", pady=(12, 0))
 
@@ -469,10 +505,11 @@ class DesignPage:
                 T.show_warning(top, "提示", "请选择用于单位配额的受检单位字段。")
                 return
             u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            u_tags = [x for x in ([_tag_iid_name[y] for y in ttree.selection() if y in _tag_iid_name] if ttree is not None else []) if x]
             try:
                 uq_new = db.normalize_unit_quota({
                     "enabled": u_on, "per_unit": uper, "field_id": (u_field_sel or str(uq.get("field_id") or "")),
-                    "units": u_sel
+                    "units": u_sel, "tags": u_tags
                 }, self.draft.get("fields") or [])
             except ValueError as e:
                 T.show_warning(top, "提示", str(e))

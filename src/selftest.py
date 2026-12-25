@@ -182,8 +182,10 @@ def run_selftest(outfile, app_cls=None):
         udlg.vars["name"].set("自检测试单位")
         udlg.vars["contact"].set("张三")
         udlg.vars["phone"].set("13800000000")
+        udlg.vars["tags"].set("宾馆、重点")
         u1 = udlg.save()
         assert u1 and u1["name"] == "自检测试单位", "unit add"
+        assert u1.get("tags") == ["宾馆", "重点"], "unit dialog tags save: %s" % (u1 or {})
         unit_ids_cleanup.append(u1["id"])
         udlg2 = up_page.on_add()
         udlg2.vars["name"].set("自检二号单位")
@@ -2288,6 +2290,108 @@ def run_selftest(outfile, app_cls=None):
             _uqi4 = (_fchku4.get("unit_quotas") or {}).get(_fpub["form_id"]) or {}
             assert int((_uqi4.get("used") or {}).get(_hu_c) or 0) == 1, "fill unit quota used C"
             result["checks"].append("fill_unit_quota")
+
+            # 单位标签 + 单位配额按标签筛选（标签与名单并集；都不选=整个单位库动态名单）
+            _tg_tag1 = "自检宾馆%d" % _fts
+            _tg_tag2 = "自检重点%d" % _fts
+            _tg_tag3 = "自检餐饮%d" % _fts
+            _tg_tag4 = "自检网吧%d" % _fts
+            _tu1 = db.create_unit("自检标签单位一_%d" % _fts, tags="%s，%s" % (_tg_tag1, _tg_tag2))
+            _tu2 = db.create_unit("自检标签单位二_%d" % _fts, tags=[_tg_tag1])
+            _tu3 = db.create_unit("自检标签单位三_%d" % _fts, tags="%s、%s" % (_tg_tag3, _tg_tag2))
+            _tu4 = db.create_unit("自检标签单位四_%d" % _fts)
+            for _tu in (_tu1, _tu2, _tu3, _tu4):
+                unit_ids_cleanup.append(_tu["id"])
+            assert _tu1.get("tags") == [_tg_tag1, _tg_tag2], "unit tags create: %s" % _tu1.get("tags")
+            db.update_unit(_tu4["id"], _tu4["name"], tags=" %s , " % _tg_tag4)
+            _tu4b = db.get_unit(_tu4["id"])
+            assert _tu4b.get("tags") == [_tg_tag4], "unit tags update: %s" % _tu4b.get("tags")
+            _tag_counts = {x["tag"]: x["count"] for x in db.list_unit_tags()}
+            assert _tag_counts.get(_tg_tag1) == 2 and _tag_counts.get(_tg_tag2) == 2 and _tag_counts.get(_tg_tag3) == 1 and _tag_counts.get(_tg_tag4) == 1, "unit tag counts: %s" % _tag_counts
+            _tag_search = [u["name"] for u in db.list_units(_tg_tag1)]
+            assert _tu1["name"] in _tag_search and _tu2["name"] in _tag_search and _tu3["name"] not in _tag_search, "unit search by tag"
+            try:
+                db.create_unit("自检超长标签单位_%d" % _fts, tags="超" * 21)
+                raise AssertionError("unit tag too long should fail")
+            except ValueError:
+                pass
+            _tm1 = db.create_unit("自检标签合并甲_%d" % _fts, tags=[_tg_tag1])
+            _tm2 = db.create_unit("自检标签合并乙_%d" % _fts, tags=[_tg_tag2])
+            unit_ids_cleanup.append(_tm1["id"])
+            _tmres = db.merge_units(_tm1["id"], [_tm2["id"]])
+            assert set(_tmres["target"].get("tags") or []) == set([_tg_tag1, _tg_tag2]), "unit merge tags: %s" % (_tmres["target"].get("tags") or [])
+            db.delete_units([_tm1["id"]])
+            _tg_tpl = db.create_template("自检标签配额_%d" % _fts, "", [
+                {"id": "f_tg_name", "label": "检查人", "type": "text", "required": True},
+                {"id": "f_tg_unit", "label": "受检单位", "type": "unit", "required": True},
+            ], unit_quota={"enabled": True, "per_unit": 1, "units": [], "tags": [_tg_tag1], "field_id": "f_tg_unit"})
+            _tg_tid = _tg_tpl["id"]
+            cleanup_template_ids.append(_tg_tid)
+            assert (_tg_tpl.get("unit_quota") or {}).get("tags") == [_tg_tag1], "template quota tags create: %s" % _tg_tpl.get("unit_quota")
+            _tg_pub = _fs.publish_form(_tg_tid)
+            _tg_fid = _tg_pub["form_id"]
+            assert (_tg_pub.get("unit_quota") or {}).get("tags") == [_tg_tag1], "publish quota tags: %s" % _tg_pub.get("unit_quota")
+            _tg_dup = db.duplicate_template(_tg_tid)
+            cleanup_template_ids.append(_tg_dup["id"])
+            assert (_tg_dup.get("unit_quota") or {}).get("tags") == [_tg_tag1], "duplicate template quota tags: %s" % _tg_dup.get("unit_quota")
+            _tg_pkg = db.export_template_package(_tg_tid, include_records=False)
+            assert (_tg_pkg["template"].get("unit_quota") or {}).get("tags") == [_tg_tag1], "template package quota tags export"
+            _tg_imp = db.import_template_package(_tg_pkg)
+            cleanup_template_ids.append(_tg_imp["template_id"])
+            assert ((db.get_template(_tg_imp["template_id"]).get("unit_quota") or {}).get("tags")) == [_tg_tag1], "template package quota tags import"
+            _tg_set = _fs.update_form_settings(_tg_tid, assign_all=True, member_ids=[], quota_per_member=0, auto_sync=True,
+                                               unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[],
+                                               unit_quota_tags=[_tg_tag1], unit_field_id="f_tg_unit")
+            assert (_tg_set.get("unit_quota") or {}).get("tags") == [_tg_tag1] and _tg_set.get("version_bumped") is False, "form settings quota tags: %s" % _tg_set
+            _tg_tpl2 = db.get_template(_tg_tid)
+            assert (_tg_tpl2.get("unit_quota") or {}).get("tags") == [_tg_tag1], "form settings sync tags back template: %s" % _tg_tpl2.get("unit_quota")
+            _tg_sig1 = _fs.forms_signature(_f_mid)
+            _tg_chk = _fs.check_forms({}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _tg_uq = (_tg_chk.get("unit_quotas") or {}).get(_tg_fid) or {}
+            assert _tg_uq.get("enabled") is True and set(_tg_uq.get("units") or []) == set([_tu1["name"], _tu2["name"]]) and _tg_uq.get("tags") == [_tg_tag1], "check_forms tag quota: %s" % _tg_uq
+            _tg_form = next((x for x in (_tg_chk.get("forms") or []) if x.get("id") == _tg_fid), None)
+            assert _tg_form is not None and set((_tg_form.get("unit_quota") or {}).get("units") or []) == set([_tu1["name"], _tu2["name"]]) and (_tg_form.get("unit_quota") or {}).get("tags") == [_tg_tag1], "check_forms form unit_quota tags: %s" % (_tg_form or {}).get("unit_quota")
+            _tg_none = _fs.update_form_settings(_tg_tid, assign_all=True, member_ids=[], quota_per_member=0, auto_sync=True,
+                                               unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_tg_unit")
+            assert (_tg_none.get("unit_quota") or {}).get("tags") == [_tg_tag1], "form settings keep tags when None: %s" % _tg_none.get("unit_quota")
+            _tg_bundle = _fs.export_bundle()
+            _tg_bf = next((x for x in (_tg_bundle.get("forms") or []) if x.get("id") == _tg_fid), None)
+            assert _tg_bf is not None and set((_tg_bf.get("unit_quota") or {}).get("units") or []) == set([_tu1["name"], _tu2["name"]]) and (_tg_bf.get("unit_quota") or {}).get("tags") == [_tg_tag1], "bundle quota tags resolved units: %s" % (_tg_bf or {}).get("unit_quota")
+            assert all(set(x.keys()) == {"id", "name"} for x in (_tg_bundle.get("units") or [])), "bundle units remain id+name with tags feature"
+            _tg_exp = _fs.export_package(_tg_tid)
+            assert set(((_tg_exp.get("form") or {}).get("unit_quota") or {}).get("units") or []) == set([_tu1["name"], _tu2["name"]]), "package quota tags resolved units"
+            def _tg_rec(_uname, _uid=None):
+                return {"record_uid": _uid or str(_fuuid.uuid4()), "form_id": _tg_fid, "form_version": 1,
+                        "filled_at": "2026-12-25T13:00:00+08:00",
+                        "data": {"f_tg_name": "自检", "f_tg_unit": {"name": _uname, "address": "", "contact": "", "phone": ""}}}
+            _tg_r0 = _fs.receive_record({"id": _f_mid, "name": "自检"}, _tg_rec(_tu4["name"]))
+            assert _tg_r0["status"] == "rejected" and _tg_r0["code"] == "UNIT_NOT_IN_LIST", "tag quota rejects untagged unit: %s" % _tg_r0
+            _tg_u1 = str(_fuuid.uuid4())
+            _tg_r1 = _fs.receive_record({"id": _f_mid, "name": "自检"}, _tg_rec(_tu1["name"], _tg_u1))
+            assert _tg_r1["status"] == "accepted" and _tg_r1.get("record_id"), "tag quota accepts tagged unit: %s" % _tg_r1
+            created_ids.append(_tg_r1["record_id"])
+            assert _fs.get_submission(_tg_u1)["status"] == "accepted", "tag quota submission stored"
+            _tg_r2 = _fs.receive_record({"id": _f_mid, "name": "自检"}, _tg_rec(_tu1["name"]))
+            assert _tg_r2["status"] == "rejected" and _tg_r2["code"] == "UNIT_QUOTA_EXCEEDED", "tag quota per unit exceeded: %s" % _tg_r2
+            _tg_r3 = _fs.receive_record({"id": _f_mid, "name": "自检"}, _tg_rec(_tu3["name"]))
+            assert _tg_r3["status"] == "rejected" and _tg_r3["code"] == "UNIT_NOT_IN_LIST", "tag quota other-tag unit rejected: %s" % _tg_r3
+            _tg_r4 = _fs.receive_record({"id": _f_mid, "name": "自检"}, _tg_rec(_tu2["name"]))
+            assert _tg_r4["status"] == "accepted" and _tg_r4.get("record_id"), "tag quota second tagged unit accepted: %s" % _tg_r4
+            created_ids.append(_tg_r4["record_id"])
+            _tg_qp = _fs.quota_progress(_tg_tid)
+            assert (_tg_qp.get("unit_quota") or {}).get("tags") == [_tg_tag1] and _tg_qp["unit_quota"]["dynamic"] is False, "quota progress tags: %s" % _tg_qp.get("unit_quota")
+            assert _tg_qp["units_total"] == 2 and _tg_qp["units_filled"] == 2 and _tg_qp["units_full"] == 2, "quota progress tag totals: %s" % {k: _tg_qp.get(k) for k in ("units_total", "units_filled", "units_full")}
+            time.sleep(1.05)
+            _tu5 = db.create_unit("自检标签单位五_%d" % _fts, tags=[_tg_tag1])
+            unit_ids_cleanup.append(_tu5["id"])
+            _tg_sig2 = _fs.forms_signature(_f_mid)
+            assert _tg_sig2 != _tg_sig1, "forms_signature changes when tagged unit added: %s" % _tg_sig2
+            _tg_chk2 = _fs.check_forms({}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _tg_uq2 = (_tg_chk2.get("unit_quotas") or {}).get(_tg_fid) or {}
+            assert _tu5["name"] in (_tg_uq2.get("units") or []), "new tagged unit auto included in quota: %s" % _tg_uq2.get("units")
+            _tg_qp2 = _fs.quota_progress(_tg_tid)
+            assert _tg_qp2["units_total"] == 3, "quota progress total grows with tagged unit: %s" % _tg_qp2["units_total"]
+            result["checks"].append("fill_unit_tags_quota")
 
             # 云端 bundle 导出
             _bundle = _fs.export_bundle()

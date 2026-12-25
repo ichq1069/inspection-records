@@ -17,8 +17,8 @@ class UnitDialog:
         self.closed = False
         self.vars = {}
         title = "编辑单位" if unit else "新增单位"
-        win = T.make_dialog(app.root, title, 520, 540)
-        win.minsize(460, 500)
+        win = T.make_dialog(app.root, title, 540, 610)
+        win.minsize(480, 560)
         self.win = win
         bg = T.COLORS["bg"]
         panel = T.COLORS["panel"]
@@ -71,8 +71,21 @@ class UnitDialog:
         add_entry("contact", "联系人", (unit or {}).get("contact", ""), row=1, col=0, span=1, padx=(0, 5))
         add_entry("phone", "联系电话", (unit or {}).get("phone", ""), row=1, col=1, span=1, padx=(5, 0))
         add_entry("address", "地址", (unit or {}).get("address", ""), row=2, col=0, span=2)
+        _old_tags = unit.get("tags") if isinstance(unit, dict) else []
+        _tags_text = "、".join(_old_tags) if isinstance(_old_tags, list) else str(_old_tags or "")
+        _tag_entry = add_entry("tags", "单位标签（可选，多个用逗号或顿号分隔，如：宾馆、餐饮）", _tags_text, row=3, col=0, span=2)
+        try:
+            _all_tags = db.list_unit_tags()
+        except Exception:
+            _all_tags = []
+        if _all_tags:
+            _tag_hint = "已有标签：" + "、".join(t["tag"] for t in _all_tags[:16]) + ("…" if len(_all_tags) > 16 else "")
+        else:
+            _tag_hint = "标签可用于表单单位配额按标签筛选（例如给辖区宾馆统一加上「宾馆」标签）"
+        tk.Label(grid, text=_tag_hint, bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w",
+                 justify="left", wraplength=440).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell = tk.Frame(grid, bg=panel)
-        note_cell.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        note_cell.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell.columnconfigure(0, weight=1)
         tk.Label(note_cell, text="备注", bg=panel, fg=T.COLORS["ink2"], font=T.f(9, True), anchor="w").pack(fill="x")
         self.note_text = T.text_area(note_cell, height=3)
@@ -80,7 +93,7 @@ class UnitDialog:
         self.note_text.pack(fill="x", pady=(5, 0))
         self.err = tk.Label(grid, text="", bg=panel, fg=T.COLORS["danger"], font=T.f(9), anchor="w",
                             justify="left", wraplength=420)
-        self.err.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.err.grid(row=6, column=0, columnspan=2, sticky="ew")
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda e: self.close())
         if T.SILENT:
@@ -105,12 +118,13 @@ class UnitDialog:
         phone = (self.vars["phone"].get() or "").strip()
         address = (self.vars["address"].get() or "").strip()
         note = self.note_text.get("1.0", "end-1c").strip()
+        tags = self.vars["tags"].get().strip()
         try:
             if self.unit:
-                saved = db.update_unit(self.unit["id"], name, contact, phone, address, note)
+                saved = db.update_unit(self.unit["id"], name, contact, phone, address, note, tags=tags)
                 msg = "已保存单位「%s」" % saved["name"]
             else:
-                saved = db.create_unit(name, contact, phone, address, note)
+                saved = db.create_unit(name, contact, phone, address, note, tags=tags)
                 msg = "已添加单位「%s」" % saved["name"]
         except ValueError as e:
             self.err.configure(text=str(e))
@@ -366,7 +380,7 @@ class UnitsPage:
         left = tk.Frame(head, bg=bg)
         left.pack(side="left", fill="x", expand=True)
         tk.Label(left, text="单位库", bg=bg, fg=T.COLORS["ink"], font=T.f(18, True)).pack(anchor="w")
-        tk.Label(left, text="录入记录时自动收录「单位」相关字段的值，也可在此手动维护，供表单下拉单选 / 下拉多选字段引用",
+        tk.Label(left, text="录入记录时自动收录「单位」相关字段的值，也可在此手动维护；支持单位标签，供表单下拉字段引用及单位配额按标签筛选",
                  bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
         T.button(head, "＋ 新增单位", self.on_add, kind="primary").pack(side="right", anchor="n")
         T.button(head, "批量添加", self.on_batch).pack(side="right", anchor="n", padx=(0, 8))
@@ -379,6 +393,7 @@ class UnitsPage:
         bar.pack(fill="x", padx=16, pady=(12, 8))
         self.search_entry = T.entry(bar, textvariable=self.search_var, width=30)
         self.search_entry.pack(side="left", ipady=5)
+        tk.Label(bar, text="搜索名称 / 标签 / 备注", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(6, 0))
         self.search_var.trace_add("write", lambda *a: self.reload())
         T.button(bar, "清除", self.clear_search, kind="ghost", small=True).pack(side="left", padx=(6, 0))
         self.hint_label = tk.Label(bar, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
@@ -392,9 +407,9 @@ class UnitsPage:
         self.sel_label = tk.Label(bar, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
         self.sel_label.pack(side="right", padx=(0, 10))
 
-        frame, tree = T.make_tree(card, ("name", "contact", "phone", "address", "note", "updated"),
-                                  ("单位名称", "联系人", "联系电话", "地址", "备注", "更新时间"),
-                                  widths=(190, 90, 110, 190, 160, 128), height=14)
+        frame, tree = T.make_tree(card, ("name", "tags", "contact", "phone", "address", "note", "updated"),
+                                  ("单位名称", "标签", "联系人", "联系电话", "地址", "备注", "更新时间"),
+                                  widths=(180, 130, 85, 105, 165, 135, 120), height=14)
         frame.pack(fill="both", expand=True, padx=16, pady=(0, 12))
         self.tree_frame = frame
         self.tree = tree
@@ -413,9 +428,10 @@ class UnitsPage:
             return
         self.tree.delete(*self.tree.get_children())
         for u in self.units:
+            _utags = "、".join(u.get("tags") or []) or "—"
             self.tree.insert("", "end", iid=str(u["id"]),
-                             values=(u["name"], u.get("contact") or "—", u.get("phone") or "—",
-                                     T.truncate(u.get("address") or "—", 26), T.truncate(u.get("note") or "—", 24),
+                             values=(u["name"], T.truncate(_utags, 18), u.get("contact") or "—", u.get("phone") or "—",
+                                     T.truncate(u.get("address") or "—", 24), T.truncate(u.get("note") or "—", 20),
                                      T.fmt_time(u.get("updated_at"))))
         total = len(db.list_units(""))
         self.hint_label.configure(text=("筛选出 %d 个 / 共 %d 个单位" % (len(self.units), total)) if q else ("共 %d 个单位" % total))

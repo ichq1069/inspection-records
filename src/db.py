@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.7"
+APP_VERSION = "2.2.8"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -164,6 +164,7 @@ def init_db():
             unit_quota_enabled INTEGER NOT NULL DEFAULT 0,
             unit_quota_per_unit INTEGER NOT NULL DEFAULT 1,
             unit_quota_units TEXT NOT NULL DEFAULT '[]',
+            unit_quota_tags TEXT NOT NULL DEFAULT '[]',
             unit_field_id TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -172,6 +173,7 @@ def init_db():
         for _col, _ddl in (("unit_quota_enabled", "INTEGER NOT NULL DEFAULT 0"),
                            ("unit_quota_per_unit", "INTEGER NOT NULL DEFAULT 1"),
                            ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"),
+                           ("unit_quota_tags", "TEXT NOT NULL DEFAULT '[]'"),
                            ("unit_field_id", "TEXT NOT NULL DEFAULT ''")):
             if _col not in _tpl_cols:
                 c.execute("ALTER TABLE templates ADD COLUMN %s %s" % (_col, _ddl))
@@ -202,9 +204,13 @@ def init_db():
             phone TEXT NOT NULL DEFAULT '',
             address TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""")
+        _unit_cols = [r["name"] for r in c.execute("PRAGMA table_info(units)").fetchall()]
+        if "tags" not in _unit_cols:
+            c.execute("ALTER TABLE units ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
         c.execute("""CREATE TABLE IF NOT EXISTS change_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             record_id INTEGER NOT NULL,
@@ -406,8 +412,8 @@ def init_db():
         for _col, _ddl in (("assign_all", "INTEGER NOT NULL DEFAULT 1"), ("member_ids", "TEXT NOT NULL DEFAULT '[]'"),
                            ("quota_per_member", "INTEGER NOT NULL DEFAULT 0"), ("auto_sync", "INTEGER NOT NULL DEFAULT 1"),
                            ("unit_quota_enabled", "INTEGER NOT NULL DEFAULT 0"), ("unit_quota_per_unit", "INTEGER NOT NULL DEFAULT 1"),
-                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"), ("unit_field_id", "TEXT NOT NULL DEFAULT ''"),
-                           ("notify_members", "INTEGER NOT NULL DEFAULT 1")):
+                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"), ("unit_quota_tags", "TEXT NOT NULL DEFAULT '[]'"),
+                           ("unit_field_id", "TEXT NOT NULL DEFAULT ''"), ("notify_members", "INTEGER NOT NULL DEFAULT 1")):
             if _col not in _fill_form_cols:
                 c.execute("ALTER TABLE fill_forms ADD COLUMN %s %s" % (_col, _ddl))
         # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备；单位配额：记录提交的受检单位名
@@ -536,8 +542,67 @@ def normalize_fields(raw):
 # 模板
 # ---------------------------------------------------------------------------
 
+def _raw_tag_tokens(raw):
+    """把标签输入（列表或逗号 / 顿号 / 分号 / 换行分隔的文本，或 JSON 数组文本）拆成原始标签列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        seq = list(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        if s[0] in "[{":
+            try:
+                j = json.loads(s)
+                if isinstance(j, list):
+                    seq = j
+                elif isinstance(j, str):
+                    seq = [j]
+                else:
+                    seq = []
+            except Exception:
+                seq = [s]
+        else:
+            t = s
+            for sep in ("，", ",", "、", "；", ";", "\n", "\r", "\t", "|"):
+                t = t.replace(sep, "\x00")
+            seq = t.split("\x00")
+    else:
+        return []
+    out = []
+    for x in seq:
+        tag = str(x if x is not None else "").replace("\r", " ").replace("\n", " ").strip()
+        if tag:
+            out.append(tag)
+    return out
+
+
+def parse_unit_tags(raw):
+    """从数据库 / 文本安全解析标签（截断到 20 字，去重，最多 100 个）。"""
+    out = []
+    for tag in _raw_tag_tokens(raw):
+        tag = tag[:20]
+        if tag and tag not in out:
+            out.append(tag)
+    return out[:100]
+
+
+def normalize_unit_tags(raw, max_count=30):
+    """校验并规范化单位标签（单个最多 20 字，最多 max_count 个）。"""
+    out = []
+    for tag in _raw_tag_tokens(raw):
+        if len(tag) > 20:
+            raise ValueError("单位标签不能超过 20 个字：%s" % tag[:20])
+        if tag not in out:
+            out.append(tag)
+    if len(out) > max_count:
+        raise ValueError("标签数量过多（最多 %d 个）" % max_count)
+    return out
+
+
 def default_unit_quota():
-    return {"enabled": False, "per_unit": 1, "field_id": "", "units": []}
+    return {"enabled": False, "per_unit": 1, "field_id": "", "units": [], "tags": []}
 
 
 def normalize_unit_quota(raw, fields=None):
@@ -565,6 +630,7 @@ def normalize_unit_quota(raw, fields=None):
                 units.append(s[:60])
     if len(units) > 5000:
         raise ValueError("单位名单最多 5000 个")
+    tags = normalize_unit_tags(raw.get("tags"), max_count=100)
     field_id = str(raw.get("field_id") or "").strip()
     if fields is not None:
         unit_fields = [f for f in (fields or []) if f.get("type") == "unit"]
@@ -579,7 +645,7 @@ def normalize_unit_quota(raw, fields=None):
                     raise ValueError("请选择用于单位配额的「受检单位」字段")
         elif field_id and field_id not in ids:
             field_id = ""
-    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units}
+    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units, "tags": tags}
 
 
 def _unit_quota_from_row(row):
@@ -602,19 +668,62 @@ def _unit_quota_from_row(row):
             s = str(x or "").strip()[:60]
             if s and s not in units:
                 units.append(s)
+    tags = []
+    try:
+        if "unit_quota_tags" in row.keys():
+            tags = parse_unit_tags(row["unit_quota_tags"])
+    except Exception:
+        tags = []
     return {"enabled": enabled, "per_unit": per_unit,
-            "field_id": str(row["unit_field_id"] or "").strip(), "units": units}
+            "field_id": str(row["unit_field_id"] or "").strip(), "units": units, "tags": tags}
+
+
+def unit_quota_resolve_units(uq, units_list=None):
+    """返回 (实际生效的单位名单, 是否整个单位库动态名单)。
+
+    规则：显式单位名单 ∪ 带任一选中标签的单位（按单位库当前标签动态计算）；
+    名单和标签都不选 = 整个单位库动态名单（按名称排序）。
+    """
+    explicit = [str(x or "").strip()[:60] for x in (uq.get("units") or []) if str(x or "").strip()]
+    tags = set(parse_unit_tags(uq.get("tags") or []))
+    if units_list is None:
+        units_list = list_units()
+    names = []
+    if not explicit and not tags:
+        for u in units_list:
+            nm = str(u.get("name") or "").strip()
+            if nm and nm not in names:
+                names.append(nm)
+        names.sort()
+        return names, True
+    out = []
+    for x in explicit:
+        if x not in out:
+            out.append(x)
+    if tags:
+        matched = []
+        for u in units_list:
+            nm = str(u.get("name") or "").strip()
+            if not nm or nm in out:
+                continue
+            utags = set(u.get("tags") or [])
+            if utags & tags and nm not in matched:
+                matched.append(nm)
+        matched.sort()
+        out.extend(matched)
+    return out, False
 
 
 def _unit_quota_sql(uq):
-    return (1 if uq["enabled"] else 0, uq["per_unit"], json.dumps(uq["units"], ensure_ascii=False), uq["field_id"])
+    return (1 if uq["enabled"] else 0, uq["per_unit"], json.dumps(uq["units"], ensure_ascii=False),
+            json.dumps(uq.get("tags") or [], ensure_ascii=False), uq["field_id"])
 
 
 def list_templates():
     with connect() as c:
         rows = c.execute(
             """SELECT t.id, t.name, t.description, t.fields, t.created_at, t.updated_at,
-                      t.unit_quota_enabled, t.unit_quota_per_unit, t.unit_quota_units, t.unit_field_id,
+                      t.unit_quota_enabled, t.unit_quota_per_unit, t.unit_quota_units, t.unit_quota_tags, t.unit_field_id,
                       (SELECT COUNT(*) FROM records r WHERE r.template_id = t.id AND r.deleted_at IS NULL AND r.pending = 0) AS record_count
                FROM templates t ORDER BY t.id""").fetchall()
     out = []
@@ -656,8 +765,8 @@ def create_template(name, description="", fields=None, unit_quota=None):
     with connect() as c:
         name = _check_template_name(c, name)
         cur = c.execute(
-            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_quota_tags, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], qc[4], ts, ts))
         tid = cur.lastrowid
     return get_template(tid)
 
@@ -683,8 +792,8 @@ def update_template(tid, name, description="", fields=None, unit_quota=None):
         uq = normalize_unit_quota(raw_q, fields)
         qc = _unit_quota_sql(uq)
         name = _check_template_name(c, name, exclude_id=tid)
-        c.execute("UPDATE templates SET name=?, description=?, fields=?, unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
-                  (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, tid))
+        c.execute("UPDATE templates SET name=?, description=?, fields=?, unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_quota_tags=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], qc[4], ts, tid))
     return get_template(tid)
 
 
@@ -698,8 +807,8 @@ def update_template_unit_quota(tid, unit_quota):
             fields = []
         uq = normalize_unit_quota(unit_quota, fields)
         qc = _unit_quota_sql(uq)
-        c.execute("UPDATE templates SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
-                  (qc[0], qc[1], qc[2], qc[3], now_str(), tid))
+        c.execute("UPDATE templates SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_quota_tags=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  (qc[0], qc[1], qc[2], qc[3], qc[4], now_str(), tid))
     return uq
 
 
@@ -875,8 +984,8 @@ def duplicate_template(tid):
         qc = _unit_quota_sql(uq)
         ts = now_str()
         cur = c.execute(
-            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (name[:40], src["description"], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_quota_tags, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (name[:40], src["description"], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], qc[4], ts, ts))
         nid = cur.lastrowid
     return get_template(nid)
 
@@ -3001,8 +3110,8 @@ def import_template_package(payload):
                 new_name = (name[:40 - len(suffix)] + suffix)[:40]
                 k += 1
         cur = c.execute(
-            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (new_name, desc, json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_quota_tags, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (new_name, desc, json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], qc[4], ts, ts))
         tid = cur.lastrowid
         tpl_obj["id"] = tid
         uid_map, att_n, att_skip = _import_attachments_in_conn(c, payload.get("attachments"))
@@ -3348,14 +3457,38 @@ def sync_units_from_records():
     return {"added": len(added_all), "names": added_all}
 
 
+def _unit_dict(row):
+    d = dict(row)
+    try:
+        d["tags"] = parse_unit_tags(d.get("tags") or "[]")
+    except Exception:
+        d["tags"] = []
+    return d
+
+
 def list_units(q=""):
     q = (q or "").strip().lower()
     with connect() as c:
         rows = c.execute("SELECT * FROM units ORDER BY id").fetchall()
-    out = [dict(r) for r in rows]
+    out = [_unit_dict(r) for r in rows]
     if q:
-        out = [u for u in out if q in (u["name"] + "\n" + u["contact"] + "\n" + u["phone"] + "\n" + u["address"] + "\n" + u["note"]).lower()]
+        out = [u for u in out if q in (u["name"] + "\n" + u["contact"] + "\n" + u["phone"] + "\n" + u["address"] + "\n" + u["note"] + "\n" + "、".join(u.get("tags") or [])).lower()]
     return out
+
+
+def list_unit_tags():
+    """返回单位库中已使用的全部标签：[{tag, count}]（按单位数从多到少、再按名称排序）。"""
+    counts = {}
+    with connect() as c:
+        rows = c.execute("SELECT tags FROM units").fetchall()
+    for r in rows:
+        try:
+            tags = parse_unit_tags(r["tags"] if "tags" in r.keys() else "[]")
+        except Exception:
+            tags = []
+        for tag in tags:
+            counts[tag] = counts.get(tag, 0) + 1
+    return [{"tag": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def get_unit(uid):
@@ -3363,39 +3496,45 @@ def get_unit(uid):
         r = c.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
     if not r:
         raise ValueError("单位不存在或已被删除")
-    return dict(r)
+    return _unit_dict(r)
 
 
-def create_unit(name, contact="", phone="", address="", note=""):
+def create_unit(name, contact="", phone="", address="", note="", tags=None):
     name = (name or "").strip()
     if not name:
         raise ValueError("请输入单位名称")
     if len(name) > 60:
         raise ValueError("单位名称不能超过 60 个字")
+    tag_list = normalize_unit_tags(tags)
     ts = now_str()
     with connect() as c:
         if c.execute("SELECT 1 FROM units WHERE name=?", (name,)).fetchone():
             raise ValueError("已存在同名单位：%s" % name)
-        cur = c.execute("INSERT INTO units(name, contact, phone, address, note, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-                        (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], ts, ts))
+        cur = c.execute("INSERT INTO units(name, contact, phone, address, note, tags, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                        (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), ts, ts))
         uid = cur.lastrowid
     return get_unit(uid)
 
 
-def update_unit(uid, name, contact="", phone="", address="", note=""):
+def update_unit(uid, name, contact="", phone="", address="", note="", tags=None):
     name = (name or "").strip()
     if not name:
         raise ValueError("请输入单位名称")
     if len(name) > 60:
         raise ValueError("单位名称不能超过 60 个字")
     with connect() as c:
-        if not c.execute("SELECT 1 FROM units WHERE id=?", (uid,)).fetchone():
+        cur_row = c.execute("SELECT * FROM units WHERE id=?", (uid,)).fetchone()
+        if not cur_row:
             raise ValueError("单位不存在或已被删除")
         row = c.execute("SELECT id FROM units WHERE name=?", (name,)).fetchone()
         if row and row["id"] != uid:
             raise ValueError("已存在同名单位：%s" % name)
-        c.execute("UPDATE units SET name=?, contact=?, phone=?, address=?, note=?, updated_at=? WHERE id=?",
-                  (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], now_str(), uid))
+        if tags is None:
+            tag_list = parse_unit_tags(cur_row["tags"] if "tags" in cur_row.keys() else "[]")
+        else:
+            tag_list = normalize_unit_tags(tags)
+        c.execute("UPDATE units SET name=?, contact=?, phone=?, address=?, note=?, tags=?, updated_at=? WHERE id=?",
+                  (name, (contact or "").strip()[:40], (phone or "").strip()[:40], (address or "").strip()[:120], (note or "").strip()[:200], json.dumps(tag_list, ensure_ascii=False), now_str(), uid))
     return get_unit(uid)
 
 
@@ -3438,6 +3577,12 @@ def merge_units(target_id, source_ids):
         if not srcs:
             raise ValueError("被合并的单位不存在或已被删除")
         merged = {k: str(tgt.get(k) or "").strip() for k in ("name", "contact", "phone", "address", "note")}
+        merged_tags = parse_unit_tags(tgt.get("tags") or "[]")
+        for s in srcs:
+            for tg in parse_unit_tags(s.get("tags") or "[]"):
+                if tg not in merged_tags:
+                    merged_tags.append(tg)
+        merged_tags = merged_tags[:30]
 
         def _note_blank(s):
             return (not s) or s == "由记录自动加入"
@@ -3455,8 +3600,8 @@ def merge_units(target_id, source_ids):
                     cand = merged["note"] + "；" + sn
                     if len(cand) <= 200:
                         merged["note"] = cand
-        c.execute("UPDATE units SET contact=?, phone=?, address=?, note=?, updated_at=? WHERE id=?",
-                  (merged["contact"], merged["phone"], merged["address"], merged["note"], ts, target_id))
+        c.execute("UPDATE units SET contact=?, phone=?, address=?, note=?, tags=?, updated_at=? WHERE id=?",
+                  (merged["contact"], merged["phone"], merged["address"], merged["note"], json.dumps(merged_tags, ensure_ascii=False), ts, target_id))
         target_name = tgt["name"]
         old_names = [s["name"] for s in srcs if s["name"] != target_name]
         old_to_new = {n: target_name for n in old_names}

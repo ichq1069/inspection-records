@@ -268,7 +268,8 @@
       if (!unitFields.length || unitFields[0].id !== field.id) return null;
     }
     var units = Array.isArray(uq.units) ? uq.units.slice() : [];
-    if (!units.length && session && Array.isArray(session.units)) {
+    var hasTags = Array.isArray(uq.tags) && uq.tags.length > 0;
+    if (!units.length && !hasTags && session && Array.isArray(session.units)) {
       units = session.units.map(function (u) { return util.trim(u && u.name != null ? String(u.name) : ''); }).filter(function (x) { return !!x; });
     }
     var used = {};

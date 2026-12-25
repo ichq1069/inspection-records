@@ -144,7 +144,8 @@ def _template_quota(tpl):
 
 def _uq_sql_cols(uq):
     return (1 if uq.get("enabled") else 0, max(1, int(uq.get("per_unit") or 1)),
-            json.dumps(list(uq.get("units") or []), ensure_ascii=False), str(uq.get("field_id") or ""))
+            json.dumps(list(uq.get("units") or []), ensure_ascii=False),
+            json.dumps(list(uq.get("tags") or []), ensure_ascii=False), str(uq.get("field_id") or ""))
 
 
 def publish_form(template_id, apply_unit_quota=False):
@@ -169,8 +170,8 @@ def publish_form(template_id, apply_unit_quota=False):
             fid = "f_" + secrets.token_hex(6)
             pkg = _make_package(fid, name, desc, 1, h, now, fields, auto_sync=True)
             pkg_text = json.dumps(pkg, ensure_ascii=False)
-            c.execute("INSERT INTO fill_forms(id, template_id, name, version, hash, package_json, published, published_at, updated_at, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id) VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?)",
-                      (fid, template_id, name, 1, h, pkg_text, now, now, qu[0], qu[1], qu[2], qu[3]))
+            c.execute("INSERT INTO fill_forms(id, template_id, name, version, hash, package_json, published, published_at, updated_at, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_quota_tags, unit_field_id) VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?,?)",
+                      (fid, template_id, name, 1, h, pkg_text, now, now, qu[0], qu[1], qu[2], qu[3], qu[4]))
             c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                       (fid, 1, h, pkg_text, now))
             return {"ok": True, "form_id": fid, "version": 1, "changed": True, "created": True, "hash": h, "unit_quota": tpl_uq}
@@ -180,8 +181,8 @@ def publish_form(template_id, apply_unit_quota=False):
         if apply_unit_quota:
             old_uq = _unit_quota_public(row)
             if old_uq != tpl_uq:
-                c.execute("UPDATE fill_forms SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
-                          (qu[0], qu[1], qu[2], qu[3], now, fid))
+                c.execute("UPDATE fill_forms SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_quota_tags=?, unit_field_id=?, updated_at=? WHERE id=?",
+                          (qu[0], qu[1], qu[2], qu[3], qu[4], now, fid))
                 quota_changed = True
         if row["hash"] == h and int(row["published"]) == 1:
             return {"ok": True, "form_id": fid, "version": prev_version, "changed": False, "created": False,
@@ -251,8 +252,27 @@ def _unit_quota_public(row):
         per_unit = 1
     per_unit = max(1, min(9999, per_unit))
     units = _clean_unit_list(_row_val(row, "unit_quota_units", "[]"))
+    try:
+        tags = db.parse_unit_tags(_row_val(row, "unit_quota_tags", "[]"))
+    except Exception:
+        tags = []
     field_id = str(_row_val(row, "unit_field_id", "") or "").strip()
-    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units}
+    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units, "tags": tags}
+
+
+def _unit_quota_resolved(uq, units_list=None):
+    """单位配额实际生效名单：显式单位名单 ∪ 带任一选中标签的单位（名单和标签都不选 = 整个单位库）。"""
+    return db.unit_quota_resolve_units(uq, units_list)
+
+
+def _unit_quota_public_for_export(row):
+    """用于 JSON / 云端 bundle 的 unit_quota：选中标签时把匹配到的单位解析进 units，App 直接用名单限制选择。"""
+    uq = _unit_quota_public(row)
+    if not uq.get("enabled") or not uq.get("tags"):
+        return uq
+    resolved, _ = _unit_quota_resolved(uq)
+    return {"enabled": True, "per_unit": uq["per_unit"], "field_id": uq["field_id"],
+            "units": resolved, "tags": list(uq.get("tags") or [])}
 
 
 def _form_public_from_row(row):
@@ -263,7 +283,7 @@ def _form_public_from_row(row):
         form["notify_members"] = bool(int(_row_val(row, "notify_members", 1) or 0))
     except Exception:
         form["notify_members"] = True
-    form["unit_quota"] = _unit_quota_public(row)
+    form["unit_quota"] = _unit_quota_public_for_export(row)
     return form
 
 
@@ -272,7 +292,7 @@ def list_forms_admin():
         rows = c.execute(
             "SELECT f.id, f.template_id, f.name, f.version, f.hash, f.published, f.published_at, f.updated_at, "
             "f.assign_all, f.member_ids, f.quota_per_member, f.auto_sync, f.notify_members, "
-            "f.unit_quota_enabled, f.unit_quota_per_unit, f.unit_quota_units, f.unit_field_id, "
+            "f.unit_quota_enabled, f.unit_quota_per_unit, f.unit_quota_units, f.unit_quota_tags, f.unit_field_id, "
             "t.name AS template_name FROM fill_forms f LEFT JOIN templates t ON t.id=f.template_id "
             "ORDER BY f.updated_at DESC").fetchall()
     return [dict(r) for r in rows]
@@ -326,7 +346,8 @@ def check_forms(have, client_units_hash, member=None):
         have = {}
     member_id = int(member["id"]) if member else 0
     forms, withdrawn, active, quotas, unit_quotas, notify_map = [], [], [], {}, {}, {}
-    db_unit_names = [u.get("name") or "" for u in units_snapshot() if (u.get("name") or "").strip()]
+    all_units = db.list_units()
+    db_unit_names = sorted([str(u.get("name") or "").strip() for u in all_units if str(u.get("name") or "").strip()])
     with db.connect() as c:
         rows = c.execute("SELECT * FROM fill_forms").fetchall()
         used_map = {}
@@ -355,10 +376,10 @@ def check_forms(have, client_units_hash, member=None):
         uq = _unit_quota_public(r)
         u_enabled = bool(uq["enabled"] and uq["per_unit"] > 0)
         if u_enabled:
-            u_units = list(uq["units"]) if uq["units"] else list(db_unit_names)
+            u_units, _u_dyn = _unit_quota_resolved(uq, all_units)
             u_used = dict(unit_used.get(fid, {}))
             unit_quotas[fid] = {"enabled": True, "field_id": uq["field_id"], "limit": uq["per_unit"],
-                                "units": u_units, "used": u_used}
+                                "units": u_units, "used": u_used, "tags": list(uq.get("tags") or [])}
         else:
             unit_quotas[fid] = {"enabled": False}
         try:
@@ -375,7 +396,7 @@ def check_forms(have, client_units_hash, member=None):
             form["quota_limit"] = qlim
             if u_enabled:
                 form["unit_quota"] = {"enabled": True, "field_id": uq["field_id"], "per_unit": uq["per_unit"],
-                                      "units": u_units, "used": u_used}
+                                      "units": u_units, "used": u_used, "tags": list(uq.get("tags") or [])}
             else:
                 form["unit_quota"] = {"enabled": False}
             forms.append(form)
@@ -386,12 +407,15 @@ def check_forms(have, client_units_hash, member=None):
 
 
 def forms_signature(member_id):
-    """表单下发状态签名（版本 / 是否可填 / 推送提醒开关 / 更新时间）：心跳与 forms/check 下发，
-    队员端发现签名变化即自动同步，管理员推送或更新表单后能及时弹窗 / 系统通知提醒。"""
+    """表单下发状态签名（版本 / 是否可填 / 推送提醒开关 / 更新时间 / 生效的单位配额名单）：心跳与 forms/check 下发，
+    队员端发现签名变化即自动同步，管理员推送、更新表单或调整单位标签 / 配额后能及时同步并提醒。"""
     parts = []
+    try:
+        all_units = db.list_units()
+    except Exception:
+        all_units = []
     with db.connect() as c:
-        rows = c.execute("SELECT id, version, published, assign_all, member_ids, notify_members, updated_at "
-                         "FROM fill_forms ORDER BY id").fetchall()
+        rows = c.execute("SELECT * FROM fill_forms ORDER BY id").fetchall()
     for r in rows:
         try:
             published = 1 if int(r["published"] or 0) == 1 else 0
@@ -406,15 +430,23 @@ def forms_signature(member_id):
         except Exception:
             nf = 1
         active = 1 if (published and assigned) else 0
-        parts.append("%s:%s:%s:%s:%s" % (r["id"], r["version"], active, nf, r["updated_at"] or ""))
+        q_sig = ""
+        try:
+            uq = _unit_quota_public(r)
+            if active and uq.get("enabled"):
+                resolved, dyn = _unit_quota_resolved(uq, all_units)
+                q_sig = "q" + ("d" if dyn else "") + str(len(resolved)) + ":" + hashlib.sha1("|".join(resolved).encode("utf-8")).hexdigest()[:10]
+        except Exception:
+            q_sig = ""
+        parts.append("%s:%s:%s:%s:%s:%s" % (r["id"], r["version"], active, nf, r["updated_at"] or "", q_sig))
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def update_form_settings(template_id, assign_all=True, member_ids=None, quota_per_member=0, auto_sync=True,
                          unit_quota_enabled=None, unit_quota_per_unit=None, unit_quota_units=None, unit_field_id=None,
-                         notify_members=None):
+                         notify_members=None, unit_quota_tags=None):
     """保存单个表单的填报设置：适用队员（全部 / 指定）、每人限填份数（0=不限）、是否自动同步、
-    单位配额（受检单位字段 / 每个单位限填份数 / 单位名单，名单为空=使用整个单位库动态名单）。
+    单位配额（受检单位字段 / 每个单位限填份数 / 单位名单 + 单位标签；名单和标签都不选=使用整个单位库动态名单）。
     新增参数为 None 时保留原值（兼容旧调用）；自动同步开关变化时自动把表单版本 +1，其他设置即时生效。"""
     try:
         q = max(0, min(9999, int(quota_per_member or 0)))
@@ -447,6 +479,10 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
         u_units = old_uq["units"] if unit_quota_units is None else _clean_unit_list(unit_quota_units)
         if len(u_units) > 5000:
             raise ValueError("单位名单最多 5000 个")
+        if unit_quota_tags is None:
+            u_tags = list(old_uq.get("tags") or [])
+        else:
+            u_tags = db.normalize_unit_tags(unit_quota_tags, max_count=100)
         u_field = old_uq["field_id"] if unit_field_id is None else str(unit_field_id or "").strip()
         if u_enabled:
             tpl = db.get_template(template_id) or {}
@@ -470,12 +506,12 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
         new_notify = old_notify if notify_members is None else bool(notify_members)
         new_auto = bool(auto_sync)
         c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, notify_members=?, "
-                  "unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  "unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_quota_tags=?, unit_field_id=?, updated_at=? WHERE id=?",
                   (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0, 1 if new_notify else 0,
-                   1 if u_enabled else 0, u_per, json.dumps(u_units, ensure_ascii=False), u_field,
-                   now, row["id"]))
+                   1 if u_enabled else 0, u_per, json.dumps(u_units, ensure_ascii=False),
+                   json.dumps(u_tags, ensure_ascii=False), u_field, now, row["id"]))
         ver = int(row["version"])
-        uq_public = {"enabled": u_enabled, "per_unit": u_per, "field_id": u_field, "units": u_units}
+        uq_public = {"enabled": u_enabled, "per_unit": u_per, "field_id": u_field, "units": u_units, "tags": u_tags}
         if old_auto != new_auto:
             pkg = json.loads(row["package_json"])
             form = pkg.get("form") or {}
@@ -494,7 +530,7 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
             res_out = {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public, "notify_members": new_notify}
         else:
             res_out = {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public, "notify_members": new_notify}
-    if any(x is not None for x in (unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id)):
+    if any(x is not None for x in (unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_quota_tags, unit_field_id)):
         try:
             db.update_template_unit_quota(template_id, uq_public)
         except Exception:
@@ -1193,7 +1229,7 @@ def quota_progress(template_id):
             "SELECT record_uid, member_id, member_name, unit_name, record_id, filled_at, received_at, revised_at "
             "FROM fill_submissions WHERE form_id=? AND status='accepted' ORDER BY received_at DESC, rowid DESC",
             (fid,)).fetchall()
-    configured_names = list(uq["units"]) if uq["units"] else [str(u.get("name") or "").strip() for u in db_units if str(u.get("name") or "").strip()]
+    configured_names, qu_dynamic = _unit_quota_resolved(uq, db_units)
     stats = {}
     for nm in configured_names:
         if nm not in stats:
@@ -1246,7 +1282,7 @@ def quota_progress(template_id):
     return {"form_id": fid, "template_id": int(template_id), "form_name": row["name"] or "",
             "version": int(row["version"] or 1), "published": bool(int(row["published"] or 0)),
             "unit_quota": {"enabled": bool(uq["enabled"]), "per_unit": per, "field_id": uq["field_id"],
-                           "configured_units": uq["units"], "dynamic": not bool(uq["units"])},
+                           "configured_units": uq["units"], "tags": list(uq.get("tags") or []), "dynamic": qu_dynamic},
             "units": units, "units_total": len(configured_names), "units_filled": filled_configured,
             "units_full": full_configured, "accepted_total": len(subs),
             "member_quota": {"assign_all": assign_all, "quota_per_member": qlim},
@@ -1751,8 +1787,8 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         _uname = unit_name_pre
         if not _uname:
             return _reject("UNIT_REQUIRED", "该表单按受检单位控制名额，请填写受检单位", unit_name="")
-        if unit_cfg.get("units"):
-            _allowed = list(unit_cfg["units"])
+        if unit_cfg.get("units") or unit_cfg.get("tags"):
+            _allowed, _ = _unit_quota_resolved(unit_cfg)
         else:
             try:
                 _allowed = [u.get("name") or "" for u in units_snapshot() if (u.get("name") or "").strip()]

@@ -85,7 +85,14 @@
 
   function normalizeUnitQuota(uq) {
     if (!uq || typeof uq !== 'object') {
-      return { enabled: false, per_unit: 1, field_id: '', units: [], used: {} };
+      return { enabled: false, per_unit: 1, field_id: '', units: [], tags: [], used: {} };
+    }
+    var tags = [];
+    if (Array.isArray(uq.tags)) {
+      for (var ti = 0; ti < uq.tags.length; ti++) {
+        var tg = util.trim(str(uq.tags[ti]));
+        if (tg && tags.indexOf(tg) < 0) tags.push(tg);
+      }
     }
     var units = [];
     if (Array.isArray(uq.units)) {
@@ -109,6 +116,7 @@
       per_unit: per,
       field_id: util.trim(str(uq.field_id)),
       units: units,
+      tags: tags,
       used: used
     };
   }

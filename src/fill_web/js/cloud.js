@@ -4,6 +4,7 @@
   var MF = window.MF = window.MF || {};
   var util = MF.util, store = MF.store, api = MF.api;
   var POLL_MS = 60000;
+  var API_POLL_MS = 180000; /* 回退到 api.github.com 匿名拉取时降低频率，避免触发每小时 60 次限流 */
   var started = false, timer = null, checking = false, lastTickTs = 0;
 
   function toGithubApiUrl(u) {
@@ -37,19 +38,65 @@
     return { url: savedUrl || stUrl || defUrl || '', token: savedTok || defTok || '' };
   }
 
-  async function fetchCloudText(url, token) {
-    var headers = {};
-    var fetchUrl = cacheBust(url);
-    if (token) {
-      headers['Authorization'] = 'Bearer ' + token;
-      if (/raw\.githubusercontent\.com/i.test(url)) fetchUrl = cacheBust(toGithubApiUrl(url));
+  async function fetchOnce(url, headers, timeoutMs) {
+    var ctrl = null;
+    try { if (typeof AbortController === 'function') ctrl = new AbortController(); } catch (e0) { ctrl = null; }
+    var timer = null;
+    var opts = { headers: headers, cache: 'no-store' };
+    if (ctrl) opts.signal = ctrl.signal;
+    var guard = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        try { if (ctrl) ctrl.abort(); } catch (e1) { /* 忽略 */ }
+        reject(new Error('请求超时'));
+      }, timeoutMs);
+    });
+    try {
+      var resp = await Promise.race([fetch(url, opts), guard]);
+      if (!resp.ok) {
+        var msg = 'HTTP ' + resp.status;
+        if (resp.status === 404) msg += '（云端 JSON 尚未生成，或地址 / 只读令牌有误）';
+        else if (resp.status === 403 && url.indexOf('api.github.com') >= 0) msg += '（GitHub API 访问受限或匿名限流，请稍后重试或配置只读令牌）';
+        throw new Error(msg);
+      }
+      return await resp.text();
+    } finally {
+      clearTimeout(timer);
     }
-    if (fetchUrl.indexOf('api.github.com') >= 0) headers['Accept'] = 'application/vnd.github.raw';
-    var resp = await fetch(fetchUrl, { headers: headers, cache: 'no-store' });
-    if (!resp.ok) {
-      throw new Error('HTTP ' + resp.status + (resp.status === 404 ? '（云端 JSON 尚未生成，或地址 / 只读令牌有误）' : ''));
+  }
+
+  /* 拉取云端 JSON：优先直连 raw；raw 地址请求失败（部分网络屏蔽 raw.githubusercontent.com）时
+     自动回退到 GitHub API contents（Accept: application/vnd.github.raw），返回 {text, transport}。 */
+  async function fetchCloudText(url, token, preferApi) {
+    var attempts = [];
+    var isRaw = /^https?:\/\/raw\.githubusercontent\.com\//i.test(url);
+    var apiUrl = isRaw ? toGithubApiUrl(url) : '';
+    if (isRaw) {
+      if (token) {
+        attempts.push({ url: apiUrl, token: token, api: true });
+      } else if (preferApi) {
+        attempts.push({ url: apiUrl, token: '', api: true });
+        attempts.push({ url: url, token: '', api: false });
+      } else {
+        attempts.push({ url: url, token: '', api: false });
+        attempts.push({ url: apiUrl, token: '', api: true });
+      }
+    } else {
+      attempts.push({ url: url, token: token || '', api: url.indexOf('api.github.com') >= 0 });
     }
-    return resp.text();
+    var lastErr = null;
+    for (var i = 0; i < attempts.length; i++) {
+      var a = attempts[i];
+      var headers = {};
+      if (a.token) headers['Authorization'] = 'Bearer ' + a.token;
+      if (a.api) headers['Accept'] = 'application/vnd.github.raw';
+      try {
+        var txt = await fetchOnce(cacheBust(a.url), headers, a.api ? 15000 : 12000);
+        return { text: txt, transport: a.api ? 'api' : 'direct' };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('云端请求失败');
   }
 
   async function mergeUnitsPreserve(units) {
@@ -170,8 +217,9 @@
     checking = true;
     var now = util.isoWithOffset(new Date());
     try {
-      var text = await fetchCloudText(cfg.url, cfg.token);
-      var res = MF.importer.parseAnyText(text, 'link');
+      var fetched = await fetchCloudText(cfg.url, cfg.token, !!(meta && meta.transport === 'api'));
+      meta.transport = fetched.transport;
+      var res = MF.importer.parseAnyText(fetched.text, 'link');
       if (!res.ok || !res.bundle) {
         throw new Error('云端 JSON 不是有效的表单包（' + ((res && res.message) || '缺少 xf-fill-bundle 结构') + '）');
       }
@@ -207,7 +255,7 @@
     }
   }
 
-  async function tick() {
+  async function tick(force) {
     try {
       if (checking) return;
       var settings = store.loadSettings();
@@ -215,6 +263,10 @@
       if (!store.hasDb()) return;
       var ident = store.pairedIdentity();
       if (!ident) return;
+      var meta = {};
+      try { meta = (await store.kvGet('cloud_meta', {})) || {}; } catch (eM) { meta = {}; }
+      var interval = (meta && meta.transport === 'api') ? API_POLL_MS : POLL_MS;
+      if (!force && lastTickTs && (Date.now() - lastTickTs) < interval - 2000) return;
       await check(false);
     } catch (e) { /* 静默：状态记录在 cloud_meta */ }
   }
@@ -222,17 +274,17 @@
   function start() {
     if (started) return;
     started = true;
-    setTimeout(function () { tick(); }, 5000);
-    timer = setInterval(function () { tick(); }, POLL_MS);
+    setTimeout(function () { tick(true); }, 5000);
+    timer = setInterval(function () { tick(false); }, POLL_MS);
     try {
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) return;
         if (Date.now() - lastTickTs < 30000) return;
-        tick();
+        tick(true);
       });
     } catch (e) { /* 忽略 */ }
     if (MF.bus) {
-      MF.bus.on('identity', function () { setTimeout(function () { tick(); }, 1800); });
+      MF.bus.on('identity', function () { setTimeout(function () { tick(true); }, 1800); });
     }
   }
 

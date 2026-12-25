@@ -935,8 +935,17 @@ class FillPage:
         uq = prog["unit_quota"]
         mq = prog["member_quota"]
         if uq["enabled"]:
+            _qp_tags = list(uq.get("tags") or [])
+            if uq["dynamic"]:
+                _qmode = "（整个单位库动态名单）"
+            elif _qp_tags and uq.get("configured_units"):
+                _qmode = "（指定名单 + 标签：%s）" % ("、".join(_qp_tags[:6]) + ("…" if len(_qp_tags) > 6 else ""))
+            elif _qp_tags:
+                _qmode = "（标签：%s）" % ("、".join(_qp_tags[:6]) + ("…" if len(_qp_tags) > 6 else ""))
+            else:
+                _qmode = "（指定名单）"
             sumtxt = "单位配额：每单位限填 %d 份%s · 已填 %d / %d 家单位（已填满 %d 家） · 已入库 %d 条" % (
-                uq["per_unit"], "（整个单位库动态名单）" if uq["dynamic"] else "（指定名单）",
+                uq["per_unit"], _qmode,
                 prog["units_filled"], prog["units_total"], prog["units_full"], prog["accepted_total"])
         else:
             sumtxt = "单位配额：未启用 · 已入库 %d 条" % prog["accepted_total"]
@@ -1033,7 +1042,7 @@ class FillPage:
         tk.Label(mrow, text="适用队员", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
         tk.Radiobutton(mrow, text="全部队员", value="all", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(10, 0))
         tk.Radiobutton(mrow, text="仅指定队员", value="selected", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(12, 0))
-        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(320,), height=4, selectmode="extended")
+        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(320,), height=3, selectmode="extended")
         mtf.pack(fill="x", pady=(6, 6))
         try:
             members = fill_store.list_members()
@@ -1082,6 +1091,10 @@ class FillPage:
             _uq_units = [str(x).strip() for x in json.loads(row.get("unit_quota_units") or "[]") if str(x).strip()]
         except Exception:
             _uq_units = []
+        try:
+            _uq_tags = db.parse_unit_tags(row.get("unit_quota_tags") or "[]")
+        except Exception:
+            _uq_tags = []
         _uq_field = str(row.get("unit_field_id") or "")
         try:
             _tpl_full = db.get_template(t["id"])
@@ -1113,8 +1126,8 @@ class FillPage:
         upervar = tk.StringVar(value=str(_uq_per))
         upe = T.entry(urow1, textvariable=upervar, width=6)
         upe.pack(side="left", padx=(6, 0), ipady=3)
-        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(6, 0))
-        utf, utree = T.make_tree(wrap, ("name", "extra"), ("单位名称", "地址 / 联系人"), widths=(190, 200), height=4, selectmode="extended")
+        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；与下方标签取并集；名单和标签都不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(6, 0))
+        utf, utree = T.make_tree(wrap, ("name", "extra"), ("单位名称", "地址 / 联系人"), widths=(190, 200), height=3, selectmode="extended")
         utf.pack(fill="x", pady=(4, 0))
         try:
             _db_units = db.list_units()
@@ -1143,6 +1156,34 @@ class FillPage:
         if _missing_u:
             tk.Label(wrap, text="原名单中以下单位已不在单位库：" + "、".join(_missing_u[:6]) + ("…" if len(_missing_u) > 6 else "") + "（保存后会移除）",
                      bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(2, 0))
+        tk.Label(wrap, text="单位标签（可按住 Ctrl 多选；自动包含单位库中带这些标签的全部单位，新增带标签单位后自动纳入配额）",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(6, 0))
+        try:
+            _db_tags = db.list_unit_tags()
+        except Exception:
+            _db_tags = []
+        _tag_iid_name = {}
+        if _db_tags:
+            uttf, uttree = T.make_tree(wrap, ("tag", "cnt"), ("标签", "单位数"), widths=(300, 80), height=2, selectmode="extended")
+            uttf.pack(fill="x", pady=(4, 0))
+            for _idx, _tg in enumerate(_db_tags):
+                _tiid = "t%d" % _idx
+                _tag_iid_name[_tiid] = _tg["tag"]
+                uttree.insert("", "end", iid=_tiid, values=(_tg["tag"], str(_tg["count"])))
+            _pre_t = [_tiid for _tiid, _tgname in _tag_iid_name.items() if _tgname in set(_uq_tags)]
+            if _pre_t:
+                try:
+                    uttree.selection_set(_pre_t)
+                except Exception:
+                    pass
+            _missing_t = [x for x in _uq_tags if x not in set(_tag_iid_name.values())]
+            if _missing_t:
+                tk.Label(wrap, text="原标签已没有任何单位：" + "、".join(_missing_t[:6]) + ("（保存后会移除）" if len(_missing_t) <= 6 else "…（保存后会移除）"),
+                         bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(2, 0))
+        else:
+            uttree = None
+            tk.Label(wrap, text="单位库还没有标签，可先到「单位库」编辑单位为它添加标签（如：宾馆、餐饮）。",
+                     bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(3, 0))
 
         avar = tk.BooleanVar(value=bool(int(row.get("auto_sync", 1))))
         tk.Checkbutton(wrap, text="自动同步：打开队员端时自动上传该表单的记录（关闭后需队员手动点同步或主程序拉取）", variable=avar,
@@ -1190,11 +1231,12 @@ class FillPage:
                 T.show_warning(top, "提示", "请选择用于单位配额的「受检单位」字段。")
                 return
             u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            u_tags = [x for x in ([_tag_iid_name[y] for y in uttree.selection() if y in _tag_iid_name] if uttree is not None else []) if x]
             try:
                 res = fill_store.update_form_settings(
                     t["id"], assign_all=sel_all, member_ids=ids, quota_per_member=q, auto_sync=bool(avar.get()),
                     unit_quota_enabled=u_on, unit_quota_per_unit=uper, unit_quota_units=u_sel,
-                    unit_field_id=(u_field_sel or _uq_field), notify_members=bool(nvar.get()))
+                    unit_quota_tags=u_tags, unit_field_id=(u_field_sel or _uq_field), notify_members=bool(nvar.get()))
             except Exception as e:
                 T.show_error(top, "保存失败", str(e))
                 return

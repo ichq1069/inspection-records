@@ -222,15 +222,23 @@
               if (k && un > 0) uqUsed[k] = un;
             });
           }
+          var uqTags = [];
+          if (Array.isArray(uqiInfo.tags)) {
+            for (var uti = 0; uti < uqiInfo.tags.length; uti++) {
+              var utg = util.trim(String(uqiInfo.tags[uti] == null ? '' : uqiInfo.tags[uti]));
+              if (utg && uqTags.indexOf(utg) < 0) uqTags.push(utg);
+            }
+          }
           nextUq = {
             enabled: true,
             field_id: uqiInfo.field_id == null ? '' : String(uqiInfo.field_id),
             per_unit: Math.max(1, Math.floor(Number(uqiInfo.limit) || 1)),
             units: uqUnits,
-            used: uqUsed
+            used: uqUsed,
+            tags: uqTags
           };
         } else {
-          nextUq = { enabled: false, per_unit: 1, field_id: '', units: [], used: {} };
+          nextUq = { enabled: false, per_unit: 1, field_id: '', units: [], used: {}, tags: [] };
         }
         if (JSON.stringify(uqf.unit_quota || null) !== JSON.stringify(nextUq)) {
           uqf.unit_quota = nextUq;

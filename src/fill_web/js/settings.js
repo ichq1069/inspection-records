@@ -352,7 +352,7 @@
     var cRow = h('div', 'switch-row');
     var cInfo = h('div', 'switch-info');
     cInfo.appendChild(h('div', 'set-label', '自动检查云端表单与通知'));
-    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）：有更新自动拉取新表单；管理员推送的表单 / 云端公告会弹窗、写入消息并发送系统通知。'));
+    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）；若 raw.githubusercontent.com 无法访问会自动改走 GitHub API（约 3 分钟/次）：有更新自动拉取新表单；管理员推送的表单 / 云端公告会弹窗、写入消息并发送系统通知。'));
     cRow.appendChild(cInfo);
     var cLabel = h('label', 'switch');
     var cInput = h('input');
@@ -389,6 +389,8 @@
         var url = (st.config && st.config.url) ? st.config.url : '';
         parts.push(url ? ('云端地址：' + url) : '云端地址：未配置（可在「导入表单」填写链接，或使用 APK 内置默认仓库）');
         if (st.config && st.config.token) parts.push('已配置访问令牌');
+        if (st.meta && st.meta.transport === 'api') parts.push('拉取方式：GitHub API 回退（约 3 分钟/次）');
+        else if (st.meta && st.meta.transport === 'direct') parts.push('拉取方式：raw 直连');
         if (st.meta && st.meta.last_ok_at) parts.push('上次成功：' + util.formatTime(st.meta.last_ok_at));
         if (st.meta && st.meta.checked_at) parts.push('上次检查：' + util.formatTime(st.meta.checked_at));
         if (st.meta && st.meta.error) parts.push('最近错误：' + st.meta.error);
