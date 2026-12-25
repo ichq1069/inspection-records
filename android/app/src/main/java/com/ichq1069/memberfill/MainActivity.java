@@ -99,7 +99,12 @@ public class MainActivity extends Activity {
                     android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
                     long vc = (android.os.Build.VERSION.SDK_INT >= 28) ? pi.getLongVersionCode() : pi.versionCode;
                     String vn = pi.versionName == null ? "" : pi.versionName;
-                    view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";", null);
+                    String defUrl = "";
+                    try {
+                        defUrl = getString(R.string.default_server_url);
+                    } catch (Exception ignored2) {
+                    }
+                    view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";window.XFDefaultServer=" + JSONObject.quote(defUrl) + ";", null);
                 } catch (Exception ignored) {
                 }
             }

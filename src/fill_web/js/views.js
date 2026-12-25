@@ -195,15 +195,28 @@
           if (stats.hasImage) tags.appendChild(h('span', 'chip chip-img', '含图片'));
           if (stats.hasFile) tags.appendChild(h('span', 'chip chip-file', '含附件'));
           tags.appendChild(h('span', 'chip', stats.count + ' 个字段'));
+          if (f.auto_sync === false) tags.appendChild(h('span', 'chip', '需手动同步'));
+          var qLimit = Number(f.quota_limit) || 0;
+          var qUsed = Number(f.quota_used) || 0;
+          var quotaFull = qLimit > 0 && qUsed >= qLimit;
+          if (qLimit > 0) tags.appendChild(h('span', 'chip' + (quotaFull ? ' chip-draft' : ''), '已填报 ' + qUsed + '/' + qLimit + (quotaFull ? '（已满）' : '')));
           if (draftCountByForm[f.id]) tags.appendChild(h('span', 'chip chip-draft', '有草稿 ' + draftCountByForm[f.id]));
           card.appendChild(tags);
           var foot = h('div', 'fc-foot-row');
-          foot.appendChild(h('span', 'fc-foot-hint', '点击填写'));
+          if (quotaFull) {
+            foot.appendChild(h('span', 'fc-foot-hint', '名额已满（每人限 ' + qLimit + ' 份）'));
+            card.disabled = true;
+            card.style.opacity = '0.62';
+          } else {
+            foot.appendChild(h('span', 'fc-foot-hint', '点击填写'));
+          }
           foot.appendChild(h('span', 'fc-foot-arrow', '›'));
           card.appendChild(foot);
-          card.addEventListener('click', function () {
-            app.navigate('#/fill?form=' + encodeURIComponent(f.id));
-          });
+          if (!quotaFull) {
+            card.addEventListener('click', function () {
+              app.navigate('#/fill?form=' + encodeURIComponent(f.id));
+            });
+          }
           fsec.appendChild(card);
         })(activeForms[fx]);
       }
@@ -667,6 +680,42 @@
     textarea.placeholder = '把管理员发来的表单 JSON 粘贴到这里…';
     textarea.setAttribute('spellcheck', 'false');
     card2.appendChild(textarea);
+    /* 从链接拉取：GitHub 私库 raw / api.github.com contents 链接、对象存储等 */
+    var urlInp = h('input', 'inp');
+    urlInp.type = 'url';
+    urlInp.placeholder = '或粘贴表单 JSON 链接（GitHub 私库 raw / API 链接等）';
+    card2.appendChild(urlInp);
+    var urlTok = h('input', 'inp');
+    urlTok.type = 'password';
+    urlTok.placeholder = '访问令牌（可选；GitHub 私库填只读 PAT）';
+    card2.appendChild(urlTok);
+    var urlBtn = h('button', 'btn btn-ghost btn-block', '从链接拉取');
+    urlBtn.type = 'button';
+    urlBtn.addEventListener('click', function () {
+      var u = util.trim(urlInp.value);
+      if (!u) { MF.ui.toast('请先填写表单 JSON 链接', 'info'); return; }
+      if (!/^https?:\/\//i.test(u)) { MF.ui.toast('链接需以 http:// 或 https:// 开头', 'err'); return; }
+      urlBtn.disabled = true;
+      urlBtn.textContent = '拉取中…';
+      var headers = {};
+      var tok = util.trim(urlTok.value);
+      if (tok) headers['Authorization'] = 'Bearer ' + tok;
+      if (u.indexOf('api.github.com') >= 0) headers['Accept'] = 'application/vnd.github.raw';
+      fetch(u, { headers: headers }).then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.text();
+      }).then(function (txt) {
+        textarea.value = txt;
+        try { textarea.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { /* 忽略 */ }
+        parseBtn.click();
+      }).catch(function (e) {
+        MF.ui.toast('拉取失败：' + util.errMsg(e), 'err');
+      }).then(function () {
+        urlBtn.disabled = false;
+        urlBtn.textContent = '从链接拉取';
+      });
+    });
+    card2.appendChild(urlBtn);
     var parseBtn = h('button', 'btn btn-primary btn-block', '解析预览');
     parseBtn.type = 'button';
     card2.appendChild(parseBtn);

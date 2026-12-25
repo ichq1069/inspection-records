@@ -37,6 +37,9 @@
         return loc.protocol + '//' + loc.host;
       }
     } catch (e) { /* 忽略 */ }
+    try {
+      if (window.XFDefaultServer) return String(window.XFDefaultServer); /* APK 壳注入的默认主程序地址 */
+    } catch (e0) { /* 忽略 */ }
     return '';
   };
 

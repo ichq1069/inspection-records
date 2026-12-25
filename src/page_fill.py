@@ -108,6 +108,8 @@ class FillPage:
         act.pack(fill="x", padx=14, pady=(0, 12))
         self.btn_publish = T.button(act, "发布 / 更新发布", self.on_publish, kind="primary", small=True)
         self.btn_publish.pack(side="left")
+        self.btn_settings = T.button(act, "填报设置", self.on_form_settings, small=True)
+        self.btn_settings.pack(side="left", padx=(6, 0))
         self.btn_export = T.button(act, "导出 JSON 文件", self.on_export_json, small=True)
         self.btn_export.pack(side="left", padx=(6, 0))
         self.btn_copy_json = T.button(act, "复制 JSON 文本", self.on_copy_json, small=True)
@@ -157,9 +159,25 @@ class FillPage:
         tk.Checkbutton(top, text="队员提交直接入正式记录（取消勾选则先进入「待确认入库」由管理员确认）", variable=self.auto_var,
                        command=self.on_auto_changed, bg=panel, activebackground=panel, selectcolor="#ffffff",
                        font=T.f(9), highlightthickness=0, bd=0, cursor="hand2").pack(side="left")
-        tk.Label(top, text="只显示最近 200 条", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="right")
+        tk.Label(top, text="只显示最近 500 条", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="right")
+        flt = tk.Frame(fr, bg=panel)
+        flt.pack(fill="x", padx=14, pady=(0, 6))
+        tk.Label(flt, text="状态", bg=panel, fg=T.COLORS["ink3"], font=T.f(9)).pack(side="left")
+        self.inbox_status_var = tk.StringVar(value="全部")
+        cb = T.combo(flt, values=["全部", "待管理员确认", "已入库", "已退回", "已拒收", "已收件", "记录已删除"], textvariable=self.inbox_status_var, width=12)
+        cb.pack(side="left", padx=(4, 10))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.on_inbox_filter_changed())
+        tk.Label(flt, text="关键词", bg=panel, fg=T.COLORS["ink3"], font=T.f(9)).pack(side="left")
+        self.inbox_q_var = tk.StringVar()
+        qe = T.entry(flt, textvariable=self.inbox_q_var, width=20)
+        qe.pack(side="left", padx=(4, 0), ipady=3)
+        qe.bind("<Return>", lambda e: self.on_inbox_filter_changed())
+        T.button(flt, "筛选", self.on_inbox_filter_changed, small=True).pack(side="left", padx=(6, 0))
+        T.button(flt, "重置", self.on_inbox_reset, kind="ghost", small=True).pack(side="left", padx=(4, 0))
+        self.inbox_hint = tk.Label(flt, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
+        self.inbox_hint.pack(side="right")
         tf, tree = T.make_tree(fr, ("time", "member", "form", "status", "msg"), ("接收时间", "队员", "表单", "状态", "说明"),
-                               widths=(140, 90, 190, 90, 330), height=9, selectmode="browse")
+                               widths=(140, 90, 180, 90, 330), height=8, selectmode="extended")
         tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
         self.trees["inbox"] = tree
         tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
@@ -168,6 +186,10 @@ class FillPage:
         act.pack(fill="x", padx=14, pady=(0, 12))
         self.btn_view_sub = T.button(act, "查看详情（原始数据）", self.on_view_submission, kind="primary", small=True)
         self.btn_view_sub.pack(side="left")
+        self.btn_confirm_sel = T.button(act, "批量确认入库", self.on_confirm_selected, small=True)
+        self.btn_confirm_sel.pack(side="left", padx=(6, 0))
+        self.btn_return_sel = T.button(act, "批量退回…", self.on_return_selected, kind="danger_ghost", small=True)
+        self.btn_return_sel.pack(side="left", padx=(6, 0))
         T.button(act, "刷新", self.reload_active, small=True).pack(side="left", padx=(6, 0))
 
     # ------------------------------------------------------------------ 刷新
@@ -306,41 +328,84 @@ class FillPage:
         except Exception:
             pass
         try:
-            self.submissions = fill_store.list_submissions(200)
+            all_subs = fill_store.list_submissions(500)
         except Exception:
-            self.submissions = []
+            all_subs = []
+        want = str(self.inbox_status_var.get() or "全部") if hasattr(self, "inbox_status_var") else "全部"
+        kw = str(self.inbox_q_var.get() or "").strip().lower() if hasattr(self, "inbox_q_var") else ""
+        shown = []
+        pending_n = 0
+        for s in all_subs:
+            state = self._inbox_state(s)
+            if want != "全部" and state != want:
+                continue
+            if kw:
+                hay = " ".join([str(s.get("member_name") or ""), str(s.get("form_name") or ""), str(s.get("return_reason") or ""),
+                                str(s.get("message") or ""), str(s.get("record_uid") or "")]).lower()
+                if kw not in hay:
+                    continue
+            shown.append(s)
+            if state == "待管理员确认":
+                pending_n += 1
+        self.submissions = shown
         tree = self.trees.get("inbox")
         if tree is None:
             return
-        selected = tree.selection()[0] if tree.selection() else None
+        selected = set(tree.selection()) if tree.selection() else set()
         tree.delete(*tree.get_children())
-        for s in self.submissions:
-            st = s.get("status")
-            msg = ""
-            if st == "returned":
-                state = "已退回"
-                msg = s.get("return_reason") or "管理员退回，请修改后重新提交"
-            elif st == "rejected":
-                state = "已拒收"
-                msg = (s.get("message") or "").strip("[] ")
-            elif s.get("record_id"):
-                if int(s.get("rec_pending") or 0):
-                    state = "待管理员确认"
-                    msg = "在「待确认入库」确认或拒绝（拒绝会退回队员并附原因）"
-                elif s.get("rec_deleted"):
-                    state = "记录已删除"
-                    msg = "记录 #%s 已在回收站" % s.get("record_id")
-                else:
-                    state = "已入库"
-                    msg = "记录 #%s" % s.get("record_id")
-            else:
-                state = "已收件"
+        for s in shown:
+            state = self._inbox_state(s)
             tree.insert("", "end", iid=s["record_uid"], values=(
                 _fmt(s.get("received_at")), s.get("member_name") or "-",
                 "%s v%s" % (s.get("form_name") or "-", s.get("form_version")),
-                state, T.truncate(msg, 46)))
-        if selected and tree.exists(selected):
-            tree.selection_set(selected)
+                state, T.truncate(self._inbox_msg(s, state), 46)))
+        keep = [x for x in selected if tree.exists(x)]
+        if keep:
+            tree.selection_set(keep)
+        try:
+            self.inbox_hint.configure(text="显示 %d / %d 条 · 待管理员确认 %d 条" % (len(shown), len(all_subs), pending_n))
+        except Exception:
+            pass
+
+    def _inbox_state(self, s):
+        st = s.get("status")
+        if st == "returned":
+            return "已退回"
+        if st == "rejected":
+            return "已拒收"
+        if s.get("record_id"):
+            if int(s.get("rec_pending") or 0):
+                return "待管理员确认"
+            if s.get("rec_deleted"):
+                return "记录已删除"
+            return "已入库"
+        return "已收件"
+
+    def _inbox_msg(self, s, state):
+        if state == "已退回":
+            return s.get("return_reason") or "管理员退回，请修改后重新提交"
+        if state == "已拒收":
+            return (s.get("message") or "").strip("[] ")
+        if state == "待管理员确认":
+            return "在「待确认入库」确认或拒绝（拒绝会退回队员并附原因）"
+        if state == "记录已删除":
+            return "记录 #%s 已在回收站" % s.get("record_id")
+        if state == "已入库":
+            return "记录 #%s" % s.get("record_id")
+        return ""
+
+    def on_inbox_filter_changed(self):
+        self.reload_inbox()
+        self._update_actions()
+
+    def on_inbox_reset(self):
+        try:
+            self.inbox_status_var.set("全部")
+            self.inbox_q_var.set("")
+        except Exception:
+            pass
+        self.reload_inbox()
+        self._update_actions()
 
     # ------------------------------------------------------------------ 选择与按钮状态
     def _current_template(self):
@@ -365,19 +430,25 @@ class FillPage:
             return None
         return next((m for m in self.members if m["id"] == mid), None)
 
-    def _current_sub(self):
+    def _current_subs(self):
         tree = self.trees.get("inbox")
-        sel = tree.selection() if tree is not None else ()
-        if not sel:
-            return None
-        uid = sel[0]
-        return next((s for s in self.submissions if s["record_uid"] == uid), None)
+        sel = list(tree.selection()) if tree is not None else []
+        by_uid = {s["record_uid"]: s for s in self.submissions}
+        return [by_uid[u] for u in sel if u in by_uid]
+
+    def _current_sub(self):
+        subs = self._current_subs()
+        return subs[0] if len(subs) == 1 else None
+
+    def _pending_subs(self):
+        return [s for s in self._current_subs() if s.get("record_id") and int(s.get("rec_pending") or 0)]
 
     def _update_actions(self):
         if self.tab == "forms":
             t = self._current_template()
             row = self.form_rows.get(t["id"]) if t else None
             T.set_enabled(self.btn_publish, t is not None)
+            T.set_enabled(self.btn_settings, bool(row))
             T.set_enabled(self.btn_export, bool(row))
             T.set_enabled(self.btn_copy_json, bool(row))
             T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
@@ -390,7 +461,11 @@ class FillPage:
             if m is not None:
                 self.btn_toggle_member.configure(text=("停用" if int(m["enabled"]) else "启用"))
         elif self.tab == "inbox":
-            T.set_enabled(self.btn_view_sub, self._current_sub() is not None)
+            _subs = self._current_subs()
+            T.set_enabled(self.btn_view_sub, len(_subs) == 1)
+            _pend = [s for s in _subs if s.get("record_id") and int(s.get("rec_pending") or 0)]
+            T.set_enabled(self.btn_confirm_sel, len(_pend) >= 1)
+            T.set_enabled(self.btn_return_sel, len(_pend) >= 1)
 
     # ------------------------------------------------------------------ 服务状态操作
     def on_toggle_lan(self):
@@ -595,6 +670,112 @@ class FillPage:
         top.bind("<Escape>", lambda e: top.destroy())
         self.reload_members()
 
+    # ------------------------------------------------------------------ 表单填报设置（指定队员 / 配额 / 自动同步）
+    def on_form_settings(self):
+        t = self._current_template()
+        if t is None:
+            return
+        row = self.form_rows.get(t["id"])
+        if not row:
+            T.show_warning(self.app.root, "提示", "请先点「发布 / 更新发布」把表单发布给队员，再设置填报范围、配额与自动同步。")
+            return
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(self.app.root)
+        top.title("填报设置 — %s" % t["name"])
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.resizable(False, False)
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=18, pady=14, fill="both", expand=True)
+        tk.Label(wrap, text="表单：%s（v%s）" % (t["name"], row["version"]), bg=panel, fg=T.COLORS["ink"], font=T.f(11, True)).pack(anchor="w")
+        tk.Label(wrap, text="设置指定队员填报、每人限填份数与是否自动同步；保存后队员端下次同步 / 心跳生效。", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(2, 8))
+        mode_var = tk.StringVar(value=("all" if int(row.get("assign_all", 1)) else "selected"))
+        mrow = tk.Frame(wrap, bg=panel)
+        mrow.pack(fill="x")
+        tk.Label(mrow, text="适用队员", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        tk.Radiobutton(mrow, text="全部队员", value="all", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(10, 0))
+        tk.Radiobutton(mrow, text="仅指定队员", value="selected", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(12, 0))
+        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(320,), height=6, selectmode="extended")
+        mtf.pack(fill="x", pady=(6, 6))
+        try:
+            members = fill_store.list_members()
+        except Exception:
+            members = []
+        wanted = set()
+        try:
+            wanted = set(int(x) for x in json.loads(row.get("member_ids") or "[]"))
+        except Exception:
+            wanted = set()
+        for m in members:
+            label = m["name"] + ("（已停用）" if not int(m["enabled"]) else "")
+            mtree.insert("", "end", iid=str(m["id"]), values=(label,))
+        pre = [str(m["id"]) for m in members if m["id"] in wanted]
+        if pre:
+            try:
+                mtree.selection_set(pre)
+            except Exception:
+                pass
+
+        def on_mode_set():
+            try:
+                mtree.configure(selectmode=("extended" if mode_var.get() == "selected" else "none"))
+            except Exception:
+                pass
+        on_mode_set()
+
+        qrow = tk.Frame(wrap, bg=panel)
+        qrow.pack(fill="x", pady=(4, 0))
+        tk.Label(qrow, text="每人限填份数（0 = 不限）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        qvar = tk.StringVar(value=str(int(row.get("quota_per_member") or 0)))
+        qe = T.entry(qrow, textvariable=qvar, width=8)
+        qe.pack(side="left", padx=(8, 0), ipady=3)
+        tk.Label(qrow, text="退回 / 拒收的记录不占名额", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(8, 0))
+        avar = tk.BooleanVar(value=bool(int(row.get("auto_sync", 1))))
+        tk.Checkbutton(wrap, text="自动同步：打开队员端时自动上传该表单的记录（关闭后需队员手动点同步或主程序拉取）", variable=avar,
+                       bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w", justify="left", wraplength=430,
+                       highlightthickness=0, bd=0).pack(anchor="w", pady=(10, 0))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(12, 0))
+
+        def save(*a):
+            try:
+                q = int(str(qvar.get() or "0").strip() or "0")
+            except Exception:
+                T.show_warning(top, "提示", "每人限填份数应为 0–9999 的整数")
+                return
+            if q < 0 or q > 9999:
+                T.show_warning(top, "提示", "每人限填份数应为 0–9999 的整数")
+                return
+            sel_all = (mode_var.get() == "all")
+            ids = [int(x) for x in mtree.selection()] if not sel_all else []
+            if not sel_all and not ids:
+                T.show_warning(top, "提示", "选择了「仅指定队员」时，请至少选择一名队员。")
+                return
+            try:
+                res = fill_store.update_form_settings(t["id"], assign_all=sel_all, member_ids=ids, quota_per_member=q, auto_sync=bool(avar.get()))
+            except Exception as e:
+                T.show_error(top, "保存失败", str(e))
+                return
+            top.destroy()
+            if res.get("version_bumped"):
+                T.toast(self.app.root, "已保存填报设置，自动同步变更，表单版本升为 v%s" % res.get("version"), "success")
+            else:
+                T.toast(self.app.root, "已保存填报设置", "success")
+            self.reload_forms()
+            self._update_actions()
+
+        T.button(btns, "取消", top.destroy, small=True).pack(side="right")
+        T.button(btns, "保存设置", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
+
     # ------------------------------------------------------------------ 表单发布
     def on_publish(self):
         t = self._current_template()
@@ -754,6 +935,56 @@ class FillPage:
             T.toast(self.app.root, "队员提交将直接进入正式记录", "success")
         else:
             T.toast(self.app.root, "队员提交将先进入「待确认入库」", "info")
+
+    def on_confirm_selected(self):
+        pend = self._pending_subs()
+        if not pend:
+            T.show_warning(self.app.root, "提示", "请先选择状态为「待管理员确认」的记录。")
+            return
+        ids = [int(s["record_id"]) for s in pend]
+        if not T.ask_confirm(self.app.root, "批量确认入库",
+                             "确定将选中的 %d 条队员记录确认入库吗？\n确认后计入正式记录，可参与查询、统计和导出。" % len(ids)):
+            return
+        try:
+            n = db.confirm_pending(ids)
+        except Exception as e:
+            T.show_error(self.app.root, "确认失败", str(e))
+            return
+        T.toast(self.app.root, "已确认入库 %d 条记录" % n, "success")
+        self.app.refresh_badge()
+        self.reload_inbox()
+        self._update_actions()
+
+    def on_return_selected(self):
+        pend = self._pending_subs()
+        if not pend:
+            T.show_warning(self.app.root, "提示", "请先选择状态为「待管理员确认」的记录。")
+            return
+        from tkinter import simpledialog
+        reason = simpledialog.askstring(
+            "批量退回给队员",
+            "将退回选中的 %d 条队员记录（并移入回收站）。\n请填写退回原因（队员端会显示，方便其修改后重新提交）：" % len(pend),
+            parent=self.app.root, initialvalue="请核对并修改后重新提交")
+        if reason is None:
+            return
+        reason = str(reason).strip()[:200] or "管理员未通过，请核对后修改并重新提交"
+        if not T.ask_confirm(self.app.root, "批量退回队员",
+                             "确定将选中的 %d 条记录退回给提交的队员吗？\n\n退回原因：%s\n\n记录会移入回收站；队员端下次同步会在「待同步」看到退回记录和原因，修改后可重新提交。" % (len(pend), reason), danger=True):
+            return
+        ids = [int(s["record_id"]) for s in pend]
+        try:
+            n = db.soft_delete_records(ids)
+            ret = 0
+            for rid in ids:
+                if fill_store.return_pending_record(rid, reason):
+                    ret += 1
+        except Exception as e:
+            T.show_error(self.app.root, "退回失败", str(e))
+            return
+        T.toast(self.app.root, "已退回 %d 条给队员（另移入回收站 %d 条）" % (ret, n), "success")
+        self.app.refresh_badge()
+        self.reload_inbox()
+        self._update_actions()
 
     def on_view_submission(self):
         s = self._current_sub()

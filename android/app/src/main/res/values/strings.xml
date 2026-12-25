@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">队员填报</string>
+    <!-- 默认主程序地址（用户未填写时使用；可在设置页修改） -->
+    <string name="default_server_url" translatable="false">192.168.0.106:8765</string>
 </resources>

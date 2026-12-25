@@ -59,7 +59,7 @@
     urlInput.setAttribute('autocapitalize', 'off');
     urlInput.autocomplete = 'off';
     urlInput.placeholder = '如 192.168.1.10:8765';
-    urlInput.value = state.settingsInputs.serverUrl || '';
+    urlInput.value = state.settingsInputs.serverUrl || api.defaultServerUrl() || '';
     urlInput.addEventListener('input', function () { state.settingsInputs.serverUrl = urlInput.value; });
     fUrl.appendChild(urlInput);
     fUrl.appendChild(h('div', 'set-hint', '只填 IP:端口 会自动补全 http 协议前缀；直接粘贴 /fill/ 页面地址也能识别。'));
@@ -105,7 +105,7 @@
 
     async function onTest() {
       if (testBtn.disabled) return;
-      var base = util.normalizeServerUrl(urlInput.value);
+      var base = util.normalizeServerUrl(urlInput.value) || util.normalizeServerUrl(api.defaultServerUrl());
       state.settingsInputs.serverUrl = urlInput.value;
       setResult(pingResult, '', '');
       if (!base) {
@@ -130,7 +130,7 @@
 
     async function onPair() {
       if (pairBtn.disabled) return;
-      var base = util.normalizeServerUrl(urlInput.value);
+      var base = util.normalizeServerUrl(urlInput.value) || util.normalizeServerUrl(api.defaultServerUrl());
       var code = util.trim(codeInput.value);
       state.settingsInputs.serverUrl = urlInput.value;
       state.settingsInputs.pairCode = code;

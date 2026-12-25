@@ -106,11 +106,11 @@ def _form_hash(name, description, fields):
     return "sha256:" + _sha(_canon({"name": name, "description": description, "fields": fields}))
 
 
-def _make_package(fid, name, description, version, h, published_at, fields):
+def _make_package(fid, name, description, version, h, published_at, fields, auto_sync=True):
     return {
         "kind": FILL_KIND, "schema": FILL_SCHEMA, "exported_at": iso_now(), "station": db.get_app_title(),
         "form": {"id": fid, "name": name, "description": description, "version": version,
-                 "hash": h, "published_at": published_at, "fields": fields},
+                 "hash": h, "published_at": published_at, "fields": fields, "auto_sync": bool(auto_sync)},
     }
 
 
@@ -130,7 +130,7 @@ def publish_form(template_id):
             fid = "f_" + secrets.token_hex(6)
             form = {"id": fid, "name": name, "description": desc, "version": 1, "hash": h,
                     "published_at": now, "fields": fields}
-            pkg = _make_package(fid, name, desc, 1, h, now, fields)
+            pkg = _make_package(fid, name, desc, 1, h, now, fields, auto_sync=True)
             pkg_text = json.dumps(pkg, ensure_ascii=False)
             c.execute("INSERT INTO fill_forms(id, template_id, name, version, hash, package_json, published, published_at, updated_at) VALUES (?,?,?,?,?,?,1,?,?)",
                       (fid, template_id, name, 1, h, pkg_text, now, now))
@@ -142,7 +142,11 @@ def publish_form(template_id):
         if row["hash"] == h and int(row["published"]) == 1:
             return {"ok": True, "form_id": fid, "version": prev_version, "changed": False, "created": False, "hash": h}
         version = prev_version + 1
-        pkg = _make_package(fid, name, desc, version, h, now, fields)
+        try:
+            keep_auto = bool(int(row["auto_sync"])) if "auto_sync" in row.keys() else True
+        except Exception:
+            keep_auto = True
+        pkg = _make_package(fid, name, desc, version, h, now, fields, auto_sync=keep_auto)
         pkg_text = json.dumps(pkg, ensure_ascii=False)
         c.execute("UPDATE fill_forms SET name=?, version=?, hash=?, package_json=?, published=1, published_at=?, updated_at=? WHERE id=?",
                   (name, version, h, pkg_text, now, now, fid))
@@ -165,6 +169,7 @@ def list_forms_admin():
     with db.connect() as c:
         rows = c.execute(
             "SELECT f.id, f.template_id, f.name, f.version, f.hash, f.published, f.published_at, f.updated_at, "
+            "f.assign_all, f.member_ids, f.quota_per_member, f.auto_sync, "
             "t.name AS template_name FROM fill_forms f LEFT JOIN templates t ON t.id=f.template_id "
             "ORDER BY f.updated_at DESC").fetchall()
     return [dict(r) for r in rows]
@@ -183,18 +188,47 @@ def export_package(template_id):
     return pkg
 
 
-def check_forms(have, client_units_hash):
-    """队员端同步检查：返回高于本地版本的表单、已撤回表单 id、单位库（变更时）及当前 units_hash。"""
+def _member_can_fill(row, member_id):
+    """表单是否下发给该队员：assign_all=1 时全员；否则仅 member_ids 中的队员。"""
+    try:
+        if int(row["assign_all"] if row["assign_all"] is not None else 1):
+            return True
+        ids = json.loads(row["member_ids"] or "[]")
+        return int(member_id) in [int(x) for x in ids]
+    except Exception:
+        return True
+
+
+def quota_used(member_id, form_id):
+    with db.connect() as c:
+        return int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE member_id=? AND form_id=? AND status='accepted'",
+                             (int(member_id), form_id)).fetchone()[0])
+
+
+def check_forms(have, client_units_hash, member=None):
+    """队员端同步检查：按指定队员过滤表单；返回高于本地版本的表单、不可填表单 id、当前有效表单 id、
+    每人配额用量（quotas）、单位库（变更时）及 units_hash。"""
     if not isinstance(have, dict):
         have = {}
-    forms, withdrawn = [], []
+    member_id = int(member["id"]) if member else 0
+    forms, withdrawn, active, quotas = [], [], [], {}
     with db.connect() as c:
-        rows = c.execute("SELECT id, version, published, package_json FROM fill_forms").fetchall()
+        rows = c.execute("SELECT id, version, published, package_json, assign_all, member_ids, quota_per_member, auto_sync FROM fill_forms").fetchall()
+        used_map = {}
+        if member_id:
+            for ur in c.execute("SELECT form_id, COUNT(*) AS n FROM fill_submissions WHERE member_id=? AND status='accepted' GROUP BY form_id", (member_id,)).fetchall():
+                used_map[ur["form_id"]] = int(ur["n"])
     for r in rows:
         fid = r["id"]
-        if int(r["published"]) == 0:
+        published = int(r["published"]) == 1
+        assigned = _member_can_fill(r, member_id) if member_id else True
+        if (not published) or (not assigned):
             withdrawn.append(fid)
             continue
+        active.append(fid)
+        qlim = int(r["quota_per_member"] or 0)
+        if qlim > 0 and member_id:
+            quotas[fid] = {"limit": qlim, "used": int(used_map.get(fid, 0))}
         try:
             cv = int(have.get(fid, 0) or 0)
         except Exception:
@@ -204,9 +238,58 @@ def check_forms(have, client_units_hash):
                 form = json.loads(r["package_json"])["form"]
             except Exception:
                 continue
+            form["auto_sync"] = bool(int(r["auto_sync"] or 0)) if "auto_sync" in r.keys() else True
+            form["quota_limit"] = qlim
             forms.append(form)
     units, uh = _units_if_changed(client_units_hash)
-    return {"ok": True, "forms": forms, "withdrawn": withdrawn, "units": units, "units_hash": uh}
+    return {"ok": True, "forms": forms, "withdrawn": withdrawn, "active": active, "quotas": quotas,
+            "units": units, "units_hash": uh}
+
+
+def update_form_settings(template_id, assign_all=True, member_ids=None, quota_per_member=0, auto_sync=True):
+    """保存单个表单的填报设置：适用队员（全部 / 指定）、每人限填份数（0=不限）、是否自动同步。
+    自动同步开关变化时自动把表单版本 +1（重新下发快照），其他设置即时生效。"""
+    try:
+        q = max(0, min(9999, int(quota_per_member or 0)))
+    except Exception:
+        q = 0
+    ids = []
+    for x in (member_ids or []):
+        try:
+            v = int(x)
+            if v not in ids:
+                ids.append(v)
+        except Exception:
+            pass
+    now = iso_now()
+    with db.connect() as c:
+        row = c.execute("SELECT * FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
+        if row is None:
+            raise ValueError("请先发布表单，再设置填报范围 / 配额 / 自动同步")
+        try:
+            old_auto = bool(int(row["auto_sync"])) if "auto_sync" in row.keys() else True
+        except Exception:
+            old_auto = True
+        new_auto = bool(auto_sync)
+        c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, updated_at=? WHERE id=?",
+                  (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0, now, row["id"]))
+        ver = int(row["version"])
+        if old_auto != new_auto:
+            pkg = json.loads(row["package_json"])
+            form = pkg.get("form") or {}
+            ver += 1
+            form["version"] = ver
+            form["auto_sync"] = new_auto
+            form["published_at"] = now
+            pkg["form"] = form
+            pkg["exported_at"] = now
+            pkg_text = json.dumps(pkg, ensure_ascii=False)
+            c.execute("UPDATE fill_forms SET version=?, package_json=?, published_at=?, updated_at=? WHERE id=?",
+                      (ver, pkg_text, now, now, row["id"]))
+            c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
+                      (row["id"], ver, row["hash"], pkg_text, now))
+            return {"ok": True, "version_bumped": True, "version": ver}
+    return {"ok": True, "version_bumped": False, "version": ver}
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +845,21 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     form = json.loads(vrow["package_json"]).get("form") or {}
     fields = form.get("fields") or []
     form_name = frow["name"] or form.get("name") or ""
+
+    # 2.5) 每人限填份数（配额）：只统计 accepted 的提交（退回 / 拒收不占名额）
+    try:
+        _quota = int(frow["quota_per_member"] or 0) if "quota_per_member" in frow.keys() else 0
+    except Exception:
+        _quota = 0
+    if _quota > 0:
+        with db.connect() as c:
+            _used = int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE member_id=? AND form_id=? AND status='accepted' AND record_uid<>?",
+                                  (member.get("id"), form_id, record_uid)).fetchone()[0])
+        if _used >= _quota:
+            _qmsg = "该表单每人最多填报 %d 份，你已提交 %d 份" % (_quota, _used)
+            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
+                           ph, platform, app_version, device_name, "QUOTA_EXCEEDED", _qmsg)
+            return {"record_uid": record_uid, "status": "rejected", "code": "QUOTA_EXCEEDED", "message": _qmsg}
 
     # 3) 附件落库 + 按快照字段清洗校验
     new_data = dict(data)

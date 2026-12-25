@@ -128,6 +128,33 @@
     if (typeof res.units_hash === 'string') {
       await store.kvSet('units_hash', res.units_hash);
     }
+    /* 当前有效（已发布且指定给本队员）的表单：若之前被标记撤回，恢复可填 */
+    var actives = Array.isArray(res.active) ? res.active : [];
+    for (var ai = 0; ai < actives.length; ai++) {
+      var af = formsById[actives[ai]];
+      if (af && af.withdrawn) {
+        af.withdrawn = false;
+        af.updated_at = now;
+        await store.put('forms', af);
+      }
+    }
+    /* 每人配额用量（服务端权威统计） */
+    var quotas = (res && res.quotas) ? res.quotas : null;
+    if (quotas) {
+      var qids = Object.keys(quotas);
+      for (var qi = 0; qi < qids.length; qi++) {
+        var qf = formsById[qids[qi]];
+        if (!qf) continue;
+        var qinfo = quotas[qids[qi]] || {};
+        var nl = Math.floor(Number(qinfo.limit) || 0);
+        var nu = Math.floor(Number(qinfo.used) || 0);
+        if (Number(qf.quota_limit) !== nl || Number(qf.quota_used) !== nu) {
+          qf.quota_limit = nl;
+          qf.quota_used = nu;
+          try { await store.put('forms', qf); } catch (eQ) { /* 忽略 */ }
+        }
+      }
+    }
     /* 服务端返回的队员姓名变了就更新身份 */
     if (res.member && res.member.id !== null && res.member.id !== undefined) {
       var changed = store.updateIdentityMember(ident.key, { id: res.member.id, name: res.member.name == null ? '' : String(res.member.name) });
@@ -191,7 +218,15 @@
   async function uploadOutbox(ident, baseUrl, token, summary, manual, formsById, reached) {
     var tokenNow = token;
     var list = await store.getAll('outbox');
-    list = list.filter(function (r) { return r && (r.status === 'pending' || r.status === 'rejected' || r.status === 'returned'); });
+    list = list.filter(function (r) {
+      if (!r) return false;
+      if (r.status !== 'pending' && r.status !== 'rejected' && r.status !== 'returned') return false;
+      if (!manual) {
+        var ff = formsById ? formsById[r.form_id] : null;
+        if (ff && ff.auto_sync === false) return false; /* 单表单关闭自动同步：等待手动同步或主程序拉取 */
+      }
+      return true;
+    });
     list.sort(function (a, b) {
       var x = String(a.created_at || ''), y = String(b.created_at || '');
       if (x < y) return -1;

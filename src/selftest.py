@@ -2167,6 +2167,39 @@ def run_selftest(outfile, app_cls=None):
             _fs.set_fill_sync_enabled(True)
             result["checks"].append("fill_sync_gate")
 
+            # 指定队员 / 配额 / 单表单自动同步
+            _fjson2 = dict(_fauth2, **{"Content-Type": "application/json"})
+            _fpub_r = _fs.publish_form(_f_tpl_id)
+            assert _fpub_r["changed"] and _fpub_r["version"] == 3, "fill republish after withdraw: %s" % _fpub_r
+            _fset = _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=0, auto_sync=False)
+            assert _fset.get("version_bumped") and _fset.get("version") == 4, "fill settings auto_sync bump: %s" % _fset
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {}, "units_hash": _fuh}).encode("utf-8"), _fjson2)
+            _fchk4 = _json.loads(_fbd)
+            _fnewform = next((x for x in _fchk4["forms"] if x["id"] == _fpub["form_id"]), None)
+            assert _fpub["form_id"] in _fchk4["active"] and _fnewform and _fnewform.get("auto_sync") is False, "fill auto_sync false delivered"
+            assert int((_fchk4["quotas"].get(_fpub["form_id"]) or {}).get("limit") or 0) == 0, "fill quotas no limit"
+            _fother = _fs.check_forms({}, _fuh, member={"id": 999999, "name": "其他"})
+            assert _fpub["form_id"] in _fother["withdrawn"] and not any(x["id"] == _fpub["form_id"] for x in _fother["forms"]), "fill assign filter"
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=1, auto_sync=False)
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/forms/check", _json.dumps({"forms": {_fpub["form_id"]: 4}, "units_hash": _fuh}).encode("utf-8"), _fjson2)
+            _fchk5 = _json.loads(_fbd)
+            _fqinfo = _fchk5["quotas"].get(_fpub["form_id"]) or {}
+            assert _fqinfo.get("limit") == 1 and int(_fqinfo.get("used") or 0) >= 1, "fill quota info"
+            _fqdata = dict(_frec["data"], f_fnew="补充")
+            _frec_q = {"record_uid": str(_fuuid.uuid4()), "form_id": _fpub["form_id"], "form_version": 4,
+                       "filled_at": "2026-12-25T10:30:00+08:00", "data": _fqdata}
+            _fb9, _fc9 = _f_multipart(dict(_fpayload, records=[_frec_q]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb9, dict(_fauth2, **{"Content-Type": _fc9}))
+            _frq = _json.loads(_fbd)["results"][0]
+            assert _frq["status"] == "rejected" and _frq["code"] == "QUOTA_EXCEEDED", "fill quota exceeded: %s" % _fbd[:180]
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False)
+            _fb9, _fc9 = _f_multipart(dict(_fpayload, records=[_frec_q]), {_fatt_uid: ("自检照片.jpg", _fjpg, "image/jpeg")})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb9, dict(_fauth2, **{"Content-Type": _fc9}))
+            _frq2 = _json.loads(_fbd)["results"][0]
+            assert _frq2["status"] == "accepted", "fill quota raised resubmit: %s" % _fbd[:180]
+            created_ids.append(_frq2["record_id"])
+            result["checks"].append("fill_assign_quota_autosync")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
