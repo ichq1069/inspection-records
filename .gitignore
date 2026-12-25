@@ -15,6 +15,7 @@ _py38/
 # Python 缓存
 __pycache__/
 *.py[cod]
+src/segno-*.dist-info/
 
 # 自检与日志输出
 selftest*.json
