@@ -1,0 +1,57 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.8.10 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.8.10'
+          architecture: 'x64'
+          cache: 'pip'
+          cache-dependency-path: src/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r src/requirements.txt
+
+      - name: Syntax check
+        run: python -m compileall -q src
+
+      - name: Selftest
+        run: python src/main.py --selftest selftest_ci.json
+
+      - name: Check selftest result
+        if: always()
+        shell: pwsh
+        run: |
+          if (-not (Test-Path selftest_ci.json)) { Write-Error 'selftest_ci.json not found'; exit 1 }
+          Get-Content selftest_ci.json -Raw
+          if (-not (Select-String -Path selftest_ci.json -Pattern '"ok": true' -Quiet)) { Write-Error 'selftest failed'; exit 1 }
+
+      - name: Build EXE
+        run: python src/build.py
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspection-records-exe-${{ github.run_number }}
+          path: 检查记录管理.exe
+          if-no-files-found: error
+          retention-days: 30

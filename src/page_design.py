@@ -1,0 +1,1204 @@
+# -*- coding: utf-8 -*-
+"""表单设计页：模板切换、字段列表、属性面板、保存。"""
+import copy
+import json
+import os
+import tkinter as tk
+
+import db
+import json_template
+import ops
+import quick_access
+import tkutil as T
+
+import field_types
+
+TYPE_VALUES = list(field_types.FIELD_TYPES)
+CHOICE = tuple(field_types.CHOICE_TYPES)
+LAST_TID = {"id": 0}
+
+
+def _clean_options(raw):
+    out = []
+    for o in raw or []:
+        s = str(o).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+class NewTemplateDialog:
+    def __init__(self, app, on_created=None):
+        self.app = app
+        self.on_created = on_created
+        self.created = None
+        win = T.make_dialog(app.root, "新建表单模板", 500, 400)
+        win.minsize(440, 340)
+        self.win = win
+        bg = T.COLORS["bg"]
+        body = tk.Frame(win, bg=bg)
+        body.pack(fill="both", expand=True, padx=22, pady=(16, 8))
+        tk.Label(body, text="模板名称  *", bg=bg, fg=T.COLORS["ink2"], font=T.f(9, True)).pack(anchor="w")
+        self.name_var = tk.StringVar()
+        self.name_entry = T.entry(body, textvariable=self.name_var)
+        self.name_entry.pack(fill="x", ipady=5, pady=(4, 12))
+        tk.Label(body, text="模板说明", bg=bg, fg=T.COLORS["ink2"], font=T.f(9, True)).pack(anchor="w")
+        self.desc_var = tk.StringVar()
+        T.entry(body, textvariable=self.desc_var).pack(fill="x", ipady=5, pady=(4, 12))
+        tk.Label(body, text="初始字段", bg=bg, fg=T.COLORS["ink2"], font=T.f(9, True)).pack(anchor="w")
+        self.preset_var = tk.StringVar(value="blank")
+        rb1 = tk.Radiobutton(body, text="空白模板", value="blank", variable=self.preset_var, bg=bg, activebackground=bg,
+                             selectcolor="#ffffff", font=T.f(10), anchor="w", highlightthickness=0, bd=0, cursor="hand2")
+        rb1.pack(anchor="w", pady=(6, 0))
+        tk.Label(body, text="从零开始添加字段", bg=bg, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", padx=(24, 0))
+        rb2 = tk.Radiobutton(body, text="使用「通用检查记录」默认字段", value="default", variable=self.preset_var, bg=bg,
+                             activebackground=bg, selectcolor="#ffffff", font=T.f(10), anchor="w", highlightthickness=0,
+                             bd=0, cursor="hand2")
+        rb2.pack(anchor="w", pady=(8, 0))
+        tk.Label(body, text="包含检查日期、检查地点/单位、检查人、检查类别、检查内容、检查结果等 13 个字段，可继续修改",
+                 bg=bg, fg=T.COLORS["ink3"], font=T.f(8), justify="left", wraplength=420).pack(anchor="w", padx=(24, 0))
+        foot = tk.Frame(win, bg=T.COLORS["panel"])
+        fsep = tk.Frame(win, bg=T.COLORS["line"], height=1)
+        fp = tk.Frame(foot, bg=T.COLORS["panel"])
+        fp.pack(fill="x", padx=22, pady=12)
+        T.button(fp, "从 JSON 转换创建…", self.from_json, kind="ghost").pack(side="left")
+        T.button(fp, "创建模板", self.create, kind="primary").pack(side="right")
+        T.button(fp, "取消", self.close).pack(side="right", padx=(0, 8))
+        foot.pack(side="bottom", fill="x")
+        fsep.pack(side="bottom", fill="x")
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Return>", lambda e: self.create())
+        win.bind("<Escape>", lambda e: self.close())
+        try:
+            win.grab_set()
+            win.focus_set()
+        except Exception:
+            pass
+        win.after(50, lambda: self.name_entry.focus_set())
+        app.last_dialog = self
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+    def from_json(self):
+        """关闭新建模板对话框，打开 JSON 转 Excel 表单模板窗口。"""
+        self.close()
+        self.json_dialog = json_template.JsonToExcelTemplateDialog(self.app, on_created=self.on_created)
+        return self.json_dialog
+
+    def create(self):
+        name = self.name_var.get().strip()
+        if not name:
+            T.show_warning(self.win, "提示", "请填写模板名称")
+            return None
+        fields = db.default_fields() if self.preset_var.get() == "default" else []
+        try:
+            tpl = db.create_template(name, self.desc_var.get().strip(), fields)
+        except ValueError as e:
+            T.show_warning(self.win, "无法创建", str(e))
+            return None
+        self.created = tpl
+        self.close()
+        T.toast(self.app.root, "模板已创建", "success")
+        if self.on_created:
+            self.on_created(tpl)
+        return tpl
+
+
+class ExportTemplatePackageDialog:
+    """导出模板包：选择是否连同记录一起打包。"""
+
+    def __init__(self, app, tpl, on_done=None):
+        self.app = app
+        self.tpl = tpl
+        self.on_done = on_done
+        self.path = None
+        self.closed = False
+        win = T.make_dialog(app.root, "导出模板包", 520, 370)
+        win.minsize(460, 300)
+        self.win = win
+        bg = T.COLORS["bg"]
+        body = tk.Frame(win, bg=bg)
+        body.pack(fill="both", expand=True, padx=22, pady=(16, 8))
+        tk.Label(body, text="导出模板包", bg=bg, fg=T.COLORS["ink"], font=T.f(12, True), anchor="w").pack(fill="x")
+        nf = len(tpl.get("fields") or [])
+        rc = tpl.get("record_count", 0)
+        tk.Label(body, text="模板「%s」：%d 个字段、%d 条记录。模板包为 .json 文件，可在其他电脑的「表单设计 → 导入模板包」中导入。" % (tpl["name"], nf, rc),
+                 bg=bg, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=450).pack(fill="x", pady=(6, 10))
+        tk.Label(body, text="导出内容", bg=bg, fg=T.COLORS["ink2"], font=T.f(9, True), anchor="w").pack(fill="x")
+        self.inc_var = tk.StringVar(value="fields")
+        panel = T.COLORS["panel"]
+        box = tk.Frame(body, bg=panel, highlightbackground=T.COLORS["line"], highlightthickness=1)
+        box.pack(fill="x", pady=(6, 0))
+        tk.Radiobutton(box, text="仅模板结构（字段、选项与默认值）", value="fields", variable=self.inc_var, bg=panel, activebackground=panel,
+                       selectcolor="#ffffff", font=T.f(10), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=12, pady=(9, 6))
+        tk.Radiobutton(box, text="模板结构 + 模板下的全部记录（%d 条）" % rc, value="records", variable=self.inc_var, bg=panel, activebackground=panel,
+                       selectcolor="#ffffff", font=T.f(10), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=12, pady=(0, 9))
+        foot = tk.Frame(win, bg=panel)
+        fsep = tk.Frame(win, bg=T.COLORS["line"], height=1)
+        fp = tk.Frame(foot, bg=panel)
+        fp.pack(fill="x", padx=22, pady=12)
+        self.btn_ok = T.button(fp, "导出模板包…", self.do_export, kind="primary")
+        self.btn_ok.pack(side="right")
+        T.button(fp, "取消", self.close).pack(side="right", padx=(0, 8))
+        foot.pack(side="bottom", fill="x")
+        fsep.pack(side="bottom", fill="x")
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        win.bind("<Escape>", lambda e: self.close())
+        if not T.SILENT:
+            try:
+                win.grab_set()
+                win.focus_set()
+            except Exception:
+                pass
+        app.last_dialog = self
+
+    def do_export(self, path=None):
+        payload = db.export_template_package(self.tpl["id"], include_records=(self.inc_var.get() == "records"))
+        data = json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+        if path is None:
+            fname = "%s_模板包_%s.json" % (ops.safe_name(self.tpl["name"]), ops._ts())
+            path = T.ask_save_path(self.app.root, "导出模板包", fname, "json")
+        if not path:
+            return None
+        try:
+            ops.write_bytes(path, data)
+        except Exception as e:
+            T.show_error(self.win, "保存失败", "无法写入文件：\n%s\n%s" % (path, e))
+            return None
+        self.path = path
+        self.close()
+        T.toast(self.app.root, "已导出模板包：%s" % os.path.basename(path), "success")
+        if self.on_done:
+            self.on_done(path)
+        return path
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        try:
+            self.win.destroy()
+        except Exception:
+            pass
+
+
+class DesignPage:
+    def __init__(self, app, template_id=None):
+        self.app = app
+        self.host = app.page_host
+        app.refresh_templates()
+        self.templates = app.templates
+        self.draft = None
+        self.dirty = False
+        self.selected_id = None
+        self._loading = False
+        self._tree_busy = False
+        self.tree = None
+        self.form = {}
+        self._build(template_id)
+
+    # ------------------------------------------------------------------ build
+    def _build(self, template_id):
+        bg = T.COLORS["bg"]
+        ink = T.COLORS["ink"]
+        self.frame = tk.Frame(self.host, bg=bg)
+        self.frame.pack(fill="both", expand=True)
+        hdr = tk.Frame(self.frame, bg=bg)
+        hdr.pack(fill="x", pady=(0, 14))
+        left = tk.Frame(hdr, bg=bg)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text="表单设计", bg=bg, fg=ink, font=T.f(18, True)).pack(anchor="w")
+        tk.Label(left, text="自定义字段、选项与默认值，保存后立即生效", bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
+        act = tk.Frame(hdr, bg=bg)
+        act.pack(side="right", anchor="n")
+        T.button(act, "新建模板", self.on_new_template, small=True).pack(side="left")
+        T.button(act, "复制模板", self.on_duplicate_template, small=True).pack(side="left", padx=(5, 0))
+        T.button(act, "导入模板包", self.on_import_template_package, small=True).pack(side="left", padx=(5, 0))
+        T.button(act, "导出模板包", self.on_export_template_package, small=True).pack(side="left", padx=(5, 0))
+        T.button(act, "删除模板", self.on_delete_template, kind="danger_ghost", small=True).pack(side="left", padx=(5, 0))
+        self.btn_save = T.button(act, "保存模板", self.save_template, kind="primary")
+        self.btn_save.pack(side="left", padx=(6, 0))
+        T.set_enabled(self.btn_save, False)
+
+        if not self.templates:
+            LAST_TID["id"] = 0
+            c = T.card(self.frame)
+            c.pack(fill="x")
+            box = tk.Frame(c, bg=T.COLORS["panel"])
+            box.pack(pady=34)
+            tk.Label(box, text="还没有表单模板", bg=T.COLORS["panel"], fg=T.COLORS["ink2"], font=T.f(11, True)).pack()
+            tk.Label(box, text="创建第一个表单模板，可以从空白开始，也可以直接使用内置的「通用检查记录」模板字段。",
+                     bg=T.COLORS["panel"], fg=T.COLORS["ink3"], font=T.f(9)).pack(pady=(4, 12))
+            T.button(box, "＋ 新建模板", self.on_new_template, kind="primary").pack()
+            return
+
+        via = None
+        if template_id:
+            via = next((t for t in self.templates if t["id"] == template_id), None)
+        if via is None:
+            via = next((t for t in self.templates if t["id"] == LAST_TID["id"]), None) or self.templates[0]
+        self._load_template(via["id"])
+        self._build_workspace()
+        self._render_all()
+        self.app.set_guard(self._guard)
+
+    def _load_template(self, tid):
+        t = next((x for x in self.templates if x["id"] == tid), self.templates[0])
+        self.draft = {"id": t["id"], "name": t["name"], "description": t.get("description") or "",
+                      "fields": copy.deepcopy(t.get("fields") or [])}
+        self.selected_id = None
+        self.dirty = False
+        LAST_TID["id"] = t["id"]
+
+    def _build_workspace(self):
+        bg = T.COLORS["bg"]
+        panel = T.COLORS["panel"]
+        # 基础信息卡
+        basic = T.card(self.frame)
+        basic.pack(fill="x", pady=(0, 12))
+        bi = tk.Frame(basic, bg=panel)
+        bi.pack(fill="x", padx=16, pady=11)
+        bi.columnconfigure(0, weight=0)
+        bi.columnconfigure(1, weight=1)
+        bi.columnconfigure(2, weight=1)
+        tk.Label(bi, text="当前模板", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.switch_var = tk.StringVar(value=self.draft["name"])
+        self.switch_combo = T.combo(bi, values=[t["name"] for t in self.templates], width=18, textvariable=self.switch_var)
+        self.switch_combo.grid(row=1, column=0, sticky="w", padx=(0, 10))
+        self.switch_combo.bind("<<ComboboxSelected>>", self._on_switch)
+        tk.Label(bi, text="模板名称  *", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).grid(row=0, column=1, sticky="w")
+        self.name_var = tk.StringVar()
+        self.name_entry = T.entry(bi, textvariable=self.name_var)
+        self.name_entry.grid(row=1, column=1, sticky="ew", padx=(0, 10), ipady=4)
+        tk.Label(bi, text="模板说明", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).grid(row=0, column=2, sticky="w")
+        self.desc_var = tk.StringVar()
+        T.entry(bi, textvariable=self.desc_var).grid(row=1, column=2, sticky="ew", ipady=4)
+        self.name_var.trace_add("write", self._on_basic_change)
+        self.desc_var.trace_add("write", self._on_basic_change)
+
+        # 主体：左字段列表 + 右属性面板
+        self.main = tk.Frame(self.frame, bg=bg)
+        self.main.pack(fill="both", expand=True)
+        self.main.columnconfigure(0, weight=1)
+        self.main.columnconfigure(1, weight=0, minsize=346)
+        self.main.rowconfigure(0, weight=1)
+        left = T.card(self.main)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        right = T.card(self.main)
+        right.grid(row=0, column=1, sticky="nsew")
+
+        # 左：字段列表
+        lhead = tk.Frame(left, bg=panel)
+        lhead.pack(fill="x", padx=14, pady=(10, 8))
+        self.count_label = tk.Label(lhead, text="字段列表", bg=panel, fg=T.COLORS["ink"], font=T.f(10, True))
+        self.count_label.pack(side="left")
+        T.button(lhead, "＋ 添加字段", self.on_add_field, kind="primary", small=True).pack(side="right")
+        self.btn_quick = T.button(lhead, "快速录入设置", self.on_quick_access, kind="ghost", small=True)
+        self.btn_quick.pack(side="right", padx=(0, 6))
+        self.btn_json = T.button(lhead, "JSON→Excel", self.on_json_template, kind="ghost", small=True)
+        self.btn_json.pack(side="right", padx=(0, 6))
+        self.tree_frame, self.tree = T.make_tree(left, ("label", "type", "flags"), ("字段名称", "类型", "标记"),
+                                                 widths=(160, 96, 120), height=12, selectmode="browse")
+        self.tree_frame.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        ops_row = tk.Frame(left, bg=panel)
+        ops_row.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_up = T.button(ops_row, "↑ 上移", lambda: self.move_field(-1), small=True)
+        self.btn_up.pack(side="left")
+        self.btn_down = T.button(ops_row, "↓ 下移", lambda: self.move_field(1), small=True)
+        self.btn_down.pack(side="left", padx=(6, 0))
+        T.button(ops_row, "复制字段", self.on_duplicate_field, small=True).pack(side="left", padx=(6, 0))
+        T.button(ops_row, "删除字段", self.on_delete_field, kind="danger_ghost", small=True).pack(side="right")
+
+        # 右：属性面板
+        rhead = tk.Frame(right, bg=panel)
+        rhead.pack(fill="x", padx=14, pady=(10, 8))
+        tk.Label(rhead, text="字段属性", bg=panel, fg=T.COLORS["ink"], font=T.f(10, True)).pack(side="left")
+        self.insp_type_label = tk.Label(rhead, text="", bg=T.COLORS["panel"], fg=T.COLORS["ink3"], font=T.f(8))
+        self.insp_type_label.pack(side="right")
+        tk.Frame(right, bg=T.COLORS["line2"], height=1).pack(fill="x")
+        self.insp_scroll = T.Scrollable(right, bg=panel)
+        self.insp_scroll.pack(fill="both", expand=True)
+        self.insp = tk.Frame(self.insp_scroll.inner, bg=panel)
+        self.insp.pack(fill="both", expand=True, padx=14, pady=12)
+
+    def _render_all(self):
+        self._loading = True
+        self.name_var.set(self.draft["name"])
+        self.desc_var.set(self.draft["description"])
+        self.switch_var.set(self.draft["name"])
+        self.switch_combo["values"] = [t["name"] for t in self.templates]
+        self._loading = False
+        if self.selected_id not in [f["id"] for f in self.draft["fields"]]:
+            self.selected_id = self.draft["fields"][0]["id"] if self.draft["fields"] else None
+        self._refresh_tree_all()
+        self._render_inspector()
+        T.set_enabled(self.btn_save, self.dirty)
+
+    # ------------------------------------------------------------------ guard / dirty
+    def _guard(self):
+        if not self.dirty:
+            return True
+        return T.ask_confirm(self.app.root, "放弃未保存的修改？",
+                             "当前模板有尚未保存的修改（字段或名称变更），离开后这些修改会丢失。", danger=True)
+
+    def _mark_dirty(self):
+        if not self.dirty:
+            self.dirty = True
+            T.set_enabled(self.btn_save, True)
+
+    def _current(self):
+        if not self.draft or not self.selected_id:
+            return None
+        return next((f for f in self.draft["fields"] if f["id"] == self.selected_id), None)
+
+    # ------------------------------------------------------------------ 基础信息
+    def _on_basic_change(self, *args):
+        if self._loading or self.draft is None:
+            return
+        self.draft["name"] = self.name_var.get()
+        self.draft["description"] = self.desc_var.get()
+        self._mark_dirty()
+        self.switch_var.set(self.draft["name"])
+
+    def _on_switch(self, e=None):
+        name = self.switch_var.get()
+        tpl = next((t for t in self.templates if t["name"] == name), None)
+        if not tpl:
+            return
+        if self.draft and tpl["id"] == self.draft["id"]:
+            self.switch_var.set(self.draft["name"])
+            return
+        if not self._guard():
+            self.switch_var.set(self.draft["name"])
+            return
+        self.dirty = False
+        self.app.show_page("design", template_id=tpl["id"], _force=True)
+
+    # ------------------------------------------------------------------ 字段列表
+    def _row_values(self, f):
+        flags = []
+        if f.get("required"):
+            flags.append("必填")
+        if f.get("show_in_list"):
+            flags.append("列表")
+        if f.get("type") in ("select", "multiselect") and f.get("source") == "units":
+            flags.append("单位库")
+        if f.get("type") == "date" and f.get("remind"):
+            flags.append("到期提醒")
+        return (f.get("label") or "未命名字段", T.type_label(f.get("type")), " / ".join(flags) if flags else "—")
+
+    def _refresh_tree_all(self):
+        if self.tree is None:
+            return
+        self._tree_busy = True
+        try:
+            self.tree.delete(*self.tree.get_children())
+            for f in self.draft["fields"]:
+                self.tree.insert("", "end", iid=f["id"], values=self._row_values(f))
+            self.count_label.configure(text="字段列表（%d）" % len(self.draft["fields"]))
+            if self.selected_id and self.tree.exists(self.selected_id):
+                self.tree.selection_set(self.selected_id)
+                self.tree.focus(self.selected_id)
+        finally:
+            self._tree_busy = False
+
+    def _refresh_tree_row(self, f):
+        if self.tree is not None and self.tree.exists(f["id"]):
+            self.tree.item(f["id"], values=self._row_values(f))
+
+    def _on_tree_select(self, e=None):
+        if self._tree_busy or self.tree is None:
+            return
+        sel = self.tree.selection()
+        fid = sel[0] if sel else None
+        if fid != self.selected_id:
+            self.selected_id = fid
+            self._render_inspector()
+
+    def select_field(self, fid):
+        self.selected_id = fid
+        if self.tree is not None and self.tree.exists(fid):
+            self._tree_busy = True
+            self.tree.selection_set(fid)
+            self.tree.focus(fid)
+            self._tree_busy = False
+        self._render_inspector()
+
+    def _unique_label(self, base):
+        base = str(base)[:36]
+        labels = set(f.get("label") for f in self.draft["fields"])
+        if base not in labels:
+            return base
+        i = 2
+        while True:
+            cand = ("%s %d" % (base, i))[:40]
+            if cand not in labels:
+                return cand
+            i += 1
+
+    def on_add_field(self):
+        if self.draft is None:
+            return None
+        f = {"id": T.gen_id(), "label": self._unique_label("新字段"), "type": "text", "required": False,
+             "options": [], "placeholder": "", "help": "", "default": "", "show_in_list": True,
+             "source": "options", "remind": False}
+        self.draft["fields"].append(f)
+        self.selected_id = f["id"]
+        self._mark_dirty()
+        self._refresh_tree_all()
+        self._render_inspector()
+        try:
+            self.tree.see(f["id"])
+            self.insp_scroll.canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+        try:
+            self.app.root.after(40, self._focus_name)
+        except Exception:
+            pass
+        return f
+
+    def _focus_name(self):
+        e = self.form.get("name_entry")
+        if e is not None and not getattr(self, "_destroyed", False):
+            try:
+                e.focus_set()
+                e.selection_range(0, "end")
+            except Exception:
+                pass
+
+    def on_duplicate_field(self):
+        f = self._current()
+        if f is None:
+            return None
+        idx = self.draft["fields"].index(f)
+        cp = copy.deepcopy(f)
+        cp["id"] = T.gen_id()
+        cp["label"] = self._unique_label(str(f.get("label") or "字段") + " 副本")
+        self.draft["fields"].insert(idx + 1, cp)
+        self.selected_id = cp["id"]
+        self._mark_dirty()
+        self._refresh_tree_all()
+        self._render_inspector()
+        try:
+            self.tree.see(cp["id"])
+        except Exception:
+            pass
+        return cp
+
+    def on_delete_field(self):
+        f = self._current()
+        if f is None:
+            return False
+        if not T.ask_confirm(self.app.root, "删除字段",
+                             "确定删除字段「%s」吗？\n保存模板后，已有记录中该字段的内容将不再显示，也不会出现在导出结果中。" % (f.get("label") or "未命名字段"),
+                             danger=True):
+            return False
+        idx = self.draft["fields"].index(f)
+        self.draft["fields"].pop(idx)
+        remaining = self.draft["fields"]
+        if remaining:
+            self.selected_id = remaining[min(idx, len(remaining) - 1)]["id"]
+        else:
+            self.selected_id = None
+        self._mark_dirty()
+        self._refresh_tree_all()
+        self._render_inspector()
+        return True
+
+    def move_field(self, delta):
+        f = self._current()
+        if f is None:
+            return False
+        idx = self.draft["fields"].index(f)
+        ni = idx + delta
+        if ni < 0 or ni >= len(self.draft["fields"]):
+            return False
+        fs = self.draft["fields"]
+        fs[idx], fs[ni] = fs[ni], fs[idx]
+        self._mark_dirty()
+        self._refresh_tree_all()
+        try:
+            self.tree.see(f["id"])
+        except Exception:
+            pass
+        return True
+
+    # ------------------------------------------------------------------ 属性面板
+    def _render_inspector(self):
+        for w in self.insp.winfo_children():
+            w.destroy()
+        self.form = {}
+        panel = T.COLORS["panel"]
+        f = self._current()
+        if f is None:
+            self.insp_type_label.configure(text="")
+            inner = tk.Frame(self.insp, bg=panel)
+            inner.pack(anchor="n", pady=34)
+            tk.Label(inner, text="点击左侧字段查看和修改属性\n或点击「添加字段」新增一个录入项", bg=panel, fg=T.COLORS["ink3"],
+                     font=T.f(9), justify="center").pack()
+            return
+        self.insp_type_label.configure(text=T.type_label(f["type"]))
+        self._loading = True
+
+        # 字段名称
+        tk.Label(self.insp, text="字段名称  *", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x")
+        nv = tk.StringVar(value=f.get("label") or "")
+        ne = T.entry(self.insp, textvariable=nv)
+        ne.pack(fill="x", ipady=4, pady=(4, 0))
+        self.form["name_var"] = nv
+        self.form["name_entry"] = ne
+        nv.trace_add("write", self._on_insp_name)
+
+        # 字段类型
+        tk.Label(self.insp, text="字段类型", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+        tv = tk.StringVar(value=T.type_label(f["type"]))
+        tc = T.combo(self.insp, values=[T.type_label(x) for x in TYPE_VALUES], textvariable=tv)
+        tc.pack(fill="x", pady=(4, 0))
+        tc.bind("<<ComboboxSelected>>", self._on_insp_type)
+        self.form["type_var"] = tv
+        self.form["type_combo"] = tc
+
+        # 开关
+        sw = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+        sw.pack(fill="x", pady=(12, 0))
+        rv = tk.BooleanVar(value=bool(f.get("required")))
+        sv = tk.BooleanVar(value=bool(f.get("show_in_list")))
+        self.form["req_var"] = rv
+        self.form["show_var"] = sv
+        tk.Checkbutton(sw, text="必填项", variable=rv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
+                       selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(7, 2))
+        tk.Checkbutton(sw, text="在记录列表中显示为一列", variable=sv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
+                       selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(2, 7))
+        rv.trace_add("write", lambda *a: self._on_insp_flag("required", rv))
+        sv.trace_add("write", lambda *a: self._on_insp_flag("show_in_list", sv))
+
+        # 选项来源（下拉单选 / 下拉多选可选「手动选项」或「引用单位库」）
+        if f["type"] in ("select", "multiselect"):
+            tk.Label(self.insp, text="选项来源", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            sf = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+            sf.pack(fill="x", pady=(4, 0))
+            src_var = tk.StringVar(value=("units" if f.get("source") == "units" else "options"))
+            self.form["source_var"] = src_var
+            tk.Radiobutton(sf, text="手动填写选项", value="options", variable=src_var, command=lambda: self._on_insp_source("options"),
+                           bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"], selectcolor="#ffffff", font=T.f(9), anchor="w",
+                           highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(6, 1))
+            tk.Radiobutton(sf, text="引用单位库（自动同步单位库）", value="units", variable=src_var, command=lambda: self._on_insp_source("units"),
+                           bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"], selectcolor="#ffffff", font=T.f(9), anchor="w",
+                           highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(1, 6))
+
+        # 选项设置
+        if f["type"] in CHOICE and not (f["type"] in ("select", "multiselect") and f.get("source") == "units"):
+            tk.Label(self.insp, text="选项设置  *（每行一个选项）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            ot = T.text_area(self.insp, height=4)
+            ot.insert("1.0", "\n".join(str(x) for x in (f.get("options") or [])))
+            ot.pack(fill="x", pady=(4, 0))
+            ot.bind("<KeyRelease>", lambda e: self._on_options_changed())
+            ot.bind("<FocusOut>", lambda e: self._on_options_changed())
+            self.form["opt_text"] = ot
+            tk.Label(self.insp, text="至少填写 1 个选项；保存时会自动去掉空选项和重复项。", bg=panel, fg=T.COLORS["ink4"],
+                     font=T.f(8), anchor="w", justify="left", wraplength=290).pack(fill="x", pady=(3, 0))
+        elif f["type"] in ("select", "multiselect") and f.get("source") == "units":
+            note = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+            note.pack(fill="x", pady=(10, 0))
+            try:
+                unit_count = len(db.list_unit_names())
+            except Exception:
+                unit_count = 0
+            tk.Label(note, text="选项来自「单位库」（当前 %d 个单位），新增或修改单位后自动生效，无需在此维护选项列表。" % unit_count,
+                     bg=T.COLORS["panel2"], fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", padx=10, pady=(7, 4))
+            T.button(note, "打开单位库维护", self._open_units, kind="ghost", small=True).pack(anchor="w", padx=6, pady=(0, 6))
+
+        # 默认值（动态区域）
+        self.form["default_wrap"] = tk.Frame(self.insp, bg=panel)
+        self.form["default_wrap"].pack(fill="x")
+        self._render_default_control(f)
+
+        # 单位信息子项处理方式
+        if f["type"] == "unit":
+            tk.Label(self.insp, text="子项设置（单位名称始终显示并保存）", bg=panel, fg=T.COLORS["ink3"],
+                     font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            _modes = db.unit_modes(f)
+            f["unit_modes"] = _modes
+            self.form["unit_mode_vars"] = {}
+            _labels = [lab for _code, lab in db.UNIT_MODE_LABELS]
+            for _key, _cn in (("address", "单位地址"), ("contact", "单位联系人"), ("phone", "单位联系电话")):
+                _row = tk.Frame(self.insp, bg=panel)
+                _row.pack(fill="x", pady=(7, 0))
+                tk.Label(_row, text=_cn, bg=panel, fg=T.COLORS["ink2"], font=T.f(8, True), anchor="w").pack(fill="x")
+                _mv = tk.StringVar(value=db.UNIT_MODE_LABEL_MAP.get(_modes.get(_key, "both"), _labels[0]))
+                _cb = T.combo(_row, values=_labels, textvariable=_mv)
+                _cb.pack(fill="x", pady=(3, 0))
+                _cb.bind("<<ComboboxSelected>>", lambda e, k=_key, v=_mv: self._on_unit_mode(k, v))
+                self.form["unit_mode_vars"][_key] = _mv
+            tk.Label(self.insp, text="入单位库不入记录表：录入时可填写并更新单位库，但记录列表 / 详情 / 导出只显示单位名称；仅显示：只在录入表单带出参考，不保存；都不入：不显示也不保存。",
+                     bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(5, 0))
+
+        # 到期提醒（仅日期字段）
+        if f["type"] == "date":
+            tk.Label(self.insp, text="到期提醒", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            rmind = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+            rmind.pack(fill="x", pady=(4, 0))
+            rmv = tk.BooleanVar(value=bool(f.get("remind")))
+            self.form["remind_var"] = rmv
+            tk.Checkbutton(rmind, text="作为到期提醒日期（临近到期时提醒）", variable=rmv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
+                           selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=7)
+            rmv.trace_add("write", lambda *a: self._on_insp_flag("remind", rmv))
+
+        # 输入提示
+        if f["type"] in ("text", "textarea", "number"):
+            tk.Label(self.insp, text="输入提示（placeholder）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            pv = tk.StringVar(value=f.get("placeholder") or "")
+            T.entry(self.insp, textvariable=pv).pack(fill="x", ipady=4, pady=(4, 0))
+            self.form["ph_var"] = pv
+            pv.trace_add("write", lambda *a: self._on_insp_attr("placeholder", pv))
+
+        # 填写说明
+        tk.Label(self.insp, text="填写说明", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+        hv = tk.StringVar(value=f.get("help") or "")
+        T.entry(self.insp, textvariable=hv).pack(fill="x", ipady=4, pady=(4, 0))
+        self.form["help_var"] = hv
+        hv.trace_add("write", lambda *a: self._on_insp_attr("help", hv))
+
+        # 删除按钮
+        T.button(self.insp, "删除该字段", self.on_delete_field, kind="danger_ghost", small=True).pack(anchor="w", pady=(16, 0))
+        self._loading = False
+        try:
+            self.insp_scroll.canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+
+    def _render_default_control(self, f=None):
+        f = f or self._current()
+        wrap = self.form.get("default_wrap")
+        if f is None or wrap is None:
+            return
+        for w in wrap.winfo_children():
+            w.destroy()
+        panel = T.COLORS["panel"]
+        t = f["type"]
+        was_loading = self._loading
+        self._loading = True
+        try:
+            if t in ("text", "textarea", "number"):
+                tk.Label(wrap, text="默认值", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                d = f.get("default")
+                d = "" if (d is None or isinstance(d, list) or d == "@today") else str(d)
+                dv = tk.StringVar(value=d)
+                T.entry(wrap, textvariable=dv).pack(fill="x", ipady=4, pady=(4, 0))
+                self.form["default_var"] = dv
+                dv.trace_add("write", lambda *a: self._on_insp_attr("default", dv))
+            elif t == "date":
+                tk.Label(wrap, text="默认值", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                bv = tk.BooleanVar(value=(f.get("default") == "@today"))
+                tk.Checkbutton(wrap, text="新增记录时默认填入当天日期", variable=bv, bg=panel, activebackground=panel,
+                               selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", pady=(4, 0))
+                self.form["default_today_var"] = bv
+                bv.trace_add("write", lambda *a: self._on_insp_default_today(bv))
+            elif t in ("select", "radio"):
+                tk.Label(wrap, text="默认值", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                if t == "select" and f.get("source") == "units":
+                    try:
+                        opts = list(db.list_unit_names())
+                    except Exception:
+                        opts = []
+                else:
+                    opts = _clean_options(f.get("options"))
+                cur = f.get("default") if isinstance(f.get("default"), str) else ""
+                if cur and cur not in opts:
+                    opts = opts + [cur]
+                disp = cur if cur in opts else "不设置"
+                dv = tk.StringVar(value=disp)
+                cb = T.combo(wrap, values=["不设置"] + opts, textvariable=dv)
+                cb.pack(fill="x", pady=(4, 0))
+                cb.bind("<<ComboboxSelected>>", self._on_insp_default_select)
+                self.form["default_var"] = dv
+                self.form["default_combo"] = cb
+            elif t == "checkbox":
+                tk.Label(wrap, text="默认选中", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                opts = _clean_options(f.get("options"))
+                cur = f.get("default") if isinstance(f.get("default"), list) else []
+                pairs = []
+                cf = tk.Frame(wrap, bg=panel)
+                cf.pack(fill="x", pady=(4, 0))
+                for i, o in enumerate(opts):
+                    bv = tk.BooleanVar(value=(o in cur))
+                    tk.Checkbutton(cf, text=o, variable=bv, bg=panel, activebackground=panel, selectcolor="#ffffff",
+                                   font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 12), pady=2)
+                    pairs.append((o, bv))
+                if not opts:
+                    tk.Label(cf, text="请先添加选项", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(anchor="w")
+                self.form["default_check_vars"] = pairs
+                for o, bv in pairs:
+                    bv.trace_add("write", lambda *a: self._on_insp_default_checks())
+            elif t in ("image", "file", "unit"):
+                tk.Label(wrap, text="录入方式", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                if t == "image":
+                    _note = "录入 / 编辑记录时可从电脑选择多张图片（手机端可拍照或从相册选择）；保存时自动压缩为最长边 1600px 的 JPEG 并生成缩略图，用于佐证照片。"
+                elif t == "unit":
+                    _note = "包含单位名称、单位地址、单位联系人、单位联系电话四项。录入时可从单位库选择单位名称，地址 / 联系人 / 电话自动带出并可修改；也可直接输入新单位，保存后自动收录到单位库。"
+                else:
+                    _note = "录入 / 编辑记录时可上传多个附件（PDF / Word / Excel / 压缩包等）；手机端同样支持上传与下载。"
+                tk.Label(wrap, text=_note, bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w",
+                         justify="left", wraplength=280).pack(fill="x", pady=(4, 0))
+            elif t == "multiselect":
+                tk.Label(wrap, text="默认选中", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                if f.get("source") == "units":
+                    try:
+                        opts = list(db.list_unit_names())
+                    except Exception:
+                        opts = []
+                else:
+                    opts = _clean_options(f.get("options"))
+                cur = f.get("default") if isinstance(f.get("default"), list) else []
+                ws = T.SearchableMultiSelect(wrap, opts, selected=[x for x in cur if x in opts], width=24,
+                                             on_change=self._on_insp_default_multi)
+                ws.pack(fill="x", pady=(4, 0))
+                self.form["default_multi"] = ws
+                if not opts:
+                    tk.Label(wrap, text="暂无可选项（可在单位库添加单位或切换为手动选项）", bg=panel, fg=T.COLORS["ink4"],
+                             font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
+        finally:
+            self._loading = was_loading
+
+    def _on_insp_name(self, *args):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        f["label"] = self.form["name_var"].get()
+        self._mark_dirty()
+        self._refresh_tree_row(f)
+
+    def _on_unit_mode(self, key, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        code = "both"
+        for c, lab in db.UNIT_MODE_LABELS:
+            if lab == var.get():
+                code = c
+                break
+        modes = db.unit_modes(f)
+        modes[key] = code
+        f["unit_modes"] = modes
+        self._mark_dirty()
+
+    def _on_insp_attr(self, key, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        f[key] = var.get()
+        self._mark_dirty()
+
+    def _on_insp_flag(self, key, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        f[key] = bool(var.get())
+        self._mark_dirty()
+        self._refresh_tree_row(f)
+
+    def _on_insp_default_today(self, var):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        f["default"] = "@today" if var.get() else ""
+        self._mark_dirty()
+
+    def _on_insp_default_select(self, e=None):
+        f = self._current()
+        if f is None:
+            return
+        v = self.form["default_var"].get()
+        f["default"] = "" if v == "不设置" else v
+        self._mark_dirty()
+
+    def _on_insp_default_checks(self):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        pairs = self.form.get("default_check_vars") or []
+        f["default"] = [o for o, bv in pairs if bv.get()]
+        self._mark_dirty()
+
+    def _on_insp_default_multi(self):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        w = self.form.get("default_multi")
+        if w is None:
+            return
+        f["default"] = list(w.get())
+        self._mark_dirty()
+
+    def _on_insp_source(self, src):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        f["source"] = "units" if src == "units" else "options"
+        if f.get("type") == "multiselect":
+            d = f.get("default")
+            if isinstance(d, list):
+                if f["source"] == "options":
+                    opts = _clean_options(f.get("options"))
+                    f["default"] = [x for x in d if x in opts]
+                else:
+                    f["default"] = [str(x).strip() for x in d if str(x).strip()]
+        else:
+            d = f.get("default")
+            if f["source"] == "options":
+                opts = _clean_options(f.get("options"))
+                f["default"] = d if isinstance(d, str) and d in opts else ""
+        self._mark_dirty()
+        self._render_inspector()
+
+    def _open_units(self):
+        if not self._guard():
+            return
+        self.dirty = False
+        self.app.show_page("units")
+
+    def _on_options_changed(self):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None:
+            return
+        ot = self.form.get("opt_text")
+        if ot is None:
+            return
+        raw = ot.get("1.0", "end-1c").splitlines()
+        f["options"] = [s.strip() for s in raw]
+        self._mark_dirty()
+        self._render_default_control(f)
+
+    def _on_insp_type(self, e=None):
+        f = self._current()
+        if f is None:
+            return
+        label = self.form["type_var"].get()
+        nt = next((k for k in TYPE_VALUES if T.type_label(k) == label), None)
+        if not nt or nt == f["type"]:
+            return
+        self._change_type(f, nt)
+        self._mark_dirty()
+        self._refresh_tree_row(f)
+        self._render_inspector()
+
+    def _change_type(self, f, nt):
+        f["type"] = nt
+        if nt in ("select", "multiselect"):
+            if not isinstance(f.get("options"), list):
+                f["options"] = []
+            if str(f.get("source") or "options") not in ("units", "options"):
+                f["source"] = "options"
+            if f.get("source") != "units" and not _clean_options(f.get("options")):
+                f["options"] = ["选项一", "选项二", "选项三"]
+        else:
+            f["source"] = "options"
+        opts = _clean_options(f.get("options"))
+        units_src = (f.get("source") == "units")
+        if nt in CHOICE:
+            d = f.get("default")
+            if nt in ("checkbox", "multiselect"):
+                if isinstance(d, str):
+                    dl = [d] if d else []
+                elif isinstance(d, list):
+                    dl = d
+                else:
+                    dl = []
+                if units_src and nt == "multiselect":
+                    f["default"] = [str(x).strip() for x in dl if str(x).strip()]
+                else:
+                    f["default"] = [x for x in dl if x in opts]
+            else:
+                if isinstance(d, list):
+                    d = next((x for x in d if x), "")
+                s = d if isinstance(d, str) else ""
+                if units_src and nt == "select":
+                    f["default"] = s
+                else:
+                    f["default"] = s if s in opts else ""
+        else:
+            f["options"] = []
+            d = f.get("default")
+            if nt == "date":
+                f["default"] = "@today" if d == "@today" else ""
+            elif nt == "number":
+                s = "" if isinstance(d, list) else str("" if d in (None, "@today") else d).strip()
+                ok = False
+                if s != "":
+                    try:
+                        float(s)
+                        ok = True
+                    except Exception:
+                        ok = False
+                f["default"] = s if ok else ""
+            elif nt in ("image", "file", "unit"):
+                f["default"] = ""
+            else:
+                if isinstance(d, list) or d is None or d == "@today":
+                    f["default"] = ""
+                else:
+                    f["default"] = str(d)
+        if nt == "unit":
+            f["unit_modes"] = db.unit_modes(f)
+        if nt != "date":
+            f["remind"] = False
+
+    # ------------------------------------------------------------------ JSON 转 Excel 模板
+    def on_json_template(self):
+        if self.draft is not None and self.dirty:
+            if not T.ask_confirm(self.app.root, "JSON 转 Excel 模板", "当前模板有未保存的修改，创建新模板后将离开当前页面。是否继续？"):
+                return None
+        self.json_dialog = json_template.JsonToExcelTemplateDialog(
+            self.app, on_created=lambda tpl: self._goto_template(tpl["id"]))
+        return self.json_dialog
+
+    # ------------------------------------------------------------------ 快速录入
+    def on_quick_access(self):
+        if self.draft is None:
+            return None
+        if self.dirty:
+            if not T.ask_confirm(self.app.root, "快速录入设置", "当前模板有未保存的修改，快速录入设置将针对上次保存的版本。是否继续？"):
+                return None
+        self.quick_dialog = quick_access.QuickAccessDialog(self.app, template_id=self.draft["id"])
+        return self.quick_dialog
+
+    # ------------------------------------------------------------------ 模板包
+    def on_export_template_package(self):
+        if self.draft is None:
+            return None
+        tpl = next((t for t in self.templates if t["id"] == self.draft["id"]), None)
+        if tpl is None:
+            T.show_warning(self.app.root, "提示", "请先保存模板后再导出模板包。")
+            return None
+        if self.dirty:
+            if not T.ask_confirm(self.app.root, "导出模板包", "当前模板有未保存的修改，导出的是上次保存的版本（不含未保存的修改）。是否继续？"):
+                return None
+        self.pkg_dialog = ExportTemplatePackageDialog(self.app, tpl)
+        return self.pkg_dialog
+
+    def on_import_template_package(self):
+        if self.draft is not None and not self._guard():
+            return None
+        path = T.ask_open_path(self.app.root, "选择模板包文件（.json）", ["json"])
+        if not path:
+            return None
+        return self.import_template_package(path)
+
+    def import_template_package(self, path):
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            payload = json.loads(raw.decode("utf-8-sig"))
+            stats = db.import_template_package(payload)
+        except ValueError as e:
+            T.show_error(self.app.root, "导入模板包失败", str(e))
+            return None
+        except Exception:
+            T.show_error(self.app.root, "无法读取模板包", "无法解析模板包文件，请确认是本程序导出的模板包 .json 文件。")
+            return None
+        self.dirty = False
+        self.app.refresh_templates()
+        self.templates = self.app.templates
+        msg = "已导入模板「%s」（%d 个字段" % (stats["template_name"], stats["field_count"])
+        if stats["records_imported"] or stats["records_skipped"]:
+            msg += "，%d 条记录" % stats["records_imported"]
+            if stats.get("attachments_imported"):
+                msg += "（含 %d 个图片/附件）" % stats["attachments_imported"]
+            if stats["records_skipped"]:
+                msg += "，跳过 %d 条无效记录" % stats["records_skipped"]
+        msg += "）。"
+        if stats["renamed"]:
+            msg += "\n已存在同名模板，导入的模板已自动重命名为「%s」。" % stats["template_name"]
+        T.toast(self.app.root, "已导入模板「%s」" % stats["template_name"], "success")
+        if stats["renamed"] or stats["records_skipped"]:
+            T.ask_ok(self.app.root, "导入模板包完成", msg)
+        self._goto_template(stats["template_id"])
+        return stats
+
+    # ------------------------------------------------------------------ 保存 / 模板操作
+    def save_template(self):
+        if self.draft is None:
+            return False
+        name = (self.draft.get("name") or "").strip()
+        if not name:
+            T.show_warning(self.app.root, "提示", "请填写模板名称")
+            self.name_entry.focus_set()
+            return False
+        clean = []
+        labels = set()
+        for i, f in enumerate(self.draft["fields"]):
+            label = str(f.get("label") or "").strip()
+            if not label:
+                self.select_field(f["id"])
+                T.show_warning(self.app.root, "提示", "第 %d 个字段还没有名称，请先填写字段名称。" % (i + 1))
+                self._focus_name()
+                return False
+            if label in labels:
+                self.select_field(f["id"])
+                T.show_warning(self.app.root, "提示", "字段名称重复：%s\n请修改为不重复的名称。" % label)
+                self._focus_name()
+                return False
+            labels.add(label)
+            ft = f.get("type")
+            is_units = (ft in ("select", "multiselect") and f.get("source") == "units")
+            nf = {"id": f["id"], "label": label, "type": ft, "required": bool(f.get("required")),
+                  "options": [], "placeholder": str(f.get("placeholder") or "").strip(),
+                  "help": str(f.get("help") or "").strip(), "default": "", "show_in_list": bool(f.get("show_in_list")),
+                  "source": ("units" if is_units else "options"), "remind": bool(f.get("remind")) if ft == "date" else False}
+            if ft == "unit":
+                nf["unit_modes"] = db.unit_modes(f)
+            if ft in CHOICE:
+                opts = _clean_options(f.get("options"))
+                if not is_units and not opts:
+                    self.select_field(f["id"])
+                    T.show_warning(self.app.root, "提示", "字段「%s」至少需要一个选项。" % label)
+                    return False
+                nf["options"] = opts
+                d = f.get("default")
+                if ft in ("checkbox", "multiselect"):
+                    dl = d if isinstance(d, list) else ([d] if d else [])
+                    if is_units:
+                        nf["default"] = [str(x).strip() for x in dl if str(x).strip()]
+                    else:
+                        nf["default"] = [o for o in opts if o in dl]
+                else:
+                    sd = d if isinstance(d, str) else ""
+                    if is_units:
+                        nf["default"] = sd.strip()[:60]
+                    else:
+                        nf["default"] = sd if sd in opts else ""
+            elif ft == "date":
+                nf["default"] = "@today" if f.get("default") == "@today" else ""
+            elif ft == "number":
+                nd = f.get("default")
+                nd = "" if isinstance(nd, list) or nd in (None, "@today") else str(nd).strip()
+                ok = False
+                if nd != "":
+                    try:
+                        float(nd)
+                        ok = True
+                    except Exception:
+                        ok = False
+                nf["default"] = nd if ok else ""
+            else:
+                d = f.get("default")
+                nf["default"] = "" if (isinstance(d, list) or d is None or d == "@today") else str(d)
+            clean.append(nf)
+        try:
+            saved = db.update_template(self.draft["id"], name, (self.draft.get("description") or "").strip(), clean)
+        except ValueError as e:
+            T.show_warning(self.app.root, "保存失败", str(e))
+            return False
+        except Exception as e:
+            T.show_error(self.app.root, "保存失败", "保存模板时发生错误：%s" % e)
+            return False
+        self.app.refresh_templates()
+        self.templates = self.app.templates
+        for i, t in enumerate(self.templates):
+            if t["id"] == saved["id"]:
+                self.templates[i] = saved
+        keep = self.selected_id
+        self.draft = {"id": saved["id"], "name": saved["name"], "description": saved.get("description") or "",
+                      "fields": copy.deepcopy(saved.get("fields") or [])}
+        self.selected_id = keep if any(f["id"] == keep for f in self.draft["fields"]) else (self.draft["fields"][0]["id"] if self.draft["fields"] else None)
+        self.dirty = False
+        LAST_TID["id"] = saved["id"]
+        self._loading = True
+        self.switch_combo["values"] = [t["name"] for t in self.templates]
+        self.switch_var.set(saved["name"])
+        self._loading = False
+        self._refresh_tree_all()
+        self._render_inspector()
+        T.set_enabled(self.btn_save, False)
+        T.toast(self.app.root, "模板已保存", "success")
+        return True
+
+    def _goto_template(self, tid):
+        self.dirty = False
+        self.app.refresh_templates()
+        self.templates = self.app.templates
+        LAST_TID["id"] = tid
+        self.app.show_page("design", template_id=tid, _force=True)
+
+    def on_new_template(self):
+        if self.draft is not None and not self._guard():
+            return None
+        self.dirty = False
+        return NewTemplateDialog(self.app, on_created=lambda tpl: self._goto_template(tpl["id"]))
+
+    def on_duplicate_template(self):
+        if self.draft is None:
+            return None
+        if self.dirty:
+            if not T.ask_confirm(self.app.root, "复制模板", "当前模板有未保存的修改，复制将基于上次保存的内容（不含未保存的修改）。是否继续？"):
+                return None
+        try:
+            created = db.duplicate_template(self.draft["id"])
+        except ValueError as e:
+            T.show_error(self.app.root, "复制失败", str(e))
+            return None
+        self.dirty = False
+        T.toast(self.app.root, "已复制为「%s」" % created["name"], "success")
+        self._goto_template(created["id"])
+        return created
+
+    def on_delete_template(self):
+        if self.draft is None:
+            return False
+        cur = next((t for t in self.templates if t["id"] == self.draft["id"]), {})
+        rc = cur.get("record_count", 0)
+        msg = "确定删除模板「%s」吗？\n" % (self.draft.get("name") or "未命名模板")
+        if rc > 0:
+            msg += "该模板下的 %d 条记录（含回收站 / 待确认记录）会自动移入「归档」保存，避免直接永久删除；\n可在左侧「归档」页查看、搜索或导出。\n" % rc
+        else:
+            msg += "该模板暂无记录。\n"
+        msg += "模板本身删除后不可恢复，是否继续？"
+        if not T.ask_confirm(self.app.root, "删除模板（记录自动归档）", msg, danger=True):
+            return False
+        try:
+            del_res = db.delete_template(self.draft["id"])
+        except ValueError as e:
+            T.show_error(self.app.root, "删除失败", str(e))
+            return False
+        self.dirty = False
+        LAST_TID["id"] = 0
+        self.app.refresh_templates()
+        archived = int((del_res or {}).get("records_archived") or 0)
+        if archived > 0:
+            T.toast(self.app.root, "模板已删除，%d 条记录已移入归档" % archived, "success")
+        else:
+            T.toast(self.app.root, "模板已删除", "success")
+        self.app.show_page("design", template_id=0, _force=True)
+        return True

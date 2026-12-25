@@ -1,0 +1,26 @@
+# 本地数据（真实记录 / 数据库 / 附件 / 备份，禁止提交）
+data/
+*.xform.json
+重点巡查检查记录_JSON导入.json
+
+# 构建产物与大文件
+dist/
+src/_build/
+_build/
+_py38/
+*.exe
+*.spec
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 自检与日志输出
+selftest*.json
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

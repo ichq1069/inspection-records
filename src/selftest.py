@@ -1,0 +1,2013 @@
+# -*- coding: utf-8 -*-
+"""程序自检：覆盖数据库、GUI、导入导出、局域网、附件、单位信息等回归测试。"""
+import os
+import sys
+import traceback
+import tkinter as tk
+
+import db
+import tkutil as T
+import page_io
+import page_design
+import page_logs
+import login_dialog
+import guest_entry
+import quick_access
+import quick_hub
+
+
+def run_selftest(outfile, app_cls=None):
+    if app_cls is None:
+        from main import App as app_cls
+    import io
+    import json as _json
+    import shutil
+    import excel_io
+    from openpyxl import load_workbook
+
+    import time
+    result = {"ok": False, "checks": []}
+    root = None
+    created_ids = []
+    cleanup_template_ids = []
+    cleanup_dirs = []
+    cleanup_files = []
+    unit_ids_cleanup = []
+    lan_user_ids_cleanup = []
+    att_uids_cleanup = []
+    archive_ids_cleanup = []
+    orig_pw = None
+    orig_title = None
+    orig_remind_enabled = True
+    orig_remind_days = 3
+    orig_bg = True
+    orig_hk = True
+    orig_quick_hk = None
+    orig_att_tpl = None
+    try:
+        db.init_db()
+        orig_pw = db.get_meta("app_password")
+        orig_title = db.get_meta("app_title")
+        orig_remind_enabled = db.get_remind_enabled()
+        orig_remind_days = db.get_remind_days()
+        orig_bg = db.get_background_enabled()
+        orig_hk = db.get_hotkeys_enabled()
+        orig_quick_hk = db.get_meta("quick_hotkeys")
+        orig_att_tpl = db.get_meta("attachment_name_template")
+        result["checks"].append("db_init")
+        ts = db.list_templates()
+        assert ts, "no seed template"
+        tid = ts[0]["id"]
+        fields = ts[0]["fields"]
+        fid = {f["label"]: f["id"] for f in fields}
+        result["checks"].append("seed_template")
+        tpl_obj = db.get_template(tid)
+        rec = db.create_record(tid, {fid["检查日期"]: "2026-12-22", fid["检查地点/单位"]: "自检地点", fid["检查人"]: "自检", fid["检查结果"]: "合格"})
+        created_ids.append(rec["id"])
+        rec2 = db.create_record(tid, {fid["检查日期"]: "2026-12-23", fid["检查地点/单位"]: "二号地点", fid["检查人"]: "自检二", fid["检查结果"]: "不合格"})
+        created_ids.append(rec2["id"])
+        r = db.query_records(tid, q="自检", filters={fid["检查结果"]: "合格"})
+        assert r["total"] == 1, "query"
+        r = db.query_records(tid, filters={fid["检查日期"] + "__from": "2026-12-23"})
+        assert r["total"] == 1 and r["items"][0]["id"] == rec2["id"], "date filter"
+        r = db.query_records(tid, sort=fid["检查日期"], order="asc")
+        assert r["items"][0]["id"] == rec["id"], "sort"
+        result["checks"].append("record_crud_query")
+        xls = excel_io.export_template_xlsx(tpl_obj, db.records_for_export(tpl_obj, scope="all"))
+        assert xls[:2] == b"PK"
+        wb = load_workbook(io.BytesIO(xls))
+        assert wb.active.max_row == 3, "export rows"
+        result["checks"].append("export_xlsx")
+        csv_bytes = "检查日期,检查地点/单位,检查人,检查结果\n2026-12-24,导入点,导入人,合格\n".encode("utf-8-sig")
+        parsed = excel_io.parse_table("t.csv", csv_bytes)
+        mapping = {str(i): fid[h] for i, h in enumerate(parsed["headers"]) if h in fid}
+        res = excel_io.import_rows(tpl_obj, parsed, mapping)
+        assert len(res["records"]) == 1, "import"
+        result["checks"].append("import_csv")
+        bk = db.export_backup()
+        assert bk["format"] == "inspection-backup"
+        result["checks"].append("backup")
+
+        # 软件名称（欢迎页名称）
+        db.set_app_title("自检名称")
+        assert db.get_app_title() == "自检名称"
+        db.set_app_title("")
+        assert db.get_app_title() == db.DEFAULT_APP_TITLE
+        result["checks"].append("app_title")
+        # 启动密码
+        db.set_password("abcd1234")
+        assert db.has_password() and db.verify_password("abcd1234") and not db.verify_password("wrong")
+        db.set_password("xyz98765")
+        assert db.verify_password("xyz98765") and not db.verify_password("abcd1234")
+        result["checks"].append("password")
+        # 表单模板包（含记录；同名自动重命名）
+        pkg = db.export_template_package(tid, include_records=True)
+        pstats = db.import_template_package(pkg)
+        assert pstats["renamed"] and pstats["field_count"] == len(fields) and pstats["records_imported"] == 2, "template pkg"
+        cleanup_template_ids.append(pstats["template_id"])
+        result["checks"].append("template_package")
+        # 数据包（换电脑迁移）
+        tr = db.export_transfer()
+        assert tr["format"] == "inspection-transfer" and tr["settings"]["app_title"] == db.DEFAULT_APP_TITLE
+        tr_tmp_name = "自检转移模板_%d" % int(time.time() * 1000)
+        st_tr = db.import_transfer({"format": "inspection-transfer", "version": 1, "settings": {}, "templates": [
+            {"name": tr_tmp_name, "description": "", "fields": [{"id": "f_a", "label": "名称", "type": "text"}],
+             "records": [{"data": {"f_a": "x"}, "created_at": db.now_str(), "updated_at": db.now_str()}]}]}, "merge")
+        assert st_tr["templates_added"] == 1 and st_tr["records_imported"] == 1, "transfer import"
+        for t_x in db.list_templates():
+            if t_x["name"] == tr_tmp_name:
+                cleanup_template_ids.append(t_x["id"])
+        result["checks"].append("transfer")
+
+        root = tk.Tk()
+        root.withdraw()
+        T.SILENT = True
+        app = app_cls(root)
+        root.update()
+        result["checks"].append("gui_main")
+        for pg in ("records", "design", "io", "trash", "settings", "home", "units", "pending", "stats", "logs"):
+            assert app.show_page(pg, _force=True), "switch " + pg
+            root.update()
+        result["checks"].append("gui_pages")
+        app.show_page("records", template_id=tid, _force=True)
+        root.update()
+        page = app.current_obj
+        dlg = page.on_add() if page is not None and hasattr(page, "on_add") else None
+        if dlg is not None:
+            try:
+                dlg.win.withdraw()
+            except Exception:
+                pass
+            root.update()
+            for f in fields:
+                if f.get("required"):
+                    if f["type"] == "date":
+                        dlg.set_value(f["id"], "2026-12-25")
+                    elif f["type"] in ("radio", "select"):
+                        dlg.set_value(f["id"], f["options"][0])
+                    elif f["type"] == "checkbox":
+                        dlg.set_value(f["id"], [f["options"][0]])
+                    else:
+                        dlg.set_value(f["id"], "界面自检")
+            ok = dlg.save(False)
+            assert ok, "dialog save"
+            root.update()
+            rr = db.query_records(tid, q="界面自检")
+            for it in rr["items"]:
+                created_ids.append(it["id"])
+        result["checks"].append("gui_record_dialog")
+        app.show_page("settings", _force=True)
+        root.update()
+        sp = app.current_obj
+        sp.title_var.set("自检欢迎页")
+        sp.save_title()
+        assert db.get_app_title() == "自检欢迎页" and app.app_title == "自检欢迎页" and root.title() == "自检欢迎页", "title apply"
+        sp.title_var.set("")
+        sp.save_title()
+        assert db.get_app_title() == db.DEFAULT_APP_TITLE and app.app_title == db.DEFAULT_APP_TITLE, "title reset"
+        result["checks"].append("gui_settings")
+
+        # ================= v1.3.0 新功能自检 =================
+        import guest_entry as _guest
+        from record_dialogs import RecordFormDialog, show_record_detail
+        from page_logs import LogDetailDialog
+
+        # 1) 单位库页面：新增 / 批量添加
+        app.show_page("units", _force=True)
+        root.update()
+        up_page = app.current_obj
+        assert up_page is not None and up_page.tree is not None, "units page"
+        udlg = up_page.on_add()
+        root.update()
+        udlg.vars["name"].set("自检测试单位")
+        udlg.vars["contact"].set("张三")
+        udlg.vars["phone"].set("13800000000")
+        u1 = udlg.save()
+        assert u1 and u1["name"] == "自检测试单位", "unit add"
+        unit_ids_cleanup.append(u1["id"])
+        udlg2 = up_page.on_add()
+        udlg2.vars["name"].set("自检二号单位")
+        u2 = udlg2.save()
+        assert u2, "unit add 2"
+        unit_ids_cleanup.append(u2["id"])
+        bdlg = up_page.on_batch()
+        bdlg.text.delete("1.0", "end")
+        bdlg.text.insert("1.0", "批量单位甲\n批量单位乙,李四,13900000000")
+        bst = bdlg.submit()
+        assert bst and bst["added"] == 2, "unit batch"
+        for un in db.list_units("批量单位"):
+            unit_ids_cleanup.append(un["id"])
+        up_page.reload()
+        root.update()
+        assert len(up_page.units) >= 4, "units reload"
+        assert "自检测试单位" in db.list_unit_names(), "unit names"
+        result["checks"].append("gui_units")
+
+        # 2) 表单设计：下拉多选（可搜索）+ 单位库来源 + 到期提醒字段
+        ms_name = "自检多选模板_%d" % int(time.time() * 1000)
+        ms_fields = [
+            {"id": "f_title", "label": "标题", "type": "text", "required": True},
+            {"id": "f_due", "label": "到期日", "type": "date", "remind": True},
+            {"id": "f_multi", "label": "涉及单位", "type": "multiselect", "source": "units", "required": True},
+            {"id": "f_sel", "label": "负责单位", "type": "select", "source": "units"},
+            {"id": "f_m2", "label": "标签", "type": "multiselect", "options": ["甲", "乙", "丙"]},
+        ]
+        tpl_ms = db.create_template(ms_name, "", ms_fields)
+        cleanup_template_ids.append(tpl_ms["id"])
+        ms_tid = tpl_ms["id"]
+        app.show_page("design", template_id=ms_tid, _force=True)
+        root.update()
+        dp = app.current_obj
+        dp.select_field("f_m2")
+        root.update()
+        assert "default_multi" in dp.form, "multiselect inspector default control"
+        dp.form["default_multi"].set(["甲", "丙"])
+        dp._on_insp_default_multi()
+        dp.on_add_field()
+        root.update()
+        dp.form["name_var"].set("自检新增多选")
+        dp.form["type_var"].set(T.type_label("multiselect"))
+        dp._on_insp_type()
+        root.update()
+        ot = dp.form.get("opt_text")
+        assert ot is not None, "multiselect options editor"
+        ot.delete("1.0", "end")
+        ot.insert("1.0", "选项A\n选项B")
+        dp._on_options_changed()
+        root.update()
+        mdef = dp.form.get("default_multi")
+        assert mdef is not None, "new multiselect default"
+        mdef.set(["选项A"])
+        dp._on_insp_default_multi()
+        assert dp.save_template(), "design save multiselect"
+        tpl_ms_obj = db.get_template(ms_tid)
+        by_label = {f["label"]: f for f in tpl_ms_obj["fields"]}
+        assert by_label["涉及单位"]["type"] == "multiselect" and by_label["涉及单位"]["source"] == "units", "units source saved"
+        assert by_label["到期日"]["remind"] is True, "remind saved"
+        assert by_label["标签"]["default"] == ["甲", "丙"], "multiselect default saved"
+        assert by_label["自检新增多选"]["type"] == "multiselect" and by_label["自检新增多选"]["default"] == ["选项A"], "new multiselect saved"
+        new_fid = by_label["自检新增多选"]["id"]
+        result["checks"].append("design_multiselect")
+
+        # 3) 记录表单：下拉多选可搜索 + 日期手输自动规范 + 默认值
+        app.show_page("records", template_id=ms_tid, _force=True)
+        root.update()
+        rec_page = app.current_obj
+        fdlg = rec_page.on_add()
+        root.update()
+        assert isinstance(fdlg.vars["f_multi"], T.SearchableMultiSelect), "multiselect widget"
+        fdlg.set_value("f_title", "自检多选记录")
+        fdlg.set_value("f_due", "2026/1/5")
+        fdlg.set_value("f_multi", ["自检测试单位", "自检二号单位"])
+        fdlg.set_value("f_sel", "自检测试单位")
+        fdlg.set_value("f_m2", ["甲", "丙"])
+        col = fdlg._collect()
+        assert col["f_due"] == "2026-01-05", "date normalized"
+        assert col[new_fid] == ["选项A"], "multiselect default applied"
+        assert col["f_multi"] == ["自检测试单位", "自检二号单位"], "multiselect collect"
+        msw = fdlg.vars["f_multi"]
+        msw.open_popup()
+        pop = msw.popup
+        assert pop is not None, "multiselect popup"
+        try:
+            pop.withdraw()
+        except Exception:
+            pass
+        pop.search_var.set("自检")
+        assert len(pop.vars) >= 2, "multiselect popup filter"
+        pop._clear_all()
+        pop._done()
+        assert msw.popup is None and msw.get() == [], "multiselect popup clear"
+        fdlg.set_value("f_multi", ["自检测试单位", "自检二号单位"])
+        result["checks"].append("multiselect_popup")
+        assert fdlg.save(False), "record multiselect save"
+        root.update()
+        rr = db.query_records(ms_tid, q="自检多选记录")
+        assert rr["total"] == 1, "record saved"
+        rid = rr["items"][0]["id"]
+        created_ids.append(rid)
+        rdata = db.get_record(rid)["data"]
+        assert rdata["f_due"] == "2026-01-05" and rdata["f_multi"] == ["自检测试单位", "自检二号单位"] and rdata[new_fid] == ["选项A"], "record data normalized"
+        result["checks"].append("gui_multiselect_record")
+
+        # 4) 编辑记录并生成改动日志；日志详情可恢复旧版本
+        edlg = RecordFormDialog(app, tpl_ms_obj, mode="edit", record=db.get_record(rid))
+        edlg.set_value("f_title", "自检多选记录改")
+        assert edlg.save(False), "record edit save"
+        root.update()
+        assert db.get_record(rid)["data"]["f_title"] == "自检多选记录改"
+        rec_logs = [x for x in db.list_logs(q=str(rid), page=1, page_size=30)["items"] if x["record_id"] == rid]
+        assert any(x["action"] == "update" for x in rec_logs), "update log"
+        app.show_page("logs", q=str(rid), _force=True)
+        root.update()
+        lp = app.current_obj
+        assert lp.tree is not None and len(lp.items) >= 2, "logs page"
+        assert any(it["record_id"] == rid for it in lp.items), "logs q filter"
+        create_log = next(x for x in lp.items if x["action"] == "create" and x["record_id"] == rid)
+        ld = LogDetailDialog(app, create_log["id"])
+        assert ld.log and ld.log["record_id"] == rid and ld.tree is not None, "log detail"
+        orig_confirm = T.ask_confirm
+        T.ask_confirm = lambda *a, **k: True
+        try:
+            overwritten = ld.overwrite()
+        finally:
+            T.ask_confirm = orig_confirm
+        assert overwritten and overwritten["data"]["f_title"] == "自检多选记录", "log overwrite restore"
+        assert db.get_record(rid)["data"]["f_title"] == "自检多选记录"
+        for i in range(6):
+            db.update_record(rid, dict(db.get_record(rid)["data"], f_title="限次标题%d" % i))
+        logs5 = [x for x in db.list_logs(q=str(rid), page=1, page_size=60)["items"] if x["record_id"] == rid]
+        assert len(logs5) == db.LOG_KEEP, "log keep 5"
+        det = show_record_detail(app, rid)
+        assert det and len(det["logs"]) == db.LOG_KEEP, "detail logs"
+        try:
+            det["win"].grab_release()
+            det["win"].destroy()
+        except Exception:
+            pass
+        lp.reload()
+        root.update()
+        result["checks"].append("gui_logs")
+
+        # 5) 游客免密码录入 -> 待确认入库 -> 管理员批量确认 / 拒绝
+        guest_saved = []
+        gdlg = RecordFormDialog(app, tpl_ms_obj, guest=True, on_saved=lambda rec: guest_saved.append(rec))
+        root.update()
+        gdlg.set_value("f_title", "游客提交标题")
+        gdlg.set_value("f_due", "2027-1-2")
+        gdlg.set_value("f_multi", ["自检测试单位"])
+        assert gdlg.save(False), "guest save"
+        root.update()
+        assert len(guest_saved) == 1, "guest callback"
+        rid_p = guest_saved[0]["id"]
+        created_ids.append(rid_p)
+        assert db.get_record(rid_p)["pending"] == 1, "guest pending"
+        assert db.query_records(ms_tid, q="游客提交标题")["total"] == 0, "pending excluded"
+        assert db.pending_count() >= 1
+        app.refresh_badge()
+        pend_item = app._nav.get("pending")
+        assert pend_item is not None and pend_item["badge"] is not None
+        app.show_page("pending", _force=True)
+        root.update()
+        pp = app.current_obj
+        assert pp.tree is not None and pp.tree.exists(str(rid_p)), "pending page row"
+        pp.tree.selection_set(str(rid_p))
+        pp._update_actions()
+        orig_confirm = T.ask_confirm
+        T.ask_confirm = lambda *a, **k: True
+        try:
+            n_conf = pp.on_confirm()
+        finally:
+            T.ask_confirm = orig_confirm
+        assert n_conf == 1 and db.get_record(rid_p)["pending"] == 0, "pending confirm"
+        assert db.query_records(ms_tid, q="游客提交标题")["total"] == 1, "confirmed visible"
+        g2 = RecordFormDialog(app, tpl_ms_obj, guest=True)
+        root.update()
+        g2.set_value("f_title", "游客拒绝测试")
+        g2.set_value("f_multi", ["自检测试单位"])
+        assert g2.save(False), "guest save 2"
+        pend_list = db.list_pending("游客拒绝测试")["items"]
+        assert len(pend_list) == 1, "pending reject target"
+        rid_rej = pend_list[0]["id"]
+        created_ids.append(rid_rej)
+        pp.reload()
+        pp.tree.selection_set(str(rid_rej))
+        pp._update_actions()
+        orig_confirm = T.ask_confirm
+        T.ask_confirm = lambda *a, **k: True
+        try:
+            n_rej = pp.on_reject()
+        finally:
+            T.ask_confirm = orig_confirm
+        assert n_rej == 1 and db.get_record(rid_rej)["deleted_at"], "pending reject"
+        db.restore_records([rid_rej])
+        assert db.get_record(rid_rej)["pending"] == 1 and not db.get_record(rid_rej)["deleted_at"], "rejected restore to pending"
+        pp.reload()
+        gtop = tk.Toplevel(root)
+        gtop.withdraw()
+        gapp, gpage = _guest.create_guest(gtop, "自检游客窗口")
+        root.update()
+        assert gpage.tpl_buttons, "guest window templates"
+        gform = gpage.open_form(gapp.templates[0])
+        assert gform is not None and gform.guest, "guest form"
+        try:
+            gform._close()
+        except Exception:
+            pass
+        try:
+            gtop.destroy()
+        except Exception:
+            pass
+        result["checks"].append("guest_pending")
+
+        # 6) 到期提醒与设置开关
+        app.show_page("home", _force=True)
+        root.update()
+        hp = app.current_obj
+        assert any(x["id"] == rid for x in hp.reminders), "home reminders"
+        assert hp.pending_n >= 1, "home pending banner"
+        rdlg_home = hp.open_reminders()
+        root.update()
+        assert rdlg_home.tree is not None and len(rdlg_home.items) >= 1, "reminder dialog"
+        rdlg_home.close()
+        app.show_page("settings", _force=True)
+        root.update()
+        sp2 = app.current_obj
+        sp2.remind_days_var.set("5")
+        sp2.remind_var.set(False)
+        rset = sp2.save_remind()
+        assert rset == {"enabled": False, "days": 5}, "remind save off"
+        sp2.remind_var.set(True)
+        sp2.remind_days_var.set("3")
+        rset2 = sp2.save_remind()
+        assert rset2 == {"enabled": True, "days": 3}, "remind save on"
+        sp2.background_var.set(True)
+        sp2.hotkeys_var.set(True)
+        bset = sp2.save_behavior()
+        assert bset["background"] is True and bset["hotkeys"] is True, "behavior save"
+        result["checks"].append("remind_settings")
+
+        # 7) 数据统计六种周期
+        app.show_page("stats", _force=True)
+        root.update()
+        stp = app.current_obj
+        for per in ("day", "week", "month", "quarter", "half", "year"):
+            assert stp.set_period(per), "stats period " + per
+            root.update()
+            assert stp.summary["period"] == per and len(stp.summary["buckets"]) >= 2, "stats buckets " + per
+        assert stp.summary["total"] >= 2, "stats total"
+        assert len(stp.tree.get_children()) >= 1, "stats templates"
+        result["checks"].append("gui_stats")
+
+        # 8) 导出携带记录ID；导入按记录ID核对并确认覆盖
+        xls_b = excel_io.export_template_xlsx(tpl_ms_obj, db.records_for_export(tpl_ms_obj, scope="all"))
+        wb = load_workbook(io.BytesIO(xls_b))
+        ws = wb.active
+        hdrs = [str(c.value or "") for c in ws[1]]
+        assert hdrs[0] == "记录ID", "export first col id"
+        ci_rid = hdrs.index("记录ID") + 1
+        ci_title = hdrs.index("标题") + 1
+        target_row = None
+        for rr_i in range(2, ws.max_row + 1):
+            if str(ws.cell(row=rr_i, column=ci_rid).value) == str(rid):
+                target_row = rr_i
+                break
+        assert target_row is not None, "export contains record id"
+        ws.cell(row=target_row, column=ci_title).value = "导入覆盖后的标题"
+        obuf = io.BytesIO()
+        wb.save(obuf)
+        mod_bytes = obuf.getvalue()
+        idlg = page_io.ImportDialog(app, tpl_ms_obj, "导出修改.xlsx", content=mod_bytes)
+        root.update()
+        assert any(v == "__id__" for v in idlg.col_map.values()), "auto map record id"
+        orig_decider = page_io._overwrite_decider
+        try:
+            page_io._overwrite_decider = lambda a_, t_, ups, res_: None
+            assert idlg.run_import() is None, "overwrite cancel"
+            page_io._overwrite_decider = lambda a_, t_, ups, res_: "new_only"
+            res1 = idlg.run_import()
+            assert res1 and res1["updated"] == 0 and res1["skipped_updates"] == 1, "new only skips updates"
+            assert db.get_record(rid)["data"]["f_title"] != "导入覆盖后的标题"
+            page_io._overwrite_decider = lambda a_, t_, ups, res_: "overwrite"
+            res2 = idlg.run_import()
+            assert res2 and res2["updated"] == 1 and res2["imported"] == 0, "overwrite update"
+            assert db.get_record(rid)["data"]["f_title"] == "导入覆盖后的标题", "overwrite applied"
+            res3 = idlg.run_import()
+            assert res3 and res3["updates_total"] == 0 and res3["unchanged"] >= 2, "unchanged rows"
+        finally:
+            page_io._overwrite_decider = orig_decider
+        try:
+            idlg.close()
+        except Exception:
+            pass
+        result["checks"].append("import_overwrite")
+
+        # 9) v1.4.0：表单专属快捷键、快捷方式、直接打开录入与单实例消息中转
+        import quick_access as _qa
+        import quick_hub as _qh
+        assert _qa.canonical_hotkey("ctrl+alt+7") == "Ctrl+Alt+7", "hotkey canon"
+        assert _qa.parse_hotkey("Ctrl+Alt+7") == (3, ord("7")), "hotkey parse"
+        assert _qa.canonical_hotkey("bad") == "", "hotkey invalid"
+        db.set_quick_hotkey(tid, "Ctrl+Alt+7")
+        qmap = db.get_quick_hotkeys()
+        assert qmap.get(tid) == "Ctrl+Alt+7", "quick hotkey save"
+        specs = _qa.hotkey_to_tray_specs(qmap)
+        assert any(x[0] == tid and x[1] == 3 and x[2] == ord("7") for x in specs), "hotkey tray spec"
+        qad = _qa.QuickAccessDialog(app, template_id=tid)
+        root.update()
+        assert qad.selected_template() is not None and qad.selected_template()["id"] == tid, "quick dialog"
+        assert qad.save_hotkey() == "Ctrl+Alt+7", "quick dialog save"
+        lnk_dir = os.path.join(db.DATA_DIR, "_selftest_lnk")
+        cleanup_dirs.append(lnk_dir)
+        sp_lnk = qad.create_shortcut(location="custom", directory=lnk_dir, filename="自检快捷方式.lnk", overwrite=True)
+        assert sp_lnk and os.path.exists(sp_lnk) and open(sp_lnk, "rb").read(4) == b"L\x00\x00\x00", "shortcut create"
+        assert qad.clear_hotkey() and tid not in db.get_quick_hotkeys(), "quick hotkey clear"
+        qad.close()
+        tmp_tpl = db.create_template("自检热键清理_%d" % int(time.time() * 1000), "", [{"id": "f_a", "label": "名称", "type": "text"}])
+        db.set_quick_hotkey(tmp_tpl["id"], "Ctrl+Alt+9")
+        assert tmp_tpl["id"] in db.get_quick_hotkeys(), "tmp hotkey"
+        db.delete_template(tmp_tpl["id"])
+        assert tmp_tpl["id"] not in db.get_quick_hotkeys(), "delete template clears hotkey"
+        result["checks"].append("quick_access")
+        qform = app.open_quick_form(tid)
+        root.update()
+        assert qform is not None and qform.quick is True, "quick form open"
+        qform._close()
+        root.update()
+        assert qform not in app._quick_dlgs, "quick form closed"
+        result["checks"].append("quick_form")
+        hub_got = []
+        hub_test = _qh.QuickHub(root, on_command=lambda t: hub_got.append(t))
+        for _i in range(40):
+            root.update()
+            time.sleep(0.02)
+        assert hub_test.hwnd, "hub window"
+        hub_sent = False
+        for _try in range(3):
+            if _qh.send_quick(321, hwnd=hub_test.hwnd):
+                hub_sent = True
+                break
+            root.update()
+            time.sleep(0.05)
+        assert hub_sent, "hub send"
+        for _i in range(90):
+            root.update()
+            if hub_got:
+                break
+            time.sleep(0.02)
+        assert hub_got == [321], "hub receive"
+        hub_test.stop()
+        result["checks"].append("quick_hub")
+
+        # 10) v1.4.1：单位自动收录、旧记录补录、单位库同步按钮
+        tpl_u = db.create_template("自检单位模板_%d" % int(time.time() * 1000), "", [
+            {"id": "f_u", "label": "受检单位", "type": "text", "required": True},
+            {"id": "f_sel", "label": "责任单位", "type": "select", "source": "units"},
+            {"id": "f_note_u", "label": "说明", "type": "text"},
+        ])
+        cleanup_template_ids.append(tpl_u["id"])
+        ur = db.create_record(tpl_u["id"], {"f_u": "自检自动收录单位", "f_sel": "自检下拉收录单位", "f_note_u": "12345"})
+        created_ids.append(ur["id"])
+        unames = db.list_unit_names()
+        assert "自检自动收录单位" in unames and "自检下拉收录单位" in unames, "auto collect units"
+        assert "12345" not in unames, "numeric skipped"
+        db.update_record(ur["id"], {"f_u": "自检编辑后单位", "f_sel": "", "f_note_u": ""})
+        assert "自检编辑后单位" in db.list_unit_names(), "update collect unit"
+        gr_u = db.create_record(tpl_u["id"], {"f_u": "自检游客单位"}, pending=1)
+        created_ids.append(gr_u["id"])
+        assert "自检游客单位" not in db.list_unit_names(), "pending not collected"
+        db.confirm_pending([gr_u["id"]])
+        assert "自检游客单位" in db.list_unit_names(), "confirm collects unit"
+        with db.connect() as c_u:
+            c_u.execute("INSERT INTO records(template_id, data, created_at, updated_at) VALUES (?,?,?,?)",
+                        (tpl_u["id"], db.json.dumps({"f_u": "自检历史补录单位"}, ensure_ascii=False), db.now_str(), db.now_str()))
+            c_u.execute("DELETE FROM meta WHERE key='units_backfill_v1'")
+        db.init_db()
+        assert "自检历史补录单位" in db.list_unit_names(), "backfill existing records"
+        for u_del in db.list_units("自检历史补录单位"):
+            unit_ids_cleanup.append(u_del["id"])
+        db.delete_units([u["id"] for u in db.list_units("自检历史补录单位")])
+        db.init_db()
+        assert "自检历史补录单位" not in db.list_unit_names(), "backfill runs only once"
+        result["checks"].append("unit_auto_collect")
+        app.show_page("units", _force=True)
+        root.update()
+        up3 = app.current_obj
+        assert getattr(up3, "btn_sync", None) is not None, "units sync button"
+        with db.connect() as c_u:
+            c_u.execute("INSERT INTO records(template_id, data, created_at, updated_at) VALUES (?,?,?,?)",
+                        (tpl_u["id"], db.json.dumps({"f_u": "自检手动同步单位"}, ensure_ascii=False), db.now_str(), db.now_str()))
+        sr_u = up3.on_sync_from_records()
+        assert sr_u and sr_u["added"] >= 1 and "自检手动同步单位" in sr_u["names"], "manual sync units"
+        assert "自检手动同步单位" in db.list_unit_names()
+        for u_del in db.list_units("自检手动同步单位"):
+            unit_ids_cleanup.append(u_del["id"])
+        result["checks"].append("units_sync_button")
+
+        # 11) v1.4.1：登录框版本号与连续点击 10 次进入还原密码页面（输入 root 去除密码）
+        import login_dialog as _ldlg
+        db.set_password("1234")
+        ldlg = _ldlg.LoginDialog(root, "检查记录管理 · 请输入启动密码")
+        assert ldlg.version_label.cget("text") == "v%s" % db.APP_VERSION, "login version label"
+        for _i in range(9):
+            assert ldlg._on_version_click() is False, "version click early"
+        assert ldlg.recovery_dialog is None, "recovery not opened before 10 clicks"
+        assert ldlg._on_version_click() is True, "10th version click opens recovery"
+        rdlg = ldlg.recovery_dialog
+        assert rdlg is not None and not rdlg.closed, "recovery dialog"
+        rdlg.code_var.set("wrong")
+        assert rdlg.submit() is False and db.has_password(), "wrong code keeps password"
+        rdlg.code_var.set("root")
+        assert rdlg.submit() is True, "root clears password"
+        assert not db.has_password(), "password cleared"
+        assert ldlg.ok and ldlg.role == "admin" and ldlg.closed, "login enters admin after recovery"
+        result["checks"].append("login_recovery")
+
+        # 12) v1.5.0 / v1.5.2：JSON 转 Excel 表单模板 + JSON records 多条记录导入
+        import json_template as _jt
+        _parsed = _jt.parse_template_json(_jt.sample_template_json())
+        assert _parsed["name"] == "日常检查记录" and len(_parsed["fields"]) == 9, "json parse sample"
+        assert len(_parsed["records"]) == 2 and not _parsed["record_errors"], "json parse sample records"
+        _cn = _jt.parse_template_json({"模板名称": "自检JSON模板", "字段": [
+            {"字段名": "受检单位", "类型": "文本", "必填": "是"},
+            {"字段名": "问题类别", "类型": "下拉多选", "选项": "消防,用电"},
+            {"字段名": "处理结果", "类型": "单选", "选项": ["合格", "不合格"], "默认值": "合格"},
+        ], "记录": [
+            {"受检单位": "自检JSON单位甲", "问题类别": "消防、用电", "处理结果": "合格"},
+            {"受检单位": "自检JSON单位乙", "问题类别": ["用电"], "处理结果": "不合格"},
+            {"问题类别": "消防", "处理结果": "合格"},
+        ]})
+        assert _cn["name"] == "自检JSON模板" and len(_cn["fields"]) == 3, "json parse cn"
+        assert _cn["fields"][1]["type"] == "multiselect" and _cn["fields"][1]["options"] == ["消防", "用电"], "json multiselect"
+        assert _cn["fields"][2]["type"] == "radio" and _cn["fields"][2]["default"] == "合格", "json radio"
+        _cn_ids = {f["label"]: f["id"] for f in _cn["fields"]}
+        assert len(_cn["records"]) == 2 and len(_cn["record_errors"]) == 1, "json cn records parse"
+        assert _cn["records"][0][_cn_ids["问题类别"]] == ["消防", "用电"], "json cn record multiselect"
+        assert _cn["records"][1][_cn_ids["受检单位"]] == "自检JSON单位乙", "json cn record text"
+        assert "必填" in _cn["record_errors"][0]["message"], "json cn record error"
+        jdlg = _jt.JsonToExcelTemplateDialog(app)
+        root.update()
+        jdlg.fill_sample()
+        units_before_json = set(db.list_unit_names())
+        jxls = os.path.join(db.DATA_DIR, "自检_表单模板.xlsx")
+        cleanup_files.append(jxls)
+        jres = jdlg.convert(save_path=jxls, create_template=True, ask_path=False)
+        assert jres and jres["template"] and os.path.exists(jxls), "json convert"
+        cleanup_template_ids.append(jres["template"]["id"])
+        for _un in set(db.list_unit_names()) - units_before_json:
+            for _uu in db.list_units(_un):
+                if _uu["name"] == _un and _uu["id"] not in unit_ids_cleanup:
+                    unit_ids_cleanup.append(_uu["id"])
+        assert jres["record_count"] == 2 and jres["records_imported"] == 2 and not jres["record_errors"], "json records imported result"
+        _jrecs = db.query_records(jres["template"]["id"])
+        assert _jrecs["total"] == 2, "json records db count"
+        wb_j = load_workbook(jxls)
+        assert wb_j.sheetnames == ["表单模板", "填写记录", "填写说明"], wb_j.sheetnames
+        assert wb_j["表单模板"]["B2"].value == "日常检查记录", "excel template meta"
+        ws_jrec = wb_j["填写记录"]
+        _jheads = [c.value for c in ws_jrec[1]]
+        assert _jheads[:2] == ["检查日期", "受检单位"], "excel headers"
+        assert ws_jrec.max_row == 3, "excel records rows"
+        assert ws_jrec.cell(row=2, column=_jheads.index("检查日期") + 1).value == "2026-12-24", "excel record date"
+        assert ws_jrec.cell(row=2, column=_jheads.index("受检单位") + 1).value == "示例单位甲", "excel record unit"
+        assert ws_jrec.cell(row=2, column=_jheads.index("涉及单位") + 1).value == "示例单位甲、示例单位乙", "excel record multiselect"
+        assert ws_jrec.cell(row=3, column=_jheads.index("检查结果") + 1).value == "不合格", "excel record radio"
+        result["checks"].append("json_records")
+        app.show_page("design", template_id=tid, _force=True)
+        root.update()
+        _dpj = app.current_obj
+        assert getattr(_dpj, "btn_json", None) is not None, "design json button"
+        _jd2 = _jt.JsonToExcelTemplateDialog(app)
+        root.update()
+        _jd2.close()
+        result["checks"].append("json_template")
+
+        # 12b) v1.5.1：日期分段输入掩码 + 单位字段可输入并匹配单位库
+        v151_name = "自检v151模板_%d" % int(time.time() * 1000)
+        v151_fields = [
+            {"id": "f_date", "label": "检查日期", "type": "date"},
+            {"id": "f_unit", "label": "受检单位", "type": "text"},
+            {"id": "f_sel", "label": "负责单位", "type": "select", "source": "units"},
+            {"id": "f_note", "label": "备注", "type": "text"},
+        ]
+        tpl_v151 = db.create_template(v151_name, "", v151_fields)
+        cleanup_template_ids.append(tpl_v151["id"])
+        vdlg = RecordFormDialog(app, tpl_v151)
+        root.update()
+        assert isinstance(vdlg.widgets["f_date"], T.DateMaskInput), "date mask widget"
+        assert isinstance(vdlg.widgets["f_unit"], T.SearchableCombo), "unit text searchable combo"
+        assert isinstance(vdlg.widgets["f_sel"], T.SearchableCombo), "unit select searchable combo"
+        assert not isinstance(vdlg.widgets["f_note"], T.SearchableCombo), "plain text stays entry"
+        dw = vdlg.widgets["f_date"]
+        dw.set("")
+        assert dw.get() == "" and dw.entries[0].get() == ""
+        dw.entries[0].insert("end", "20")
+        dw.entries[0].insert("end", "a")
+        assert dw.entries[0].get() == "20", "date mask rejects non-digit"
+        dw.entries[0].insert("end", "26")
+        dw.entries[1].insert("end", "1")
+        dw.entries[2].insert("end", "5")
+        assert dw.get() == "2026-1-5" and vdlg.vars["f_date"].get() == "2026-1-5", "date segments sync"
+        assert vdlg._collect()["f_date"] == "2026-01-05", "date collect pads"
+        assert dw.entries[1].get() == "01" and dw.entries[2].get() == "05", "date segments padded"
+        dw.set("2026/1/5")
+        assert dw.get() == "2026-01-05" and dw.entries[0].get() == "2026" and dw.entries[2].get() == "05", "date set normalize"
+        dw.delete(0, "end")
+        assert dw.get() == "" and vdlg.vars["f_date"].get() == "", "date delete"
+        dw.insert(0, "2026-12-24")
+        assert dw.get() == "2026-12-24" and vdlg.vars["f_date"].get() == "2026-12-24", "date calendar insert"
+        dw.set("")
+        dw.entries[0].insert(0, "2026")
+        dw.entries[1].insert(0, "02")
+        dw.entries[2].insert(0, "30")
+        vcol_bad = vdlg._collect()
+        vbad_errs = vdlg._validate(vcol_bad)
+        assert vbad_errs.get("f_date") and "不是有效日期" in vbad_errs["f_date"], "date invalid day message"
+        dw.set("2026-12-24")
+        result["checks"].append("date_mask_input")
+
+        ucb = vdlg.widgets["f_unit"]
+        scb = vdlg.widgets["f_sel"]
+        assert "自检测试单位" in ucb.all_options and "自检测试单位" in scb.all_options, "unit options loaded"
+        ucb.set("自检")
+        fvals = ucb._filter("自检")
+        assert "自检测试单位" in fvals and all("自检" in x for x in fvals), "searchable combo filter"
+        ucb._on_key(type("E", (), {"keysym": "a"})())
+        assert "自检测试单位" in ucb.filtered() and all("自检" in x.lower() for x in ucb.filtered()), "searchable combo key filter"
+        ucb._reset_values()
+        assert ucb.filtered() == ucb.all_options, "searchable combo reset values"
+        vdlg.set_value("f_unit", "自检新单位甲")
+        assert "自检新单位甲" in ucb.all_options and ucb.filtered() == ucb.all_options, "searchable combo set value keeps options"
+        vdlg.set_value("f_sel", "自检新单位乙")
+        vcol_u = vdlg._collect()
+        assert vcol_u["f_unit"] == "自检新单位甲" and vcol_u["f_sel"] == "自检新单位乙", "unit free input collect"
+        assert vdlg.save(False), "unit free input save"
+        root.update()
+        rr_v = db.query_records(tpl_v151["id"], q="自检新单位甲")
+        assert rr_v["total"] == 1, "unit record saved"
+        created_ids.append(rr_v["items"][0]["id"])
+        assert "自检新单位甲" in db.list_unit_names() and "自检新单位乙" in db.list_unit_names(), "new units auto collected"
+        for uu in db.list_units("自检新单位"):
+            unit_ids_cleanup.append(uu["id"])
+        result["checks"].append("searchable_unit_combo")
+
+        # 12c) v1.5.3：JSON 数据导入（粘贴/文件 → 解析预览 → 提交）
+        import json_import as _ji
+        _imp_raw_obj = [
+            {"type_name": "重点巡查", "archiving_unit_name": "自检导入单位甲", "recorder": "张三", "archiving_time": "2026-12-24 10:00:00"},
+            {"type_name": "重点巡查", "archiving_unit_name": "自检导入单位乙", "recorder": "李四", "archiving_time": "2026-12-24 11:00:00"},
+        ]
+        _imp_parsed = _ji.parse_import_payload(_imp_raw_obj)
+        assert _imp_parsed["inferred"] and len(_imp_parsed["fields"]) == 4 and len(_imp_parsed["records"]) == 2 and not _imp_parsed["record_errors"], "json import infer"
+        assert _imp_parsed["name"] == "重点巡查检查记录", "json import suggest name"
+        _imp_labels = [f["label"] for f in _imp_parsed["fields"]]
+        assert all(x in _imp_labels for x in ("检查类型", "受检单位", "检查人", "归档时间")), "json import known labels"
+        _imp_units_before = set(db.list_unit_names())
+        _idlg = _ji.JsonDataImportDialog(app)
+        root.update()
+        _idlg.text.insert("1.0", _json.dumps(_imp_raw_obj, ensure_ascii=False))
+        _ipv = _idlg.on_preview()
+        root.update()
+        assert _ipv and _idlg.ready and len(_ipv["records"]) == 2, "json import preview"
+        assert _idlg.tree is not None and len(_idlg.tree["columns"]) == 5, "json import preview tree"
+        assert _idlg.name_var.get() == "重点巡查检查记录", "json import suggested template name"
+        _ires = _idlg.submit()
+        root.update()
+        assert _ires and _ires["imported"] == 2 and _ires["skipped"] == 0, "json import submit"
+        cleanup_template_ids.append(_ires["template"]["id"])
+        assert db.query_records(_ires["template"]["id"])["total"] == 2, "json import db count"
+        for _un in set(db.list_unit_names()) - _imp_units_before:
+            for _uu in db.list_units(_un):
+                if _uu["name"] == _un and _uu["id"] not in unit_ids_cleanup:
+                    unit_ids_cleanup.append(_uu["id"])
+        # 追加到已有模板（按字段名对应，忽略未匹配字段）
+        _imp_tname = "自检JSON导入目标_%d" % int(time.time() * 1000)
+        _imp_tpl = db.create_template(_imp_tname, "", [
+            {"label": "检查类型", "type": "text"},
+            {"label": "受检单位", "type": "text", "required": True},
+            {"label": "检查人", "type": "text"},
+        ])
+        cleanup_template_ids.append(_imp_tpl["id"])
+        _iunits2 = set(db.list_unit_names())
+        _idlg2 = _ji.JsonDataImportDialog(app)
+        root.update()
+        _idlg2.target_var.set(_imp_tname)
+        _idlg2._on_target_change()
+        # 用 .docx 文件方式加载（测试 Word 文本抽取 + 自动预览）
+        _docx_imp = os.path.join(db.DATA_DIR, "自检_JSON导入.docx")
+        cleanup_files.append(_docx_imp)
+        import zipfile as _zf
+        _doc_json = _json.dumps([{"检查类型": "日常检查", "受检单位": "自检导入单位丙", "检查人": "王五", "多余字段": "忽略"}], ensure_ascii=False)
+        _doc_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>'
+                    + _doc_json + '</w:t></w:r></w:p></w:body></w:document>')
+        with _zf.ZipFile(_docx_imp, "w") as _z:
+            _z.writestr("word/document.xml", _doc_xml)
+        assert _ji.read_data_file(_docx_imp).strip() == _doc_json, "json import docx extract"
+        _idlg2.load_file(_docx_imp)
+        root.update()
+        assert _idlg2.ready and len(_idlg2.preview_records) == 1, "json import docx preview"
+        assert "多余字段" in _idlg2.preview["unmatched"], "json import unmatched note"
+        _ires2 = _idlg2.submit()
+        root.update()
+        assert _ires2 and _ires2["imported"] == 1 and db.query_records(_imp_tpl["id"])["total"] == 1, "json import existing template"
+        for _un in set(db.list_unit_names()) - _iunits2:
+            for _uu in db.list_units(_un):
+                if _uu["name"] == _un and _uu["id"] not in unit_ids_cleanup:
+                    unit_ids_cleanup.append(_uu["id"])
+        _idlg3 = _ji.JsonDataImportDialog(app)
+        root.update()
+        _idlg3.text.insert("1.0", "不是JSON")
+        assert _idlg3.on_preview() is None and str(_idlg3.btn_submit["state"]) == "disabled", "json import bad text"
+        _idlg3.close()
+        root.update()
+        app.show_page("records", template_id=tid, _force=True)
+        root.update()
+        _rp_v153 = app.current_obj
+        assert getattr(_rp_v153, "btn_json_import", None) is not None, "records json import button"
+        _rp_dlg = _rp_v153.on_json_import()
+        root.update()
+        assert _rp_dlg is not None and not _rp_dlg.closed, "records json import dialog"
+        _rp_dlg.close()
+        root.update()
+        app.show_page("io", template_id=tid, _force=True)
+        root.update()
+        assert getattr(app.current_obj, "btn_json_import", None) is not None, "io json import button"
+        assert getattr(app, "btn_top_json_import", None) is not None, "topbar json import button"
+        _top_dlg = app.open_json_import()
+        root.update()
+        assert _top_dlg is not None and not _top_dlg.closed, "topbar json import dialog"
+        _top_dlg.close()
+        root.update()
+        result["checks"].append("json_import")
+
+        # 12d) v1.5.5：记录管理列显示设置 + 勾选多选 / 全选本页
+        _orig_col_pref = db.get_meta("records_columns")
+        _tpl_col = db.create_template("自检列显示_%d" % int(time.time() * 1000), "", [
+            {"id": "f_ctitle", "label": "标题", "type": "text", "show_in_list": True},
+            {"id": "f_ccat", "label": "类别", "type": "select", "options": ["甲", "乙"], "show_in_list": True},
+            {"id": "f_cnote", "label": "备注", "type": "text", "show_in_list": False},
+        ])
+        cleanup_template_ids.append(_tpl_col["id"])
+        for _ci, (_vt, _vc, _vn) in enumerate([("记录甲", "甲", "备注1"), ("记录乙", "乙", "备注2"), ("记录丙", "甲", "备注3")]):
+            _cr = db.create_record(_tpl_col["id"], {"f_ctitle": _vt, "f_ccat": _vc, "f_cnote": _vn})
+            created_ids.append(_cr["id"])
+        app.show_page("records", template_id=_tpl_col["id"], _force=True)
+        root.update()
+        _pcol = app.current_obj
+        assert _pcol.col_keys[0] == "__check__" and [f["label"] for f in _pcol.vis_fields] == ["标题", "类别"], "records default columns"
+        assert _pcol.tree.heading(_pcol.tree["columns"][0], "text") == "选", "records check heading"
+        _ckids = list(_pcol.tree.get_children())
+        assert len(_ckids) == 3 and str(_pcol.tree.item(_ckids[0], "values")[0]) == "☐", "records check mark"
+        _pcol._toggle_check(_ckids[0])
+        root.update()
+        assert _pcol._selected_ids() == [int(_ckids[0])] and str(_pcol.tree.item(_ckids[0], "values")[0]) == "☑", "records toggle check"
+        assert "已选 1 条" in _pcol.sel_label.cget("text"), "records sel label"
+        _pcol._toggle_select_all()
+        root.update()
+        assert len(_pcol._selected_ids()) == 3, "records select all page"
+        _pcol._clear_selection()
+        root.update()
+        assert not _pcol._selected_ids(), "records clear selection"
+        _cdlg = _pcol.on_columns()
+        root.update()
+        assert _cdlg is not None and _cdlg.vars["f_ctitle"].get() and _cdlg.vars["f_ccat"].get() and not _cdlg.vars["f_cnote"].get(), "column dialog init"
+        _cdlg.vars["f_ctitle"].set(True)
+        _cdlg.vars["f_ccat"].set(False)
+        _cdlg.vars["f_cnote"].set(True)
+        _cdlg.created_var.set(False)
+        assert _cdlg.apply() == ["f_ctitle", "f_cnote"], "column dialog apply"
+        root.update()
+        _pcol2 = app.current_obj
+        assert _pcol2.col_keys == ["__check__", "f_ctitle", "f_cnote"], "records columns saved"
+        assert [f["label"] for f in _pcol2.vis_fields] == ["标题", "备注"] and _pcol2.show_created_col is False, "records columns applied"
+        _row_vals = list(_pcol2.tree.item(_pcol2.tree.get_children()[0], "values"))
+        assert len(_row_vals) == 3 and _row_vals[0] == "☐", "records columns row values"
+        assert "列显示（2）" in _pcol2.btn_columns.cget("text"), "records columns button count"
+        _cdlg2 = _pcol2.on_columns()
+        root.update()
+        for _v in _cdlg2.vars.values():
+            _v.set(False)
+        _cdlg2.created_var.set(False)
+        assert _cdlg2.apply() is None and "至少勾选一列" in _cdlg2.err.cget("text"), "column dialog empty guard"
+        _cdlg2.close()
+        try:
+            if _orig_col_pref is None:
+                db.delete_meta("records_columns")
+            else:
+                db.set_meta("records_columns", _orig_col_pref)
+        except Exception:
+            pass
+        result["checks"].append("records_columns_multiselect")
+
+        # 12e) v1.6.0：删除模板时记录自动归档 + 归档页
+        _arc_tpl = db.create_template("自检归档模板_%d" % int(time.time() * 1000), "归档测试", [
+            {"id": "f_aname", "label": "名称", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_adate", "label": "日期", "type": "date", "show_in_list": True},
+        ])
+        cleanup_template_ids.append(_arc_tpl["id"])
+        _ar1 = db.create_record(_arc_tpl["id"], {"f_aname": "自检归档记录一", "f_adate": "2026-12-24"})
+        _ar2 = db.create_record(_arc_tpl["id"], {"f_aname": "自检归档记录二", "f_adate": "2026-12-25"}, pending=1)
+        _adel = db.delete_template(_arc_tpl["id"])
+        assert _adel["records_archived"] == 2 and _adel["archive_id"], "delete template archives records"
+        assert all(t["id"] != _arc_tpl["id"] for t in db.list_templates()), "deleted template gone"
+        _arcs = db.list_archive_templates()
+        _arc_cur = next((a for a in _arcs if a["id"] == _adel["archive_id"]), None)
+        assert _arc_cur is not None and _arc_cur["record_count"] == 2 and _arc_cur["name"].startswith("自检归档模板"), "archive template saved"
+        _arc_recs = db.list_archive_records(_arc_cur["id"])
+        assert len(_arc_recs) == 2 and {r["data"].get("f_aname") for r in _arc_recs} == {"自检归档记录一", "自检归档记录二"}, "archive records saved"
+        assert len(db.list_archive_records(_arc_cur["id"], "记录二")) == 1, "archive search"
+        app.show_page("archive", _force=True)
+        root.update()
+        _apg = app.current_obj
+        assert _apg.tree is not None and len(_apg.items) == 2, "archive page tree"
+        _adet = _apg.show_detail(_arc_recs[0])
+        root.update()
+        assert _adet is not None and _adet["record"]["id"] == _arc_recs[0]["id"], "archive detail"
+        _apg._close_detail(_adet["win"])
+        root.update()
+        _axls = os.path.join(db.DATA_DIR, "自检归档导出.xlsx")
+        cleanup_files.append(_axls)
+        _apg.export_excel(_axls)
+        assert os.path.exists(_axls) and os.path.getsize(_axls) > 0, "archive export"
+        db.delete_archive_template(_arc_cur["id"])
+        assert all(a["id"] != _arc_cur["id"] for a in db.list_archive_templates()), "archive delete"
+        result["checks"].append("template_archive")
+
+        # 12f) v1.6.0 / v1.7.0：局域网用户账号、个人数据隔离、软删除管理员确认与修改日志
+        _orig_lan_meta = {k: db.get_meta(k) for k in ("lan_enabled", "lan_port")}
+        try:
+            db.set_lan_enabled(False)
+            assert db.get_lan_enabled() is False, "lan enabled set"
+            db.set_lan_enabled(True)
+            db.set_lan_port(19001)
+            assert db.get_lan_port() == 19001, "lan port set"
+        finally:
+            for _k, _v in _orig_lan_meta.items():
+                try:
+                    if _v is None:
+                        db.delete_meta(_k)
+                    else:
+                        db.set_meta(_k, _v)
+                except Exception:
+                    pass
+        import http.client as _hc
+        import urllib.parse as _up
+        import lan_server as _ls
+        import lan_users_dialog as _lud
+        _u1 = db.create_lan_user("自检手机用户", "pass1234", "自检手机用户", "测试账号")
+        _u2 = db.create_lan_user("自检手机用户2", "pass5678", "自检手机用户2", "")
+        lan_user_ids_cleanup.extend([_u1["id"], _u2["id"]])
+        _dup_err = False
+        try:
+            db.create_lan_user("自检手机用户", "xxxx")
+        except ValueError:
+            _dup_err = True
+        assert _dup_err, "lan duplicate username rejected"
+        assert db.authenticate_lan_user("自检手机用户", "wrong") is None, "lan wrong password"
+        assert db.authenticate_lan_user("自检手机用户", "pass1234") is not None, "lan auth ok"
+        db.update_lan_user(_u1["id"], password="newpass99", display_name="自检手机用户")
+        assert db.authenticate_lan_user("自检手机用户", "pass1234") is None and db.authenticate_lan_user("自检手机用户", "newpass99") is not None, "lan password update"
+        _ludlg = _lud.LanUsersDialog(app)
+        root.update()
+        assert _ludlg.tree is not None and len(_ludlg.items) >= 2, "lan users dialog"
+        _ludlg.close()
+        root.update()
+        _lan_unit_name = "自检手机单位_%d" % int(time.time() * 1000)
+        _lan_tpl = db.create_template("自检局域网表单_%d" % int(time.time() * 1000), "", [
+            {"id": "f_ltxt", "label": "标题", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_lunit", "label": "受检单位", "type": "text", "placeholder": "可输入或从单位库选择"},
+            {"id": "f_lsel", "label": "类别", "type": "select", "options": ["甲", "乙"], "required": True},
+            {"id": "f_ldate", "label": "日期", "type": "date"},
+            {"id": "f_lmulti", "label": "标签", "type": "checkbox", "options": ["A", "B"]},
+            {"id": "f_lunitinfo", "label": "被检查单位信息", "type": "unit"},
+        ])
+        cleanup_template_ids.append(_lan_tpl["id"])
+        _lan_unit = db.create_unit("自检局域网单位", note="自检")
+        if _lan_unit.get("id"):
+            unit_ids_cleanup.append(_lan_unit["id"])
+        _lan_events = []
+        _lsrv = _ls.LanServer(host="127.0.0.1", port=0, on_event=lambda *a: _lan_events.append(a))
+        _lsrv.start()
+        try:
+            def _lreq(method, path, body=None, cookie=None):
+                conn = _hc.HTTPConnection("127.0.0.1", _lsrv.port, timeout=5)
+                headers = {}
+                if cookie:
+                    headers["Cookie"] = cookie
+                if body is not None:
+                    payload = _up.urlencode(body, doseq=True).encode("utf-8")
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                else:
+                    payload = None
+                conn.request(method, path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read().decode("utf-8", "replace")
+                hs = dict(resp.getheaders())
+                conn.close()
+                return resp.status, hs, data
+            _st, _hs, _bd = _lreq("GET", "/")
+            assert _st == 303 and _hs.get("Location") == "/login", "lan requires login"
+            _st, _hs, _bd = _lreq("GET", "/login")
+            assert _st == 200 and "局域网用户登录" in _bd and "用户名" in _bd and "login-card" in _bd and "type='password'" in _bd, "lan login page"
+            _st, _hs, _bd = _lreq("POST", "/login", {"username": "自检手机用户", "password": "bad"})
+            assert _st == 401, "lan wrong password rejected"
+            _st, _hs, _bd = _lreq("POST", "/login", {"username": "自检手机用户", "password": "newpass99"})
+            _lcookie1 = (_hs.get("Set-Cookie") or "").split(";")[0]
+            assert _st == 303 and _lcookie1.startswith("lan_auth="), "lan login ok"
+            _st, _hs, _bd = _lreq("POST", "/login", {"username": "自检手机用户2", "password": "pass5678"})
+            _lcookie2 = (_hs.get("Set-Cookie") or "").split(";")[0]
+            assert _st == 303 and _lcookie2.startswith("lan_auth="), "lan login user2"
+            _st, _hs, _bd = _lreq("GET", "/", cookie=_lcookie1)
+            assert _st == 200 and "自检局域网表单" in _bd, "lan home templates"
+            _st, _hs, _bd = _lreq("GET", "/t/%d/new" % _lan_tpl["id"], cookie=_lcookie1)
+            assert _st == 200 and all(x in _bd for x in ("标题", "受检单位", "类别", "日期", "标签")), "lan form render"
+            assert "unitPicker" in _bd and "openUnitPicker" in _bd and "选择单位" in _bd and "自检局域网单位" in _bd and "lan_unit_options" not in _bd, "lan unit picker"
+            assert "f_lunitinfo__name" in _bd and "f_lunitinfo__address" in _bd and "f_lunitinfo__contact" in _bd and "f_lunitinfo__phone" in _bd and "syncUnitFields" in _bd and "data-address=" in _bd, "lan unit info field"
+            _st, _hs, _bd = _lreq("POST", "/t/%d/new" % _lan_tpl["id"], {
+                "f_ltxt": "手机自检记录", "f_lunit": "自检局域网单位", "f_lsel": "甲", "f_ldate": "2026-12-24", "f_lmulti": ["A", "B"],
+                "f_lunitinfo__name": _lan_unit_name, "f_lunitinfo__address": "手机地址", "f_lunitinfo__contact": "手机联系人", "f_lunitinfo__phone": "手机电话",
+            }, cookie=_lcookie1)
+            assert _st == 303 and "/r/" in (_hs.get("Location") or ""), "lan submit redirect"
+            _q = db.query_records(_lan_tpl["id"], q="手机自检记录", owner_user_id=_u1["id"])
+            assert _q["total"] == 1, "lan submit saved"
+            _lrid = _q["items"][0]["id"]
+            created_ids.append(_lrid)
+            assert _q["items"][0]["data"].get("f_lmulti") == ["A", "B"], "lan multiselect saved"
+            assert _q["items"][0]["data"].get("f_lunit") == "自检局域网单位", "lan unit text saved"
+            assert _q["items"][0]["data"].get("f_lunitinfo") == {"name": _lan_unit_name, "address": "手机地址", "contact": "手机联系人", "phone": "手机电话"}, "lan unit info saved"
+            _lu_lan = db.unit_by_name(_lan_unit_name)
+            assert _lu_lan and _lu_lan["address"] == "手机地址" and _lu_lan["contact"] == "手机联系人" and _lu_lan["phone"] == "手机电话", "lan unit info auto collected"
+            if _lu_lan:
+                unit_ids_cleanup.append(_lu_lan["id"])
+            assert _q["items"][0].get("owner_user_id") == _u1["id"] and _q["items"][0].get("owner_name") == "自检手机用户", "lan record owner"
+            assert _lan_events and _lan_events[0][0] == "record_created", "lan event callback"
+            _st, _hs, _bd = _lreq("GET", "/t/%d/r/%d?created=1" % (_lan_tpl["id"], _lrid), cookie=_lcookie1)
+            assert _st == 200 and "记录已保存" in _bd and "手机自检记录" in _bd, "lan detail page"
+            # 修改自己的记录并校验改动日志
+            _st, _hs, _bd = _lreq("GET", "/t/%d/r/%d/edit" % (_lan_tpl["id"], _lrid), cookie=_lcookie1)
+            assert _st == 200 and "编辑记录" in _bd, "lan edit form"
+            _st, _hs, _bd = _lreq("POST", "/t/%d/r/%d/edit" % (_lan_tpl["id"], _lrid), {
+                "f_ltxt": "手机自检记录-改", "f_lunit": "自检局域网单位", "f_lsel": "乙", "f_ldate": "2026-12-25", "f_lmulti": ["B"],
+                "f_lunitinfo__name": _lan_unit_name, "f_lunitinfo__address": "手机地址改", "f_lunitinfo__contact": "手机联系人改", "f_lunitinfo__phone": "手机电话改",
+            }, cookie=_lcookie1)
+            assert _st == 303 and "updated=1" in (_hs.get("Location") or ""), "lan edit redirect"
+            assert db.get_record(_lrid)["data"].get("f_ltxt") == "手机自检记录-改", "lan edit saved"
+            assert db.get_record(_lrid)["data"].get("f_lunitinfo") == {"name": _lan_unit_name, "address": "手机地址改", "contact": "手机联系人改", "phone": "手机电话改"}, "lan unit info edited"
+            assert db.unit_by_name(_lan_unit_name)["address"] == "手机地址", "lan unit library not overwritten by stale record"
+            _llogs = [x for x in db.list_logs(q=str(_lrid), page=1, page_size=50)["items"] if int(x["record_id"]) == int(_lrid)]
+            assert any(x["action"] == "update" and "局域网用户「自检手机用户」修改" in (x.get("detail") or "") for x in _llogs), "lan edit log"
+            assert any(x["action"] == "create" and "局域网用户「自检手机用户」录入" in (x.get("detail") or "") for x in _llogs), "lan create log"
+            # 用户2看不到、也改不了用户1的记录
+            _st, _hs, _bd = _lreq("GET", "/t/%d" % _lan_tpl["id"], cookie=_lcookie2)
+            assert _st == 200 and "手机自检记录-改" not in _bd, "lan owner isolation list"
+            _st, _hs, _bd = _lreq("GET", "/t/%d/r/%d" % (_lan_tpl["id"], _lrid), cookie=_lcookie2)
+            assert _st in (403, 404), "lan owner isolation detail"
+            _st, _hs, _bd = _lreq("GET", "/t/%d/r/%d/edit" % (_lan_tpl["id"], _lrid), cookie=_lcookie2)
+            assert _st in (403, 404), "lan owner isolation edit"
+            _st, _hs, _bd = _lreq("POST", "/t/%d/r/%d/delete" % (_lan_tpl["id"], _lrid), {}, cookie=_lcookie2)
+            assert _st in (403, 404), "lan owner isolation delete"
+            # 用户1申请删除 → 软删除，待管理员确认
+            _st, _hs, _bd = _lreq("POST", "/t/%d/r/%d/delete" % (_lan_tpl["id"], _lrid), {}, cookie=_lcookie1)
+            assert _st == 303 and "msg=delete_requested" in (_hs.get("Location") or ""), "lan delete request redirect"
+            _rdel = db.get_record(_lrid)
+            assert _rdel["deleted_at"] and _rdel["delete_pending"] == 1, "lan delete soft pending"
+            _rreqs = db.list_delete_requests()
+            assert any(int(x["id"]) == int(_lrid) for x in _rreqs["items"]), "delete request listed"
+            assert db.delete_pending_count() >= 1, "delete pending count"
+            _llogs = [x for x in db.list_logs(q=str(_lrid), page=1, page_size=50)["items"] if int(x["record_id"]) == int(_lrid)]
+            assert any(x["action"] == "delete_request" for x in _llogs), "lan delete request log"
+            _st, _hs, _bd = _lreq("GET", "/t/%d" % _lan_tpl["id"], cookie=_lcookie1)
+            assert _st == 200 and "手机自检记录-改" not in _bd, "lan deleted hidden from owner"
+            app.show_page("delete_req", _force=True)
+            root.update()
+            _drp = app.current_obj
+            assert _drp.tree is not None and _drp.tree.exists(str(_lrid)), "delete requests page row"
+            _drp.tree.selection_set(str(_lrid))
+            _drp._update_actions()
+            _orig_ac = T.ask_confirm
+            T.ask_confirm = lambda *a, **k: True
+            try:
+                assert _drp.on_reject() == 1, "admin reject delete restores"
+            finally:
+                T.ask_confirm = _orig_ac
+            _rdel = db.get_record(_lrid)
+            assert not _rdel["deleted_at"] and _rdel["delete_pending"] == 0, "record restored after reject"
+            assert any(x["action"] == "restore" and "拒绝删除申请" in (x.get("detail") or "") for x in db.list_logs(q=str(_lrid), page=1, page_size=50)["items"] if int(x["record_id"]) == int(_lrid)), "reject delete log"
+            # 再次申请删除，管理员确认彻底删除
+            _st, _hs, _bd = _lreq("POST", "/t/%d/r/%d/delete" % (_lan_tpl["id"], _lrid), {}, cookie=_lcookie1)
+            assert _st == 303, "lan delete request again"
+            app.show_page("delete_req", _force=True)
+            root.update()
+            _drp2 = app.current_obj
+            _drp2.tree.selection_set(str(_lrid))
+            _drp2._update_actions()
+            T.ask_confirm = lambda *a, **k: True
+            try:
+                assert _drp2.on_confirm() == 1, "admin confirm delete purges"
+            finally:
+                T.ask_confirm = _orig_ac
+            _gone = False
+            try:
+                db.get_record(_lrid)
+            except ValueError:
+                _gone = True
+            assert _gone, "record purged after admin confirm"
+            # 停用用户后旧会话失效
+            db.update_lan_user(_u1["id"], enabled=False)
+            _st, _hs, _bd = _lreq("GET", "/", cookie=_lcookie1)
+            assert _st == 303 and _hs.get("Location") == "/login", "disabled user session invalid"
+        finally:
+            _lsrv.stop()
+        result["checks"].append("lan_access")
+        result["checks"].append("lan_permissions")
+
+
+        # 12h) v1.8.0：图片 / 附件字段（压缩、缩略图、桌面控件、Excel、模板包与归档清理）
+        import tempfile as _tempfile
+        import attachments_ui as _att_ui
+        import json_template as _jt_att
+        from record_dialogs import RecordFormDialog as _RFD, show_record_detail as _show_det
+        from PIL import Image as _PILImage
+        _bio_att = io.BytesIO()
+        _PILImage.new("RGB", (2200, 1100), (180, 40, 40)).save(_bio_att, format="PNG")
+        _png_att = _bio_att.getvalue()
+        _att_tpl = db.create_template("自检图片附件表单_%d" % int(time.time() * 1000), "", [
+            {"id": "f_att_t", "label": "标题", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_att_img", "label": "现场照片", "type": "image", "show_in_list": True},
+            {"id": "f_att_file", "label": "附件", "type": "file"},
+        ])
+        cleanup_template_ids.append(_att_tpl["id"])
+        assert T.type_label("image") == "图片" and T.type_label("file") == "附件", "attachment type labels"
+        _tf_att = {"id": "f_tf", "label": "类型测试", "type": "text", "options": ["a"], "default": "a", "source": "options", "remind": False}
+        page_design.DesignPage._change_type(None, _tf_att, "image")
+        assert _tf_att["type"] == "image" and _tf_att["default"] == "" and _tf_att["options"] == [], "design type image"
+        page_design.DesignPage._change_type(None, _tf_att, "file")
+        assert _tf_att["type"] == "file" and _tf_att["default"] == "", "design type file"
+        _req_err = False
+        try:
+            db.clean_record_data({"fields": [{"id": "f_r", "label": "必传照片", "type": "image", "required": True}]}, {"f_r": []})
+        except ValueError:
+            _req_err = True
+        assert _req_err, "required attachment validation"
+        _img_meta = db.add_attachment("image", "自检照片源.png", _png_att)
+        att_uids_cleanup.append(_img_meta["uid"])
+        assert _img_meta["width"] == 1600 and _img_meta["height"] == 800 and _img_meta["mime"] == "image/jpeg", "image compression"
+        _att_full = db.get_attachment(_img_meta["uid"])
+        assert _att_full["data"][:2] == b"\xff\xd8" and _att_full["thumb"] and _att_full["thumb"][:2] == b"\xff\xd8", "image thumb"
+        _file_meta = db.add_attachment("file", "自检整改通知.pdf", b"%PDF-1.4 selftest", "application/pdf")
+        att_uids_cleanup.append(_file_meta["uid"])
+        _bad_img = False
+        try:
+            db.add_attachment("image", "坏图片.png", b"not-an-image")
+        except ValueError:
+            _bad_img = True
+        assert _bad_img, "invalid image rejected"
+        _clean_ref = db.clean_record_data({"fields": [{"id": "f_x", "label": "照片", "type": "image"}]}, {"f_x": ["bad-ref", _img_meta["uid"], _img_meta["uid"]]})
+        assert _clean_ref["f_x"] == [_img_meta["uid"]], "attachment refs sanitized"
+        _jt_res = _jt_att.parse_template_json({"name": "自检附件模板", "fields": [
+            {"label": "照片", "type": "image"}, {"label": "资料", "type": "附件"}]})
+        assert [_f["type"] for _f in _jt_res["fields"]] == ["image", "file"], "json template attachment types"
+        _tmp_att_dir = _tempfile.mkdtemp(prefix="inspection_att_selftest_")
+        cleanup_dirs.append(_tmp_att_dir)
+        _img_path = os.path.join(_tmp_att_dir, "自检照片.png")
+        _file_path = os.path.join(_tmp_att_dir, "自检整改通知.pdf")
+        with open(_img_path, "wb") as _fh:
+            _fh.write(_png_att)
+        with open(_file_path, "wb") as _fh:
+            _fh.write(b"%PDF-1.4 selftest-desktop")
+        root.update()
+        _fdlg_att = _RFD(app, _att_tpl, mode="new")
+        root.update()
+        assert isinstance(_fdlg_att.widgets["f_att_img"], _att_ui.AttachmentPicker), "image picker widget"
+        assert isinstance(_fdlg_att.widgets["f_att_file"], _att_ui.AttachmentPicker), "file picker widget"
+        assert _fdlg_att.widgets["f_att_img"].add_files([_img_path]) == [], "picker add image"
+        assert _fdlg_att.widgets["f_att_file"].add_files([_file_path]) == [], "picker add file"
+        _fdlg_att.set_value("f_att_t", "自检附件记录")
+        _col_att = _fdlg_att._collect()
+        assert len(_col_att["f_att_img"]) == 1 and len(_col_att["f_att_file"]) == 1, "attachment collect"
+        assert _fdlg_att.save(False) is True, "attachment form save"
+        root.update()
+        _arec = db.query_records(_att_tpl["id"], q="自检附件记录")["items"][0]
+        created_ids.append(_arec["id"])
+        _auid_img = _arec["data"]["f_att_img"][0]
+        _auid_file = _arec["data"]["f_att_file"][0]
+        att_uids_cleanup.extend([_auid_img, _auid_file])
+        assert "1 张图片" in db.attachment_display({"type": "image"}, [_auid_img]) and "自检照片.png" in db.attachment_display({"type": "image"}, [_auid_img]), "attachment display"
+        assert "1张图片" in db.summarize(_att_tpl["fields"], _arec["data"]) and "1个附件" in db.summarize(_att_tpl["fields"], _arec["data"]), "attachment summary"
+        _xls_att = excel_io.export_template_xlsx(_att_tpl, [_arec])
+        _wb_att = load_workbook(io.BytesIO(_xls_att))
+        _ws_att = _wb_att.active
+        _heads_att = [c.value for c in _ws_att[1]]
+        _row_att = [c.value for c in _ws_att[2]]
+        assert "自检照片.png" in str(_row_att[_heads_att.index("现场照片")]) and "自检整改通知.pdf" in str(_row_att[_heads_att.index("附件")]), "excel attachment display"
+        _csv_att = ("记录ID,标题,现场照片,附件\n%d,自检附件记录-改,1 张图片：自检照片.png,1 个附件：自检整改通知.pdf\n" % _arec["id"]).encode("utf-8-sig")
+        _parsed_att = excel_io.parse_table("att.csv", _csv_att)
+        _label_to_id_att = {f["label"]: f["id"] for f in _att_tpl["fields"]}
+        _map_att = {}
+        for _i, _h in enumerate(_parsed_att["headers"]):
+            if _h == "记录ID":
+                _map_att[str(_i)] = "__id__"
+            elif _h in _label_to_id_att:
+                _map_att[str(_i)] = _label_to_id_att[_h]
+        _res_att = excel_io.import_rows(_att_tpl, _parsed_att, _map_att)
+        assert _res_att["updates"] and _res_att["updates"][0]["data"]["f_att_img"] == _arec["data"]["f_att_img"] and _res_att["updates"][0]["data"]["f_att_file"] == _arec["data"]["f_att_file"], "excel import preserves attachments"
+        _det_att = _show_det(app, _arec["id"])
+        root.update()
+        assert len(_det_att.get("att_widgets") or []) == 2, "record detail attachment widgets"
+        _det_att["win"].destroy()
+        root.update()
+        _pv_att = _att_ui.open_attachment_preview(root, _auid_img)
+        root.update()
+        assert _pv_att is not None and getattr(_pv_att, "_photo", None) is not None, "image preview dialog"
+        _pv_att.destroy()
+        _pv_att2 = _att_ui.open_attachment_preview(root, _auid_file)
+        root.update()
+        assert _pv_att2 is not None and _pv_att2._att["uid"] == _auid_file, "file preview dialog"
+        _pv_att2.destroy()
+        root.update()
+        _pkg_att = db.export_template_package(_att_tpl["id"], include_records=True)
+        assert len(_pkg_att.get("attachments") or []) == 2, "package includes attachments"
+        _pstats_att = db.import_template_package(_pkg_att)
+        assert _pstats_att["records_imported"] == 1 and _pstats_att["attachments_imported"] == 2, "package imports attachments"
+        cleanup_template_ids.append(_pstats_att["template_id"])
+        _imp_rec_att = db.query_records(_pstats_att["template_id"])["items"][0]
+        _imp_uid_att = _imp_rec_att["data"]["f_att_img"][0]
+        assert _imp_uid_att != _auid_img and db.get_attachment(_imp_uid_att) is not None, "package attachment remap"
+        _tr_name_att = "自检附件转移模板_%d" % int(time.time() * 1000)
+        _tr_block_att = _json.loads(_json.dumps(_pkg_att["template"], ensure_ascii=False))
+        _tr_block_att["name"] = _tr_name_att
+        _tr_stats_att = db.import_transfer({"format": "inspection-transfer", "version": 2, "settings": {},
+                                            "templates": [_tr_block_att], "attachments": _pkg_att["attachments"]}, "merge")
+        assert _tr_stats_att["records_imported"] == 1 and _tr_stats_att["attachments_imported"] == 2, "transfer attachments"
+        for _t_att in db.list_templates():
+            if _t_att["name"] == _tr_name_att:
+                cleanup_template_ids.append(_t_att["id"])
+        _arc_fields_att = [{"id": "f_aa_img", "label": "归档图", "type": "image", "show_in_list": True}]
+        _arc_tpl_att = db.create_template("自检附件归档_%d" % int(time.time() * 1000), "", _arc_fields_att)
+        _arc_att = db.add_attachment("image", "归档照片.png", _png_att)
+        att_uids_cleanup.append(_arc_att["uid"])
+        db.create_record(_arc_tpl_att["id"], {"f_aa_img": [_arc_att["uid"]]})
+        _arc_res_att = db.delete_template(_arc_tpl_att["id"], archive=True)
+        _aid_att = _arc_res_att.get("archive_id")
+        assert _aid_att and db.get_attachment(_arc_att["uid"]) is not None, "archive keeps attachment"
+        archive_ids_cleanup.append(_aid_att)
+        _arows_att = db.list_archive_records(_aid_att)
+        assert _arows_att and "归档照片.png" in db.attachment_display(_arc_fields_att[0], _arows_att[0]["data"]["f_aa_img"]), "archive attachment display"
+        db.delete_archive_template(_aid_att)
+        archive_ids_cleanup.remove(_aid_att)
+        assert db.get_attachment(_arc_att["uid"]) is None, "archive delete cleans attachment"
+        _edlg_att = _RFD(app, _att_tpl, mode="edit", record=db.get_record(_arec["id"]))
+        root.update()
+        _edlg_att.widgets["f_att_img"].remove(_auid_img)
+        assert _edlg_att.save(False) is True, "attachment edit save"
+        root.update()
+        _after_att = db.get_record(_arec["id"])
+        assert _after_att["data"]["f_att_img"] == [] and _after_att["data"]["f_att_file"] == [_auid_file], "attachment edit data"
+        assert db.get_attachment(_auid_img) is None and db.get_attachment(_auid_file) is not None, "attachment edit cleanup"
+        _cdlg_att = _RFD(app, _att_tpl, mode="new")
+        root.update()
+        _cdlg_att.widgets["f_att_img"].add_files([_img_path])
+        _cuid_att = _cdlg_att.widgets["f_att_img"].get()[0]
+        att_uids_cleanup.append(_cuid_att)
+        _cdlg_att._close()
+        root.update()
+        assert db.get_attachment(_cuid_att) is None, "cancel cleans unsaved attachment"
+        result["checks"].append("image_file_attachments")
+
+
+        # 12h2) v1.8.1：原生文件拖拽、剪贴板粘贴与自定义命名
+        import ctypes as _ctypes_att
+        import windnd as _windnd
+        import PIL.ImageGrab as _PILGrab
+        assert _windnd.IS_WINDOWS and callable(_PILGrab.grabclipboard), "windnd / ImageGrab available"
+        _ren_meta = db.rename_attachment(_file_meta["uid"], "自检改名附件")
+        assert _ren_meta["filename"] == "自检改名附件.pdf", "rename keeps extension"
+        _ren_meta2 = db.rename_attachment(_file_meta["uid"], "最终版通知.pdf")
+        assert _ren_meta2["filename"] == "最终版通知.pdf", "rename custom extension"
+        _ren_empty = False
+        try:
+            db.rename_attachment(_file_meta["uid"], "   ")
+        except ValueError:
+            _ren_empty = True
+        assert _ren_empty, "rename rejects empty"
+        assert "最终版通知.pdf" in db.attachment_display({"type": "file"}, [_file_meta["uid"]]), "rename display"
+        root.update()
+        _dnd_dlg = _RFD(app, _att_tpl, mode="new")
+        root.update()
+        assert _dnd_dlg._drop_token, "drop target registered"
+        _orig_cb = _att_ui._clipboard_items
+        try:
+            _att_ui._clipboard_items = lambda: _PILImage.new("RGB", (320, 240), (20, 80, 200))
+            _dnd_dlg._active_att_picker = _dnd_dlg.widgets["f_att_img"]
+            assert _dnd_dlg._on_paste() == "break", "ctrl+v pasted image"
+            assert len(_dnd_dlg.widgets["f_att_img"].get()) == 1, "pasted image added"
+            _paste_uid = _dnd_dlg.widgets["f_att_img"].get()[0]
+            _paste_meta = db.get_attachment_meta(_paste_uid)
+            assert _paste_meta["filename"].startswith("粘贴图片_") and _paste_meta["mime"] == "image/jpeg", "pasted image name/format"
+            _att_ui._clipboard_items = lambda: [_file_path]
+            _dnd_dlg._active_att_picker = _dnd_dlg.widgets["f_att_file"]
+            assert _dnd_dlg._on_paste() == "break", "ctrl+v pasted file"
+            assert len(_dnd_dlg.widgets["f_att_file"].get()) == 1, "pasted file added"
+            _att_ui._clipboard_items = lambda: None
+            assert _dnd_dlg._on_paste() is None, "text clipboard falls through"
+            assert _dnd_dlg.widgets["f_att_file"].paste_clipboard() is False, "empty clipboard returns False"
+        finally:
+            _att_ui._clipboard_items = _orig_cb
+        _rn_meta = _dnd_dlg.widgets["f_att_img"].apply_rename(_paste_uid, "东门现场照片")
+        assert _rn_meta["filename"] == "东门现场照片.png", "picker rename"
+        _rn_win = _dnd_dlg.widgets["f_att_img"].rename(_paste_uid)
+        root.update()
+        assert _rn_win is not None and _rn_win.winfo_exists(), "rename dialog opens"
+        _rn_win.destroy()
+        root.update()
+        # 直接投递路径（无效屏幕坐标时落到当前活动字段）与模拟 WM_DROPFILES
+        _dnd_dlg._active_att_picker = _dnd_dlg.widgets["f_att_img"]
+        _dnd_dlg._on_files_dropped([_img_path], -99999, -99999)
+        assert len(_dnd_dlg.widgets["f_att_img"].get()) == 2, "drop path fallback to active picker"
+        _total_before_drop = sum(len(w.get()) for w in (_dnd_dlg.widgets["f_att_img"], _dnd_dlg.widgets["f_att_file"]))
+        assert _windnd.send_test_drop(_dnd_dlg.win, [_img_path]), "send WM_DROPFILES"
+        root.update()
+        root.update_idletasks()
+        root.update()
+        _total_after_drop = sum(len(w.get()) for w in (_dnd_dlg.widgets["f_att_img"], _dnd_dlg.widgets["f_att_file"]))
+        assert _total_after_drop == _total_before_drop + 1, "WM_DROPFILES added file"
+        _touched_dnd = []
+        for _w in (_dnd_dlg.widgets["f_att_img"], _dnd_dlg.widgets["f_att_file"]):
+            _touched_dnd.extend(_w.get())
+        att_uids_cleanup.extend(_touched_dnd)
+        _dnd_dlg._close()
+        root.update()
+        for _u in _touched_dnd:
+            assert db.get_attachment(_u) is None, "dnd cancel cleans attachment"
+        result["checks"].append("attachment_dnd_paste_rename")
+
+
+        # 12h2b) v2.1.0：附件目录存储与后台自定义命名规则
+        import sqlite3 as _ad_sqlite3
+        _orig_att_tpl_now = db.get_meta("attachment_name_template")
+        _ad_suf = str(int(time.time() * 1000))[-7:]
+        try:
+            db.delete_meta("attachment_name_template")
+            assert db.get_attachment_name_template() == "{表单名称}-{单位名称}-{字段名称}", "default attachment template"
+            _ad_tpl = db.create_template("自检附件命名表单_%s" % _ad_suf, "", [
+                {"id": "f_ad_unit", "label": "受检单位", "type": "unit"},
+                {"id": "f_ad_img", "label": "现场照片", "type": "image"},
+                {"id": "f_ad_file", "label": "整改资料", "type": "file"},
+            ])
+            cleanup_template_ids.append(_ad_tpl["id"])
+            _ad_dir = db.attachments_dir()
+            _ad_ctx = {"template_name": _ad_tpl["name"], "unit_name": "东门/超市", "field_label": "现场照片", "seq": 1}
+            _ad_img = db.add_attachment("image", "IMG_9001.png", _png_att, context=_ad_ctx, seq=1)
+            att_uids_cleanup.append(_ad_img["uid"])
+            assert _ad_img["path"] == "自检附件命名表单_%s-东门_超市-现场照片.jpg" % _ad_suf, "attachment dir default name: %s" % _ad_img["path"]
+            assert os.path.isfile(os.path.join(_ad_dir, _ad_img["path"])), "attachment file written to dir"
+            with db.connect() as _adc:
+                _adrow = _adc.execute("SELECT path, length(data) AS n FROM attachments WHERE uid=?", (_ad_img["uid"],)).fetchone()
+            assert _adrow["path"] == _ad_img["path"] and int(_adrow["n"] or 0) == 0, "attachment blob cleared"
+            assert db.get_attachment(_ad_img["uid"])["data"][:2] == b"\xff\xd8", "attachment read from dir"
+            _ad_img2 = db.add_attachment("image", "IMG_9002.png", _png_att, context=_ad_ctx, seq=2)
+            att_uids_cleanup.append(_ad_img2["uid"])
+            assert _ad_img2["path"].endswith("-2.jpg") and os.path.isfile(os.path.join(_ad_dir, _ad_img2["path"])), "attachment duplicate suffix"
+            _ad_file = db.add_attachment("file", "通知.pdf", b"%PDF-1.4 dir", "application/pdf",
+                                         context={"template_name": _ad_tpl["name"], "unit_name": "东门/超市", "field_label": "整改资料"}, seq=1)
+            att_uids_cleanup.append(_ad_file["uid"])
+            assert _ad_file["path"] == "自检附件命名表单_%s-东门_超市-整改资料.pdf" % _ad_suf, "attachment file ext kept"
+            _ad_none = db.add_attachment("file", "无上下文.txt", b"plain")
+            att_uids_cleanup.append(_ad_none["uid"])
+            assert _ad_none["path"] == "无上下文.txt", "attachment no context fallback"
+            for _bad_tpl in ("", "{不存在}", "{表单名称", "a{b}c"):
+                _bad_ok = False
+                try:
+                    db.set_attachment_name_template(_bad_tpl)
+                except ValueError:
+                    _bad_ok = True
+                assert _bad_ok, "invalid attachment template rejected: %r" % _bad_tpl
+            assert db.set_attachment_name_template("{表单名称}_{单位名称}_{原文件名}_{序号}") == "{表单名称}_{单位名称}_{原文件名}_{序号}", "save attachment template"
+            _ad_rec = db.create_record(_ad_tpl["id"], {"f_ad_unit": {"name": "东门/超市"}, "f_ad_img": [_ad_img["uid"], _ad_img2["uid"]], "f_ad_file": [_ad_file["uid"]]})
+            created_ids.append(_ad_rec["id"])
+            _ad_stats = db.reorganize_attachment_files()
+            assert _ad_stats["failed"] == 0 and _ad_stats["renamed"] >= 3, "reorganize attachments: %r" % (_ad_stats,)
+            _ad_img_after = db.get_attachment_meta(_ad_img["uid"])
+            assert _ad_img_after["path"] == "自检附件命名表单_%s_东门_超市_IMG_9001_1.jpg" % _ad_suf, "reorganize new name: %s" % _ad_img_after["path"]
+            assert _ad_img_after["filename"] == "IMG_9001.png", "reorganize keeps display name"
+            assert not os.path.exists(os.path.join(_ad_dir, _ad_img["path"])), "reorganize removes old file"
+            assert os.path.isfile(os.path.join(_ad_dir, _ad_img_after["path"])), "reorganize writes new file"
+            assert db.get_attachment(_ad_img["uid"])["data"][:2] == b"\xff\xd8", "reorganize keeps content"
+            _ad_legacy_uid = "a" + "fedcba9876543210fedcba9876543210"
+            with db.connect() as _adc:
+                _adc.execute("INSERT INTO attachments(uid, kind, filename, mime, size, orig_size, width, height, sha256, data, thumb, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                             (_ad_legacy_uid, "file", "旧版附件.pdf", "application/pdf", 11, 11, 0, 0, "0" * 64, _ad_sqlite3.Binary(b"%PDF-legacy"), None, "2026-01-02 03:04:05"))
+            att_uids_cleanup.append(_ad_legacy_uid)
+            with db.connect() as _adc:
+                _ad_moved = db._migrate_attachments_to_dir(_adc)
+            assert _ad_moved >= 1, "legacy attachment migrated"
+            _ad_leg = db.get_attachment(_ad_legacy_uid)
+            assert _ad_leg["path"] and os.path.isfile(os.path.join(_ad_dir, _ad_leg["path"])) and _ad_leg["data"] == b"%PDF-legacy", "legacy attachment file content"
+            app.show_page("settings", _force=True)
+            root.update()
+            _sp_ad = app.current_obj
+            assert getattr(_sp_ad, "att_tpl_var", None) is not None and hasattr(_sp_ad, "reorganize_attachments"), "settings attachment ui"
+            _sp_ad.att_tpl_var.set("{表单名称}-{字段名称}")
+            assert _sp_ad.save_attachment_template() == "{表单名称}-{字段名称}", "settings save attachment template"
+            assert db.get_attachment_name_template() == "{表单名称}-{字段名称}", "settings template persisted"
+            assert _sp_ad.reset_attachment_template() == db.DEFAULT_ATTACHMENT_NAME_TEMPLATE, "settings reset attachment template"
+            _orig_ac_ad = T.ask_confirm
+            try:
+                T.ask_confirm = lambda *a, **k: True
+                _ad_reorg2 = _sp_ad.reorganize_attachments()
+            finally:
+                T.ask_confirm = _orig_ac_ad
+            assert _ad_reorg2 is not None and _ad_reorg2["failed"] == 0, "settings reorganize attachments"
+            _ad_del_uid = _ad_none["uid"]
+            _ad_del_path = db.get_attachment_meta(_ad_del_uid)["path"]
+            db.delete_attachments_if_unreferenced([_ad_del_uid])
+            assert db.get_attachment(_ad_del_uid) is None and not os.path.exists(os.path.join(_ad_dir, _ad_del_path)), "attachment delete removes file"
+            _ad_bk = os.path.join(_tempfile.gettempdir(), "inspection_selftest_attdir_%s.db" % _ad_suf)
+            db.backup_database_file(_ad_bk)
+            cleanup_files.append(_ad_bk)
+            _ad_cn = _ad_sqlite3.connect(_ad_bk)
+            try:
+                _ad_bk_rows = _ad_cn.execute("SELECT uid, path, length(data) FROM attachments WHERE uid=?", (_ad_img["uid"],)).fetchall()
+            finally:
+                _ad_cn.close()
+            assert _ad_bk_rows and _ad_bk_rows[0][1] == "" and int(_ad_bk_rows[0][2] or 0) > 0, "db backup embeds attachment files"
+        finally:
+            try:
+                if _orig_att_tpl_now is None:
+                    db.delete_meta("attachment_name_template")
+                else:
+                    db.set_meta("attachment_name_template", _orig_att_tpl_now)
+            except Exception:
+                pass
+        result["checks"].append("attachment_directory_naming")
+
+
+        # 12h3) v1.9.0：单位信息字段（四子项联动、自动收录、单位合并、Excel / JSON / 手机端）
+        import unit_field as _unit_field_mod
+        _usuf = str(int(time.time() * 1000))[-7:]
+        _u_tpl = db.create_template("自检单位信息表单_%s" % _usuf, "", [
+            {"id": "f_utitle", "label": "标题", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_uinfo", "label": "被检查单位", "type": "unit", "required": True, "show_in_list": True},
+            {"id": "f_uplace", "label": "检查地点/单位", "type": "text"},
+            {"id": "f_usel", "label": "责任单位", "type": "select", "source": "units"},
+            {"id": "f_umulti", "label": "涉及单位", "type": "multiselect", "source": "units"},
+        ])
+        cleanup_template_ids.append(_u_tpl["id"])
+        assert T.type_label("unit") == "单位信息" and "unit" in page_design.TYPE_VALUES, "unit type label"
+        _tf_unit = {"id": "f_tu", "label": "单位", "type": "text", "options": ["a"], "default": "a", "source": "options", "remind": False}
+        page_design.DesignPage._change_type(None, _tf_unit, "unit")
+        assert _tf_unit["type"] == "unit" and _tf_unit["default"] == "" and _tf_unit["options"] == [], "design type unit"
+        _u_req_err = False
+        try:
+            db.clean_record_data(_u_tpl, {"f_utitle": "x", "f_uinfo": {"name": ""}})
+        except ValueError:
+            _u_req_err = True
+        assert _u_req_err, "unit required validation"
+        _uname_a = "自检单位甲_%s" % _usuf
+        _uname_b = "自检单位乙_%s" % _usuf
+        _uname_c = "自检单位丙_%s" % _usuf
+        _uname_new = "自检新单位_%s" % _usuf
+        _urec1 = db.create_record(_u_tpl["id"], {"f_utitle": "单位记录1", "f_uinfo": {"name": _uname_a, "address": "甲地址", "contact": "甲联系人", "phone": "111"}})
+        created_ids.append(_urec1["id"])
+        _ua = db.unit_by_name(_uname_a)
+        assert _ua and _ua["address"] == "甲地址" and _ua["contact"] == "甲联系人" and _ua["phone"] == "111", "unit info auto create"
+        unit_ids_cleanup.append(_ua["id"])
+        db.update_unit(_ua["id"], _uname_a, contact="甲联系人", phone="999", address="甲地址", note="")
+        db.update_record(_urec1["id"], {"f_utitle": "单位记录1改", "f_uinfo": {"name": _uname_a, "address": "甲地址", "contact": "甲联系人", "phone": "111"}})
+        assert db.unit_by_name(_uname_a)["phone"] == "999", "unit info not overwritten by stale record"
+        _ub = db.create_unit(_uname_b, contact="乙联系人", note="")
+        unit_ids_cleanup.append(_ub["id"])
+        _urec2 = db.create_record(_u_tpl["id"], {"f_utitle": "单位记录2", "f_uinfo": {"name": _uname_b, "address": "乙地址", "contact": "", "phone": "222"}})
+        created_ids.append(_urec2["id"])
+        _ub2 = db.unit_by_name(_uname_b)
+        assert _ub2["address"] == "乙地址" and _ub2["contact"] == "乙联系人" and _ub2["phone"] == "222", "unit info fills empty fields"
+        _uc = db.create_unit(_uname_c, phone="333", address="丙地址", note="丙备注")
+        unit_ids_cleanup.append(_uc["id"])
+        _urec3 = db.create_record(_u_tpl["id"], {"f_utitle": "单位记录3", "f_uinfo": {"name": _uname_b, "address": "", "contact": "", "phone": ""},
+                                                  "f_uplace": _uname_b, "f_usel": _uname_b, "f_umulti": [_uname_b, _uname_a]})
+        created_ids.append(_urec3["id"])
+        _urec4 = db.create_record(_u_tpl["id"], {"f_utitle": "单位记录4", "f_uinfo": {"name": _uname_c, "address": "自定义地址", "contact": "", "phone": ""},
+                                                  "f_uplace": _uname_c, "f_usel": _uname_c, "f_umulti": [_uname_c]})
+        created_ids.append(_urec4["id"])
+        _umres = db.merge_units(_ua["id"], [_ub["id"], _uc["id"]])
+        assert _umres["merged"] == 2 and _umres["records_updated"] == 3, "merge units stats"
+        _utgt = db.get_unit(_ua["id"])
+        assert _utgt["phone"] == "999" and _utgt["address"] == "甲地址" and _utgt["contact"] == "甲联系人", "merge target keeps own info"
+        assert db.unit_by_name(_uname_b) is None and db.unit_by_name(_uname_c) is None, "merge removes source units"
+        _ur3 = db.get_record(_urec3["id"])
+        _ur4 = db.get_record(_urec4["id"])
+        assert _ur3["data"]["f_uinfo"]["name"] == _uname_a and _ur3["data"]["f_uinfo"]["phone"] == "999" and _ur3["data"]["f_uinfo"]["address"] == "甲地址", "merge updates unit field"
+        assert _ur3["data"]["f_uplace"] == _uname_a and _ur3["data"]["f_usel"] == _uname_a and _ur3["data"]["f_umulti"] == [_uname_a], "merge updates unit refs"
+        assert _ur4["data"]["f_uinfo"]["name"] == _uname_a and _ur4["data"]["f_uinfo"]["address"] == "自定义地址" and _ur4["data"]["f_uinfo"]["phone"] == "999", "merge fills empty unit fields"
+        _ulogs = [x for x in db.list_logs(q=str(_urec3["id"]), page=1, page_size=50)["items"] if int(x["record_id"]) == int(_urec3["id"])]
+        assert any("单位库合并" in (x.get("detail") or "") for x in _ulogs), "merge log"
+        _udisp = db.format_unit_value(_ur3["data"]["f_uinfo"])
+        assert _uname_a in _udisp and "地址：甲地址" in _udisp and "电话：999" in _udisp, "unit display"
+        assert _uname_a in db.summarize(_u_tpl["fields"], _ur3["data"]), "unit summary"
+        _uxls = excel_io.export_template_xlsx(_u_tpl, [_ur3])
+        _uwb = load_workbook(io.BytesIO(_uxls))
+        _uws = _uwb.active
+        _uheads = [c.value for c in _uws[1]]
+        _urow = [c.value for c in _uws[2]]
+        assert _uname_a in str(_urow[_uheads.index("被检查单位")]) and "甲地址" in str(_urow[_uheads.index("被检查单位")]), "excel unit display"
+        _ucsv = ("记录ID,标题,被检查单位,检查地点/单位,责任单位,涉及单位\n%d,导入改,%s,,,\n" % (_urec3["id"], _uname_a)).encode("utf-8-sig")
+        _uparsed = excel_io.parse_table("unit.csv", _ucsv)
+        _umap = {}
+        for _i, _h in enumerate(_uparsed["headers"]):
+            if _h == "记录ID":
+                _umap[str(_i)] = "__id__"
+            elif _h == "标题":
+                _umap[str(_i)] = "f_utitle"
+            elif _h == "被检查单位":
+                _umap[str(_i)] = "f_uinfo"
+            elif _h == "检查地点/单位":
+                _umap[str(_i)] = "f_uplace"
+            elif _h == "责任单位":
+                _umap[str(_i)] = "f_usel"
+            elif _h == "涉及单位":
+                _umap[str(_i)] = "f_umulti"
+        _uimp = excel_io.import_rows(_u_tpl, _uparsed, _umap)
+        assert _uimp["updates"] and _uimp["updates"][0]["data"]["f_uinfo"]["phone"] == "999" and _uimp["updates"][0]["data"]["f_uinfo"]["address"] == "甲地址", "excel import unit autofill"
+        _ujt = _jt_att.parse_template_json({"name": "自检单位模板", "fields": [{"label": "单位", "type": "单位信息"}], "records": [{"单位": {"单位名称": _uname_a, "地址": "甲地址"}}]})
+        assert _ujt["fields"][0]["type"] == "unit" and _ujt["records"] and _ujt["records"][0][_ujt["fields"][0]["id"]]["name"] == _uname_a, "json template unit"
+        root.update()
+        _udlg = _RFD(app, _u_tpl, mode="new")
+        root.update()
+        _uw = _udlg.widgets["f_uinfo"]
+        assert isinstance(_uw, _unit_field_mod.UnitInfoControl), "unit info control"
+        _uw.var_name.set(_uname_a)
+        assert _uw.get()["address"] == "甲地址" and _uw.get()["contact"] == "甲联系人" and _uw.get()["phone"] == "999", "unit control autofill"
+        _uw.var_name.set(_uname_new)
+        assert _uw.get()["address"] == "" and _uw.get()["contact"] == "" and _uw.get()["phone"] == "", "unit control clears untouched autofill"
+        _uw.var_address.set("新地址")
+        _uw.var_contact.set("新联系人")
+        _uw.var_phone.set("新电话")
+        _uw.var_name.set(_uname_new + "二")
+        assert _uw.get()["phone"] == "新电话" and _uw.get()["address"] == "新地址", "unit control keeps manual edits"
+        _udlg.set_value("f_uinfo", {"name": "", "address": "", "contact": "", "phone": ""})
+        assert "f_uinfo" in _udlg._validate(_udlg._collect()), "unit control required validation"
+        _udlg.set_value("f_utitle", "自检单位控件记录")
+        _udlg.set_value("f_uinfo", {"name": _uname_new, "address": "新地址", "contact": "新联系人", "phone": "新电话"})
+        assert _udlg.save(False) is True, "unit control save"
+        root.update()
+        _unew_rec = db.query_records(_u_tpl["id"], q="自检单位控件记录")["items"][0]
+        created_ids.append(_unew_rec["id"])
+        _unew_u = db.unit_by_name(_uname_new)
+        assert _unew_u and _unew_u["address"] == "新地址" and _unew_u["contact"] == "新联系人" and _unew_u["phone"] == "新电话", "unit control auto create"
+        unit_ids_cleanup.append(_unew_u["id"])
+        _um_a = db.create_unit("自检合并界面A_%s" % _usuf, contact="A联系人")
+        _um_b = db.create_unit("自检合并界面B_%s" % _usuf, phone="B电话")
+        unit_ids_cleanup.extend([_um_a["id"], _um_b["id"]])
+        app.show_page("units", _force=True)
+        root.update()
+        _upg = app.current_obj
+        assert getattr(_upg, "btn_merge", None) is not None, "units merge button"
+        _upg.tree.selection_set(str(_um_a["id"]), str(_um_b["id"]))
+        _upg._update_actions()
+        _umdlg = _upg.on_merge()
+        root.update()
+        assert _umdlg is not None, "merge dialog opens"
+        _umdlg.target_var.set(str(_um_a["id"]))
+        _umres2 = _umdlg.merge()
+        root.update()
+        assert _umres2 and _umres2["merged"] == 1 and db.unit_by_name("自检合并界面B_%s" % _usuf) is None, "merge dialog merges"
+        assert db.unit_by_name("自检合并界面A_%s" % _usuf)["phone"] == "B电话", "merge dialog fills info"
+        import lan_server as _ls_unit
+        _uhtml = _ls_unit._form_body(_u_tpl["id"], {"id": 1, "username": "自检"})
+        assert "f_uinfo__name" in _uhtml and "f_uinfo__address" in _uhtml and "f_uinfo__contact" in _uhtml and "f_uinfo__phone" in _uhtml and "syncUnitFields" in _uhtml and "data-address=" in _uhtml, "lan unit info html"
+        _udata_lan = _ls_unit._record_data_from_form(_u_tpl, {"f_utitle": ["手机单位"], "f_uinfo__name": [_uname_a], "f_uinfo__address": ["手机地址"], "f_uinfo__contact": ["手机联系人"], "f_uinfo__phone": ["手机电话"]})
+        assert _udata_lan["f_uinfo"] == {"name": _uname_a, "address": "手机地址", "contact": "手机联系人", "phone": "手机电话"}, "lan unit info collect"
+        result["checks"].append("unit_info_field")
+
+
+        # 12h4) v1.9.1：单位信息子项处理方式（入单位库不入记录表 / 仅显示 / 都不入）
+        _msuf = str(int(time.time() * 1000))[-7:]
+        _m_unit_name = "自检模式单位_%s" % _msuf
+        _m_unit_new = "自检模式新单位_%s" % _msuf
+        _m_tpl = db.create_template("自检单位模式表单_%s" % _msuf, "", [
+            {"id": "f_mtitle", "label": "标题", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_munit", "label": "单位", "type": "unit", "required": True, "show_in_list": True,
+             "unit_modes": {"address": "library_only", "contact": "display_only", "phone": "none"}},
+        ])
+        cleanup_template_ids.append(_m_tpl["id"])
+        assert db.unit_modes(_m_tpl["fields"][1]) == {"address": "library_only", "contact": "display_only", "phone": "none"}, "unit modes normalized"
+        _m_base = db.create_unit(_m_unit_name, contact="库联系人", phone="库电话", address="库地址")
+        unit_ids_cleanup.append(_m_base["id"])
+        _m_rec = db.create_record(_m_tpl["id"], {"f_mtitle": "模式记录", "f_munit": {"name": _m_unit_name, "address": "记录地址", "contact": "记录联系人", "phone": "记录电话"}})
+        created_ids.append(_m_rec["id"])
+        assert _m_rec["data"]["f_munit"] == {"name": _m_unit_name, "address": "记录地址", "contact": "", "phone": ""}, "unit modes storage"
+        _m_rec2 = db.create_record(_m_tpl["id"], {"f_mtitle": "模式新单位", "f_munit": {"name": _m_unit_new, "address": "新地址", "contact": "新联系人", "phone": "新电话"}})
+        created_ids.append(_m_rec2["id"])
+        _m_newu = db.unit_by_name(_m_unit_new)
+        assert _m_newu and _m_newu["address"] == "新地址" and _m_newu["contact"] == "" and _m_newu["phone"] == "", "unit modes library sync"
+        unit_ids_cleanup.append(_m_newu["id"])
+        _m_fld = _m_tpl["fields"][1]
+        assert db.format_unit_value(_m_rec["data"]["f_munit"], field=_m_fld) == _m_unit_name, "unit modes display"
+        assert T.plain_value(_m_fld, _m_rec["data"]["f_munit"]) == _m_unit_name, "unit modes plain_value"
+        assert _ls_unit._plain_value(_m_fld, _m_rec["data"]["f_munit"]) == _m_unit_name, "unit modes lan display"
+        _m_xls = excel_io.export_template_xlsx(_m_tpl, [_m_rec])
+        _m_wb = load_workbook(io.BytesIO(_m_xls))
+        _m_ws = _m_wb.active
+        _m_heads = [c.value for c in _m_ws[1]]
+        _m_row = [c.value for c in _m_ws[2]]
+        assert _m_row[_m_heads.index("单位")] == _m_unit_name, "unit modes excel display"
+        _m_html = _ls_unit._form_body(_m_tpl["id"], {"id": 1, "username": "自检"})
+        assert "f_munit__name" in _m_html and "f_munit__address" in _m_html and "f_munit__contact" in _m_html and "f_munit__phone" not in _m_html, "unit modes mobile form"
+        root.update()
+        _m_dlg = _RFD(app, _m_tpl, mode="new")
+        root.update()
+        _m_w = _m_dlg.widgets["f_munit"]
+        assert sorted(_m_w.entries.keys()) == ["address", "contact", "name"], "unit modes desktop entries"
+        _m_w.var_name.set(_m_unit_name)
+        assert _m_w.get()["address"] == "库地址" and _m_w.get()["contact"] == "库联系人" and _m_w.get()["phone"] == "", "unit modes desktop autofill"
+        _m_dlg.set_value("f_mtitle", "控件模式记录")
+        assert _m_dlg.save(False) is True, "unit modes desktop save"
+        root.update()
+        _m_ctrl_rec = db.query_records(_m_tpl["id"], q="控件模式记录")["items"][0]
+        created_ids.append(_m_ctrl_rec["id"])
+        # 设计页子项设置保存
+        app.show_page("design", template_id=_m_tpl["id"], _force=True)
+        root.update()
+        _m_dp = app.current_obj
+        _m_dp.select_field("f_munit")
+        root.update()
+        assert "unit_mode_vars" in _m_dp.form and set(_m_dp.form["unit_mode_vars"].keys()) == {"address", "contact", "phone"}, "design unit mode vars"
+        _m_dp.form["unit_mode_vars"]["address"].set(db.UNIT_MODE_LABEL_MAP["both"])
+        _m_dp._on_unit_mode("address", _m_dp.form["unit_mode_vars"]["address"])
+        assert _m_dp.save_template(), "design save unit modes"
+        _m_tpl_after = db.get_template(_m_tpl["id"])
+        assert db.unit_modes(_m_tpl_after["fields"][1]) == {"address": "both", "contact": "display_only", "phone": "none"}, "design unit modes persisted"
+        result["checks"].append("unit_field_modes")
+
+
+        # 12h5) v2.0：备份 / 数据包包含归档与附件，SQLite 在线备份
+        import sqlite3 as _sqlite3
+        _ba_name = "自检归档备份模板_%s" % _usuf
+        _ba_tpl = db.create_template(_ba_name, "", [
+            {"id": "f_ba_img", "label": "照片", "type": "image"},
+            {"id": "f_ba_t", "label": "标题", "type": "text"},
+        ])
+        _ba_att = db.add_attachment("image", "归档备份照片.png", _png_att)
+        att_uids_cleanup.append(_ba_att["uid"])
+        _ba_rec = db.create_record(_ba_tpl["id"], {"f_ba_t": "归档备份记录", "f_ba_img": [_ba_att["uid"]]})
+        created_ids.append(_ba_rec["id"])
+        _ba_del = db.delete_template(_ba_tpl["id"], archive=True)
+        _ba_aid = _ba_del.get("archive_id")
+        assert _ba_aid, "archive created for backup"
+        archive_ids_cleanup.append(_ba_aid)
+        _ba_bk = db.export_backup()
+        assert _ba_bk.get("version") == 3 and any(a.get("name") == _ba_name for a in _ba_bk.get("archives") or []), "backup includes archives"
+        assert any(a.get("uid") == _ba_att["uid"] for a in _ba_bk.get("attachments") or []), "backup includes archive attachment"
+        _ba_tr = db.export_transfer()
+        assert any(a.get("name") == _ba_name for a in _ba_tr.get("archives") or []), "transfer includes archives"
+        _ba_stats = db.import_backup(_ba_bk, "merge")
+        assert _ba_stats.get("archives_imported", 0) >= 1 and _ba_stats.get("archive_records_imported", 0) >= 1, "backup restore archives"
+        _ba_arcs = [a for a in db.list_archive_templates() if a.get("name") == _ba_name]
+        assert len(_ba_arcs) >= 2, "restored archive exists"
+        for _a in _ba_arcs:
+            if int(_a["id"]) != int(_ba_aid):
+                archive_ids_cleanup.append(_a["id"])
+        _ba_new_arc = next(a for a in _ba_arcs if int(a["id"]) != int(_ba_aid))
+        _ba_rows = db.list_archive_records(_ba_new_arc["id"])
+        _ba_new_uid = _ba_rows[0]["data"]["f_ba_img"][0]
+        assert _ba_new_uid != _ba_att["uid"] and db.get_attachment(_ba_new_uid) is not None, "restored archive attachment remapped"
+        _ba_manual = os.path.join(_tempfile.gettempdir(), "inspection_selftest_backup_%s.db" % _usuf)
+        db.backup_database_file(_ba_manual)
+        cleanup_files.append(_ba_manual)
+        _ba_conn = _sqlite3.connect(_ba_manual)
+        try:
+            _ba_tables = set(r[0] for r in _ba_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
+        finally:
+            _ba_conn.close()
+        assert {"templates", "records", "attachments", "archive_templates"} <= _ba_tables, "sqlite online backup valid"
+        result["checks"].append("backup_archives")
+
+
+        # 12i) v1.8.0：手机端图片 / 附件 multipart 上传、显示、权限隔离与删除清理
+        _au3 = db.create_lan_user("自检附件用户1", "pass1234", "附件用户1")
+        _au4 = db.create_lan_user("自检附件用户2", "pass5678", "附件用户2")
+        lan_user_ids_cleanup.extend([_au3["id"], _au4["id"]])
+        _al_tpl = db.create_template("自检手机附件表单_%d" % int(time.time() * 1000), "", [
+            {"id": "f_al_t", "label": "标题", "type": "text", "required": True, "show_in_list": True},
+            {"id": "f_al_img", "label": "现场照片", "type": "image", "show_in_list": True},
+            {"id": "f_al_file", "label": "附件", "type": "file"},
+        ])
+        cleanup_template_ids.append(_al_tpl["id"])
+        _al_png_io = io.BytesIO()
+        _PILImage.new("RGB", (900, 600), (20, 110, 200)).save(_al_png_io, format="PNG")
+        _al_png = _al_png_io.getvalue()
+        _al_pdf = b"%PDF-1.4 selftest-lan"
+        _alsrv = _ls.LanServer(host="127.0.0.1", port=0)
+        _alsrv.start()
+        try:
+            def _al_req(method, path, raw_body=None, ctype=None, cookie=None):
+                conn = _hc.HTTPConnection("127.0.0.1", _alsrv.port, timeout=10)
+                headers = {}
+                if cookie:
+                    headers["Cookie"] = cookie
+                if ctype:
+                    headers["Content-Type"] = ctype
+                conn.request(method, path, body=raw_body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                hs = dict(resp.getheaders())
+                st = resp.status
+                conn.close()
+                return st, hs, data
+
+            def _al_url(d):
+                return _up.urlencode(d, doseq=True).encode("utf-8"), "application/x-www-form-urlencoded"
+
+            def _al_mp(fields, files):
+                boundary = "----selftest180"
+                parts = []
+                for k, vs in fields.items():
+                    if not isinstance(vs, list):
+                        vs = [vs]
+                    for v in vs:
+                        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode("utf-8"))
+                for k, items in files.items():
+                    for fn, data, ct in items:
+                        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n" % (boundary, k, fn, ct)).encode("utf-8") + data + b"\r\n")
+                parts.append(("--%s--\r\n" % boundary).encode("utf-8"))
+                return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+            _b, _ct = _al_url({"username": "自检附件用户1", "password": "pass1234"})
+            _st, _hs, _bd = _al_req("POST", "/login", _b, _ct)
+            _ck1 = (_hs.get("Set-Cookie") or "").split(";")[0]
+            assert _st == 303 and _ck1.startswith("lan_auth="), "lan att login1"
+            _b, _ct = _al_url({"username": "自检附件用户2", "password": "pass5678"})
+            _st, _hs, _bd = _al_req("POST", "/login", _b, _ct)
+            _ck2 = (_hs.get("Set-Cookie") or "").split(";")[0]
+            assert _st == 303 and _ck2.startswith("lan_auth="), "lan att login2"
+            _st, _hs, _bd = _al_req("GET", "/t/%d/new" % _al_tpl["id"], cookie=_ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 200 and "multipart/form-data" in _html and "type='file'" in _html and "accept='image/*'" in _html, "lan att form"
+            _b, _ct = _al_mp({"f_al_t": "手机附件自检"}, {
+                "f_al_img": [("手机照片.png", _al_png, "image/png")],
+                "f_al_file": [("手机附件.pdf", _al_pdf, "application/pdf")]})
+            _st, _hs, _bd = _al_req("POST", "/t/%d/new" % _al_tpl["id"], _b, _ct, _ck1)
+            assert _st == 303 and "/r/" in (_hs.get("Location") or ""), "lan att submit"
+            _aitems = db.query_records(_al_tpl["id"], owner_user_id=_au3["id"])["items"]
+            assert len(_aitems) == 1, "lan att saved"
+            _ar = _aitems[0]
+            _ar_id = _ar["id"]
+            created_ids.append(_ar_id)
+            _al_uid_img = _ar["data"]["f_al_img"][0]
+            _al_uid_file = _ar["data"]["f_al_file"][0]
+            att_uids_cleanup.extend([_al_uid_img, _al_uid_file])
+            _st, _hs, _bd = _al_req("GET", "/t/%d/r/%d" % (_al_tpl["id"], _ar_id), cookie=_ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 200 and ("/att/%s?thumb=1" % _al_uid_img) in _html and "手机附件.pdf" in _html, "lan att detail"
+            _st, _hs, _bd = _al_req("GET", "/att/%s?thumb=1" % _al_uid_img, cookie=_ck1)
+            assert _st == 200 and _hs.get("Content-Type") == "image/jpeg" and _bd[:2] == b"\xff\xd8", "lan att thumb"
+            _st, _hs, _bd = _al_req("GET", "/att/%s?dl=1" % _al_uid_file, cookie=_ck1)
+            assert _st == 200 and _bd == _al_pdf and "attachment" in (_hs.get("Content-Disposition") or ""), "lan att file download"
+            _st, _hs, _bd = _al_req("GET", "/att/%s" % _al_uid_img, cookie=_ck2)
+            assert _st == 404, "lan att isolation"
+            _st, _hs, _bd = _al_req("GET", "/t/%d/r/%d/edit" % (_al_tpl["id"], _ar_id), cookie=_ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 200 and ("name='rm_f_al_img' value='%s'" % _al_uid_img) in _html, "lan att edit form"
+            _b, _ct = _al_mp({"f_al_t": "手机附件自检-改", "rm_f_al_img": [_al_uid_img]}, {})
+            _st, _hs, _bd = _al_req("POST", "/t/%d/r/%d/edit" % (_al_tpl["id"], _ar_id), _b, _ct, _ck1)
+            assert _st == 303, "lan att edit submit"
+            _ar2 = db.get_record(_ar_id)
+            assert _ar2["data"]["f_al_img"] == [] and _ar2["data"]["f_al_file"] == [_al_uid_file], "lan att edit data"
+            assert db.get_attachment(_al_uid_img) is None and db.get_attachment(_al_uid_file) is not None, "lan att edit cleanup"
+            # 手机端详情页重命名附件
+            _st, _hs, _bd = _al_req("GET", "/t/%d/r/%d/att/%s/rename" % (_al_tpl["id"], _ar_id, _al_uid_file), cookie=_ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 200 and "手机附件.pdf" in _html and "保存名称" in _html, "lan rename page"
+            _st, _hs, _bd = _al_req("GET", "/t/%d/r/%d/att/%s/rename" % (_al_tpl["id"], _ar_id, _al_uid_file), cookie=_ck2)
+            assert _st == 404, "lan rename isolation"
+            _b, _ct = _al_url({"filename": "现场整改附件"})
+            _st, _hs, _bd = _al_req("POST", "/t/%d/r/%d/att/%s/rename" % (_al_tpl["id"], _ar_id, _al_uid_file), _b, _ct, _ck1)
+            assert _st == 303 and "renamed=1" in (_hs.get("Location") or ""), "lan rename submit"
+            _rmeta_lan = db.get_attachment_meta(_al_uid_file)
+            assert _rmeta_lan["filename"] == "现场整改附件.pdf", "lan rename keeps extension"
+            _st, _hs, _bd = _al_req("GET", "/t/%d/r/%d?renamed=1" % (_al_tpl["id"], _ar_id), cookie=_ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 200 and "附件名称已更新" in _html and "现场整改附件.pdf" in _html and "/rename" in _html, "lan rename detail"
+            _b, _ct = _al_url({"filename": "   "})
+            _st, _hs, _bd = _al_req("POST", "/t/%d/r/%d/att/%s/rename" % (_al_tpl["id"], _ar_id, _al_uid_file), _b, _ct, _ck1)
+            assert _st == 400 and "请输入文件名" in _bd.decode("utf-8", "replace"), "lan rename empty rejected"
+            _b, _ct = _al_mp({"f_al_t": "坏图"}, {"f_al_img": [("坏.png", b"not-image", "image/png")]})
+            _st, _hs, _bd = _al_req("POST", "/t/%d/new" % _al_tpl["id"], _b, _ct, _ck1)
+            _html = _bd.decode("utf-8", "replace")
+            assert _st == 400 and "无法读取图片" in _html and "坏图" in _html, "lan att bad image message"
+            assert db.query_records(_al_tpl["id"], owner_user_id=_au3["id"])["total"] == 1, "lan att bad image not saved"
+            db.lan_delete_record(_ar_id, _au3["id"], "自检附件用户1")
+            db.purge_records([_ar_id])
+            assert db.get_attachment(_al_uid_file) is None, "lan att purge cleanup"
+        finally:
+            _alsrv.stop()
+        result["checks"].append("lan_attachments")
+
+
+        # 12j) v2.0：局域网新安装默认关闭 + 登录失败限速
+        assert db.get_meta("lan_enabled") == "0" and db.get_lan_enabled() is False, "new install lan default off"
+        _rl_name = "自检限速用户_%s" % _usuf
+        _rl_u = db.create_lan_user(_rl_name, "pass1234", "限速用户")
+        lan_user_ids_cleanup.append(_rl_u["id"])
+        _rlsrv = _ls.LanServer(host="127.0.0.1", port=0)
+        _rlsrv.start()
+        try:
+            def _rl_req(username, password):
+                conn = _hc.HTTPConnection("127.0.0.1", _rlsrv.port, timeout=5)
+                payload = _up.urlencode({"username": username, "password": password}).encode("utf-8")
+                conn.request("POST", "/login", body=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+                resp = conn.getresponse()
+                data = resp.read()
+                hs = dict(resp.getheaders())
+                st = resp.status
+                conn.close()
+                return st, hs, data
+
+            for _i in range(5):
+                _st, _hs, _bd = _rl_req(_rl_name, "wrong")
+                assert _st == 401, "login failure counted"
+            _st, _hs, _bd = _rl_req(_rl_name, "pass1234")
+            assert _st == 429 and "登录失败次数过多" in _bd.decode("utf-8", "replace"), "login rate limited"
+            _rlsrv.clear_login_failures("127.0.0.1", _rl_name)
+            _st, _hs, _bd = _rl_req(_rl_name, "pass1234")
+            assert _st == 303 and "lan_auth=" in (_hs.get("Set-Cookie") or ""), "login after clear"
+        finally:
+            _rlsrv.stop()
+        result["checks"].append("lan_security")
+
+
+        # 12k) v2.0：字段类型注册表、SQL 分页快路径、自动备份与设置页入口
+        import field_types as _ft
+        assert _ft.FIELD_TYPES == db.FIELD_TYPES and _ft.TYPE_LABELS.get("unit") == "单位信息", "field registry"
+        assert _ft.ATTACHMENT_TYPES == db.ATTACHMENT_TYPES and _ft.CHOICE_TYPES == db.CHOICE_TYPES, "field registry caps"
+        assert T.type_label("image") == _ft.TYPE_LABELS["image"] and excel_io.TYPE_LABELS == _ft.TYPE_LABELS and page_design.TYPE_VALUES == _ft.FIELD_TYPES, "field registry consumers"
+        _q_tpl = db.create_template("自检分页模板_%s" % _usuf, "", [{"id": "f_qt", "label": "标题", "type": "text", "show_in_list": True}])
+        cleanup_template_ids.append(_q_tpl["id"])
+        _q_ids = []
+        for _i in range(3):
+            _qr = db.create_record(_q_tpl["id"], {"f_qt": "分页记录%d" % _i})
+            created_ids.append(_qr["id"])
+            _q_ids.append(_qr["id"])
+        _qp1 = db.query_records(_q_tpl["id"], page=1, page_size=2, sort="created_at", order="desc")
+        _qp2 = db.query_records(_q_tpl["id"], page=2, page_size=2, sort="created_at", order="desc")
+        _qpa = db.query_records(_q_tpl["id"], page=1, page_size=10, sort="id", order="asc")
+        assert _qp1["total"] == 3 and len(_qp1["items"]) == 2 and _qp1["pages"] == 2 and len(_qp2["items"]) == 1, "query fast path pagination"
+        assert [r["id"] for r in _qpa["items"]] == sorted(_q_ids), "query fast path sort id"
+        _orig_ab = db.get_meta("auto_backup_enabled")
+        _orig_last_ab = db.get_meta("last_auto_backup")
+        try:
+            db.set_auto_backup_enabled(True)
+            db.delete_meta("last_auto_backup")
+            _ab_path = db.auto_backup_daily()
+            assert _ab_path and os.path.exists(_ab_path), "auto backup daily"
+            cleanup_files.append(_ab_path)
+            assert db.auto_backup_daily() is None, "auto backup once per day"
+            db.set_auto_backup_enabled(False)
+            db.delete_meta("last_auto_backup")
+            assert db.auto_backup_daily() is None, "auto backup disabled"
+            db.set_auto_backup_enabled(True)
+            app.show_page("settings", _force=True)
+            root.update()
+            _sp_ab = app.current_obj
+            assert getattr(_sp_ab, "auto_backup_var", None) is not None and hasattr(_sp_ab, "on_backup_now"), "settings backup ui"
+            _sp_ab.auto_backup_var.set(False)
+            _sp_ab.on_toggle_auto_backup()
+            assert db.get_auto_backup_enabled() is False, "settings toggle backup"
+            _sp_ab.auto_backup_var.set(True)
+            _sp_ab.on_toggle_auto_backup()
+            _ab_manual = _sp_ab.on_backup_now()
+            assert _ab_manual and os.path.exists(_ab_manual), "settings backup now"
+            cleanup_files.append(_ab_manual)
+        finally:
+            try:
+                if _orig_ab is None:
+                    db.delete_meta("auto_backup_enabled")
+                else:
+                    db.set_meta("auto_backup_enabled", _orig_ab)
+                if _orig_last_ab is None:
+                    db.delete_meta("last_auto_backup")
+                else:
+                    db.set_meta("last_auto_backup", _orig_last_ab)
+            except Exception:
+                pass
+        result["checks"].append("platform_improvements")
+
+
+        # 12g) v1.7.1：自动锁定设置与手动锁定 / 解锁
+        import lock_dialog as _lock_mod
+        _orig_auto_en = db.get_auto_lock_enabled()
+        _orig_auto_min = db.get_auto_lock_minutes()
+        _orig_pw_lock = db.get_meta("app_password")
+        try:
+            app.set_guard(None)
+            db.clear_password()
+            assert app.lock_app(auto=True) is False and not app.locked, "lock requires password"
+            db.set_password("1234")
+            db.set_auto_lock_enabled(True)
+            db.set_auto_lock_minutes(17)
+            assert db.get_auto_lock_enabled() and db.get_auto_lock_minutes() == 17, "lock settings db"
+            assert app.lock_app(auto=False) is True and app.locked and app.lock_dialog is not None, "manual lock"
+            _ld = app.lock_dialog
+            assert _ld.pw_var.get() == "" and "锁定" in _ld.sub_text, "lock dialog init"
+            _ld.pw_var.set("wrong")
+            assert _ld.submit() is False and app.locked and not _ld.closed, "lock wrong password rejected"
+            _ld.pw_var.set("1234")
+            assert _ld.submit() is True and not app.locked and _ld.closed and app.lock_dialog is None, "lock unlock correct password"
+            assert app.lock_app(auto=True) is True and app.locked and app.lock_dialog is not None, "auto lock state"
+            assert app.unlock_app() is True and not app.locked, "auto unlock state"
+            app._on_user_activity()
+            app.show_page("settings", _force=True)
+            root.update()
+            _sp_lock = app.current_obj
+            assert getattr(_sp_lock, "lock_auto_var", None) is not None and getattr(_sp_lock, "btn_lock_now", None) is not None, "lock settings ui"
+            _sp_lock.lock_auto_var.set(False)
+            _sp_lock.lock_minutes_var.set("15")
+            _lr = _sp_lock.save_lock()
+            assert _lr and _lr["enabled"] is False and _lr["minutes"] == 15, "lock settings save off"
+            _sp_lock.lock_auto_var.set(True)
+            _sp_lock.lock_minutes_var.set("17")
+            assert _sp_lock.save_lock()["enabled"] is True, "lock settings save on"
+            root.update()
+        finally:
+            try:
+                db.set_auto_lock_enabled(_orig_auto_en)
+                db.set_auto_lock_minutes(_orig_auto_min)
+                if _orig_pw_lock is None:
+                    db.clear_password()
+                else:
+                    db.set_meta("app_password", _orig_pw_lock)
+            except Exception:
+                pass
+        result["checks"].append("lock_auto_manual")
+
+        # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
+        import tray_hotkeys as _tray
+        assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"
+        assert hasattr(_tray.TrayHotkeys, "set_extra_hotkeys"), "tray extra hotkeys"
+        result["checks"].append("tray_module")
+
+        T.SILENT = False
+        root.destroy()
+        root = None
+        result["ok"] = True
+    except Exception:
+        result["error"] = traceback.format_exc()
+    finally:
+        T.SILENT = False
+        try:
+            if root is not None:
+                root.destroy()
+        except Exception:
+            pass
+        for rid in set(created_ids):
+            try:
+                db.purge_records([rid])
+            except Exception:
+                pass
+        for tid_x in set(cleanup_template_ids):
+            try:
+                db.delete_template(tid_x, archive=False)
+            except Exception:
+                pass
+        for uid in set(unit_ids_cleanup):
+            try:
+                db.delete_units([uid])
+            except Exception:
+                pass
+        for luid in set(lan_user_ids_cleanup):
+            try:
+                db.delete_lan_user(luid)
+            except Exception:
+                pass
+        for aid_x in set(archive_ids_cleanup):
+            try:
+                db.delete_archive_template(aid_x)
+            except Exception:
+                pass
+        if att_uids_cleanup:
+            try:
+                db.delete_attachments_if_unreferenced(att_uids_cleanup)
+            except Exception:
+                pass
+        for dpath in cleanup_dirs:
+            try:
+                shutil.rmtree(dpath, ignore_errors=True)
+            except Exception:
+                pass
+        for fpath in cleanup_files:
+            try:
+                if os.path.exists(fpath):
+                    os.remove(fpath)
+            except Exception:
+                pass
+        try:
+            page_io._overwrite_decider = None
+        except Exception:
+            pass
+        try:
+            if orig_pw is not None:
+                db.set_meta("app_password", orig_pw)
+            else:
+                db.clear_password()
+            db.set_app_title(orig_title or "")
+            db.set_remind_enabled(orig_remind_enabled)
+            db.set_remind_days(orig_remind_days)
+            db.set_background_enabled(orig_bg)
+            db.set_hotkeys_enabled(orig_hk)
+            if orig_quick_hk is None:
+                db.delete_meta("quick_hotkeys")
+            else:
+                db.set_meta("quick_hotkeys", orig_quick_hk)
+            if orig_att_tpl is None:
+                db.delete_meta("attachment_name_template")
+            else:
+                db.set_meta("attachment_name_template", orig_att_tpl)
+        except Exception:
+            pass
+    try:
+        with open(outfile, "w", encoding="utf-8") as fh:
+            _json.dump(result, fh, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+    return 0 if result.get("ok") else 1
