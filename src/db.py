@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.2.5"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -161,9 +161,20 @@ def init_db():
             name TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
             fields TEXT NOT NULL DEFAULT '[]',
+            unit_quota_enabled INTEGER NOT NULL DEFAULT 0,
+            unit_quota_per_unit INTEGER NOT NULL DEFAULT 1,
+            unit_quota_units TEXT NOT NULL DEFAULT '[]',
+            unit_field_id TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         )""")
+        _tpl_cols = [r["name"] for r in c.execute("PRAGMA table_info(templates)").fetchall()]
+        for _col, _ddl in (("unit_quota_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                           ("unit_quota_per_unit", "INTEGER NOT NULL DEFAULT 1"),
+                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"),
+                           ("unit_field_id", "TEXT NOT NULL DEFAULT ''")):
+            if _col not in _tpl_cols:
+                c.execute("ALTER TABLE templates ADD COLUMN %s %s" % (_col, _ddl))
         c.execute("""CREATE TABLE IF NOT EXISTS records (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
@@ -384,7 +395,8 @@ def init_db():
         # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备；单位配额：记录提交的受检单位名
         _fill_sub_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_submissions)").fetchall()]
         for _col, _ddl in (("return_reason", "TEXT NOT NULL DEFAULT ''"), ("returned_at", "TEXT NOT NULL DEFAULT ''"),
-                           ("return_seen", "INTEGER NOT NULL DEFAULT 0"), ("unit_name", "TEXT NOT NULL DEFAULT ''")):
+                           ("return_seen", "INTEGER NOT NULL DEFAULT 0"), ("unit_name", "TEXT NOT NULL DEFAULT ''"),
+                           ("revised_at", "TEXT NOT NULL DEFAULT ''")):
             if _col not in _fill_sub_cols:
                 c.execute("ALTER TABLE fill_submissions ADD COLUMN %s %s" % (_col, _ddl))
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_unit ON fill_submissions(form_id, unit_name)")
@@ -506,10 +518,85 @@ def normalize_fields(raw):
 # 模板
 # ---------------------------------------------------------------------------
 
+def default_unit_quota():
+    return {"enabled": False, "per_unit": 1, "field_id": "", "units": []}
+
+
+def normalize_unit_quota(raw, fields=None):
+    """规范化单位配额配置 {enabled, per_unit, field_id, units}；fields 给出时校验单位字段。"""
+    if not isinstance(raw, dict):
+        raw = {}
+    enabled = bool(raw.get("enabled"))
+    try:
+        per_unit = int(raw.get("per_unit") if raw.get("per_unit") not in (None, "") else 1)
+    except Exception:
+        raise ValueError("每个单位限填份数应为 1–9999 的整数")
+    if per_unit < 1 or per_unit > 9999:
+        raise ValueError("每个单位限填份数应为 1–9999 的整数")
+    raw_units = raw.get("units")
+    if isinstance(raw_units, str):
+        try:
+            raw_units = json.loads(raw_units or "[]")
+        except Exception:
+            raw_units = []
+    units = []
+    if isinstance(raw_units, list):
+        for x in raw_units:
+            s = str(x or "").strip()
+            if s and s not in units:
+                units.append(s[:60])
+    if len(units) > 5000:
+        raise ValueError("单位名单最多 5000 个")
+    field_id = str(raw.get("field_id") or "").strip()
+    if fields is not None:
+        unit_fields = [f for f in (fields or []) if f.get("type") == "unit"]
+        ids = [str(f.get("id")) for f in unit_fields]
+        if enabled:
+            if not unit_fields:
+                raise ValueError("该表单没有「单位信息」字段，无法启用单位配额")
+            if not field_id or field_id not in ids:
+                if len(unit_fields) == 1:
+                    field_id = ids[0]
+                else:
+                    raise ValueError("请选择用于单位配额的「受检单位」字段")
+        elif field_id and field_id not in ids:
+            field_id = ""
+    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units}
+
+
+def _unit_quota_from_row(row):
+    try:
+        enabled = bool(int(row["unit_quota_enabled"] or 0))
+    except Exception:
+        enabled = False
+    try:
+        per_unit = int(row["unit_quota_per_unit"] or 1)
+    except Exception:
+        per_unit = 1
+    per_unit = max(1, min(9999, per_unit))
+    units = []
+    try:
+        raw = json.loads(row["unit_quota_units"] or "[]")
+    except Exception:
+        raw = []
+    if isinstance(raw, list):
+        for x in raw:
+            s = str(x or "").strip()[:60]
+            if s and s not in units:
+                units.append(s)
+    return {"enabled": enabled, "per_unit": per_unit,
+            "field_id": str(row["unit_field_id"] or "").strip(), "units": units}
+
+
+def _unit_quota_sql(uq):
+    return (1 if uq["enabled"] else 0, uq["per_unit"], json.dumps(uq["units"], ensure_ascii=False), uq["field_id"])
+
+
 def list_templates():
     with connect() as c:
         rows = c.execute(
             """SELECT t.id, t.name, t.description, t.fields, t.created_at, t.updated_at,
+                      t.unit_quota_enabled, t.unit_quota_per_unit, t.unit_quota_units, t.unit_field_id,
                       (SELECT COUNT(*) FROM records r WHERE r.template_id = t.id AND r.deleted_at IS NULL AND r.pending = 0) AS record_count
                FROM templates t ORDER BY t.id""").fetchall()
     out = []
@@ -519,6 +606,7 @@ def list_templates():
             d["fields"] = json.loads(d["fields"] or "[]")
         except Exception:
             d["fields"] = []
+        d["unit_quota"] = _unit_quota_from_row(d)
         out.append(d)
     return out
 
@@ -542,13 +630,16 @@ def _check_template_name(c, name, exclude_id=None):
     return name
 
 
-def create_template(name, description="", fields=None):
+def create_template(name, description="", fields=None, unit_quota=None):
     fields = normalize_fields(fields if fields is not None else [])
+    uq = normalize_unit_quota(unit_quota if unit_quota is not None else {}, fields)
+    qc = _unit_quota_sql(uq)
     ts = now_str()
     with connect() as c:
         name = _check_template_name(c, name)
-        cur = c.execute("INSERT INTO templates(name, description, fields, created_at, updated_at) VALUES (?,?,?,?,?)",
-                        (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), ts, ts))
+        cur = c.execute(
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
         tid = cur.lastrowid
     return get_template(tid)
 
@@ -561,18 +652,37 @@ def get_template(tid):
         d["fields"] = json.loads(d["fields"] or "[]")
     except Exception:
         d["fields"] = []
+    d["unit_quota"] = _unit_quota_from_row(d)
     return d
 
 
-def update_template(tid, name, description="", fields=None):
+def update_template(tid, name, description="", fields=None, unit_quota=None):
     fields = normalize_fields(fields if fields is not None else [])
     ts = now_str()
     with connect() as c:
-        _template_row(c, tid)
+        row = _template_row(c, tid)
+        raw_q = _unit_quota_from_row(row) if unit_quota is None else unit_quota
+        uq = normalize_unit_quota(raw_q, fields)
+        qc = _unit_quota_sql(uq)
         name = _check_template_name(c, name, exclude_id=tid)
-        c.execute("UPDATE templates SET name=?, description=?, fields=?, updated_at=? WHERE id=?",
-                  (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), ts, tid))
+        c.execute("UPDATE templates SET name=?, description=?, fields=?, unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  (name, (description or "").strip()[:300], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, tid))
     return get_template(tid)
+
+
+def update_template_unit_quota(tid, unit_quota):
+    """仅更新模板的单位配额配置（表单设计页 / 填报设置页双向同步用）。"""
+    with connect() as c:
+        row = _template_row(c, tid)
+        try:
+            fields = json.loads(row["fields"] or "[]")
+        except Exception:
+            fields = []
+        uq = normalize_unit_quota(unit_quota, fields)
+        qc = _unit_quota_sql(uq)
+        c.execute("UPDATE templates SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  (qc[0], qc[1], qc[2], qc[3], now_str(), tid))
+    return uq
 
 
 def delete_template(tid, archive=True):
@@ -731,11 +841,24 @@ def duplicate_template(tid):
             name = "%s（副本%d）" % (src["name"], i)
             i += 1
         fields = normalize_fields(json.loads(src["fields"] or "[]"))
+        id_map = {}
         for f in fields:
-            f["id"] = "f_" + uuid.uuid4().hex[:10]
+            old_id = f["id"]
+            new_id = "f_" + uuid.uuid4().hex[:10]
+            id_map[old_id] = new_id
+            f["id"] = new_id
+        uq_raw = _unit_quota_from_row(src)
+        if uq_raw.get("field_id"):
+            uq_raw["field_id"] = id_map.get(uq_raw["field_id"], "")
+        try:
+            uq = normalize_unit_quota(uq_raw, fields)
+        except ValueError:
+            uq = default_unit_quota()
+        qc = _unit_quota_sql(uq)
         ts = now_str()
-        cur = c.execute("INSERT INTO templates(name, description, fields, created_at, updated_at) VALUES (?,?,?,?,?)",
-                        (name[:40], src["description"], json.dumps(fields, ensure_ascii=False), ts, ts))
+        cur = c.execute(
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (name[:40], src["description"], json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
         nid = cur.lastrowid
     return get_template(nid)
 
@@ -2813,7 +2936,8 @@ def import_transfer(payload, mode="merge"):
 
 def export_template_package(tid, include_records=False):
     t = get_template(tid)
-    block = {"name": t["name"], "description": t.get("description") or "", "fields": t["fields"], "records": []}
+    block = {"name": t["name"], "description": t.get("description") or "", "fields": t["fields"],
+             "unit_quota": t.get("unit_quota") or default_unit_quota(), "records": []}
     if include_records:
         with connect() as c:
             rows = c.execute("SELECT data, created_at, updated_at FROM records WHERE template_id=? AND deleted_at IS NULL AND pending=0 ORDER BY id",
@@ -2837,6 +2961,11 @@ def import_template_package(payload):
         raise ValueError("模板包中的字段定义无效：%s" % e)
     if not fields:
         raise ValueError("模板包中没有任何字段")
+    try:
+        uq = normalize_unit_quota(raw.get("unit_quota") or {}, fields)
+    except ValueError:
+        uq = default_unit_quota()
+    qc = _unit_quota_sql(uq)
     stats = {"renamed": False, "records_imported": 0, "records_skipped": 0,
              "attachments_imported": 0, "attachments_skipped": 0}
     ts = now_str()
@@ -2853,8 +2982,9 @@ def import_template_package(payload):
                 suffix = "（导入%d）" % k
                 new_name = (name[:40 - len(suffix)] + suffix)[:40]
                 k += 1
-        cur = c.execute("INSERT INTO templates(name, description, fields, created_at, updated_at) VALUES (?,?,?,?,?)",
-                        (new_name, desc, json.dumps(fields, ensure_ascii=False), ts, ts))
+        cur = c.execute(
+            "INSERT INTO templates(name, description, fields, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (new_name, desc, json.dumps(fields, ensure_ascii=False), qc[0], qc[1], qc[2], qc[3], ts, ts))
         tid = cur.lastrowid
         tpl_obj["id"] = tid
         uid_map, att_n, att_skip = _import_attachments_in_conn(c, payload.get("attachments"))
@@ -2890,7 +3020,7 @@ def import_template_package(payload):
 LOG_ACTIONS = [("create", "新增记录"), ("update", "编辑记录"), ("overwrite", "导入覆盖"), ("import", "导入新增"),
                ("guest", "游客提交"), ("fill_sync", "队员同步入库"), ("fill_pending", "队员提交待确认"),
                ("confirm", "确认入库"), ("delete", "移入回收站"), ("delete_request", "申请删除"),
-               ("restore", "恢复记录"), ("purge", "彻底删除")]
+               ("restore", "恢复记录"), ("purge", "彻底删除"), ("fill_edit", "队员修改已同步记录")]
 LOG_ACTION_LABELS = dict(LOG_ACTIONS)
 
 

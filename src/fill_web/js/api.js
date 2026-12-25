@@ -240,5 +240,21 @@
     return jsonRequest('POST', api.apiUrl(baseUrl, '/returns/ack'), { record_uids: recordUids || [] }, token, 10000);
   };
 
+  /* 拉取自己已入库的提交记录（卸载重装 / 换机后经局域网恢复「已同步」记录） */
+  api.mySubmissions = function (baseUrl, token, limit) {
+    var url;
+    try {
+      url = api.apiUrl(baseUrl, '/my/submissions');
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return jsonRequest('POST', url, { limit: limit || 500 }, token, 15000).then(function (data) {
+      if (!data || data.ok === false || !Array.isArray(data.items)) {
+        throw api.makeError('BAD_RESPONSE', '我的提交响应异常', 200, data);
+      }
+      return data;
+    });
+  };
+
   MF.api = api;
 })();

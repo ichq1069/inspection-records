@@ -122,33 +122,58 @@ def _make_package(fid, name, description, version, h, published_at, fields, auto
     }
 
 
-def publish_form(template_id):
-    """发布 / 更新发布：生成不可变快照；内容 hash 未变且仍在发布中则不变更版本。"""
+def _template_quota(tpl):
+    """模板级单位配额（表单设计页配置）；配置无效时回退未启用，避免阻断发布。"""
+    try:
+        return db.normalize_unit_quota(tpl.get("unit_quota") or {}, tpl.get("fields") or [])
+    except Exception:
+        return db.default_unit_quota()
+
+
+def _uq_sql_cols(uq):
+    return (1 if uq.get("enabled") else 0, max(1, int(uq.get("per_unit") or 1)),
+            json.dumps(list(uq.get("units") or []), ensure_ascii=False), str(uq.get("field_id") or ""))
+
+
+def publish_form(template_id, apply_unit_quota=False):
+    """发布 / 更新发布：生成不可变快照；内容 hash 未变且仍在发布中则不变更版本。
+
+    apply_unit_quota=True（来自表单设计页保存）时把模板级单位配额同步到已发布表单；
+    首次发布始终使用模板级单位配额作为初始配置。
+    """
     tpl = db.get_template(template_id)
     name = str(tpl.get("name") or "").strip()[:60]
     desc = str(tpl.get("description") or "").strip()[:300]
     fields = [_field_for_publish(f) for f in (tpl.get("fields") or [])]
     if not fields:
         raise ValueError("该模板还没有字段，无法发布")
+    tpl_uq = _template_quota(tpl)
+    qu = _uq_sql_cols(tpl_uq)
     h = _form_hash(name, desc, fields)
     now = iso_now()
     with db.connect() as c:
         row = c.execute("SELECT * FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
         if row is None:
             fid = "f_" + secrets.token_hex(6)
-            form = {"id": fid, "name": name, "description": desc, "version": 1, "hash": h,
-                    "published_at": now, "fields": fields}
             pkg = _make_package(fid, name, desc, 1, h, now, fields, auto_sync=True)
             pkg_text = json.dumps(pkg, ensure_ascii=False)
-            c.execute("INSERT INTO fill_forms(id, template_id, name, version, hash, package_json, published, published_at, updated_at) VALUES (?,?,?,?,?,?,1,?,?)",
-                      (fid, template_id, name, 1, h, pkg_text, now, now))
+            c.execute("INSERT INTO fill_forms(id, template_id, name, version, hash, package_json, published, published_at, updated_at, unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id) VALUES (?,?,?,?,?,?,1,?,?,?,?,?,?)",
+                      (fid, template_id, name, 1, h, pkg_text, now, now, qu[0], qu[1], qu[2], qu[3]))
             c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                       (fid, 1, h, pkg_text, now))
-            return {"ok": True, "form_id": fid, "version": 1, "changed": True, "created": True, "hash": h}
+            return {"ok": True, "form_id": fid, "version": 1, "changed": True, "created": True, "hash": h, "unit_quota": tpl_uq}
         fid = row["id"]
         prev_version = int(row["version"])
+        quota_changed = False
+        if apply_unit_quota:
+            old_uq = _unit_quota_public(row)
+            if old_uq != tpl_uq:
+                c.execute("UPDATE fill_forms SET unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
+                          (qu[0], qu[1], qu[2], qu[3], now, fid))
+                quota_changed = True
         if row["hash"] == h and int(row["published"]) == 1:
-            return {"ok": True, "form_id": fid, "version": prev_version, "changed": False, "created": False, "hash": h}
+            return {"ok": True, "form_id": fid, "version": prev_version, "changed": False, "created": False,
+                    "hash": h, "unit_quota_updated": quota_changed}
         version = prev_version + 1
         try:
             keep_auto = bool(int(row["auto_sync"])) if "auto_sync" in row.keys() else True
@@ -160,7 +185,8 @@ def publish_form(template_id):
                   (name, version, h, pkg_text, now, now, fid))
         c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                   (fid, version, h, pkg_text, now))
-        return {"ok": True, "form_id": fid, "version": version, "changed": True, "created": False, "hash": h}
+        return {"ok": True, "form_id": fid, "version": version, "changed": True, "created": False,
+                "hash": h, "unit_quota_updated": quota_changed}
 
 
 def withdraw_form(template_id):
@@ -411,8 +437,15 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
                       (ver, pkg_text, now, now, row["id"]))
             c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                       (row["id"], ver, row["hash"], pkg_text, now))
-            return {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public}
-    return {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public}
+            res_out = {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public}
+        else:
+            res_out = {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public}
+    if any(x is not None for x in (unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id)):
+        try:
+            db.update_template_unit_quota(template_id, uq_public)
+        except Exception:
+            pass
+    return res_out
 
 
 # ---------------------------------------------------------------------------
@@ -1005,6 +1038,90 @@ def returns_for_member(member_id):
     return items
 
 
+def _form_snapshot_for(form_id, version):
+    """取指定版本的不可变表单快照；旧版本缺失时回退最新并返回 fallback 标记。"""
+    with db.connect() as cc:
+        vrow = cc.execute("SELECT package_json FROM fill_form_versions WHERE form_id=? AND version=?",
+                          (form_id, version)).fetchone()
+        fallback = False
+        if vrow is None:
+            vrow = cc.execute("SELECT package_json FROM fill_form_versions WHERE form_id=? ORDER BY version DESC LIMIT 1",
+                              (form_id,)).fetchone()
+            fallback = vrow is not None
+    if vrow is None:
+        return None, True
+    try:
+        return json.loads(vrow["package_json"]).get("form"), fallback
+    except Exception:
+        return None, True
+
+
+def my_submissions(member_id, limit=500):
+    """返回某队员已入库（accepted）的提交记录，供 App 重装 / 换机后经局域网拉回「我的记录」。
+    附件字段转换为带 remote 标记的附件元数据（可查看文件名 / 大小，编辑时无需重新上传未改动附件）；
+    若记录已被管理员移入回收站或彻底删除，仍返回最后一次接收的数据并标记 record_deleted。"""
+    try:
+        lim = max(1, min(1000, int(limit or 500)))
+    except Exception:
+        lim = 500
+    with db.connect() as c:
+        rows = c.execute(
+            "SELECT s.*, r.data AS rec_data, r.updated_at AS rec_updated_at, r.pending AS rec_pending, "
+            "r.deleted_at AS rec_deleted_at FROM fill_submissions s LEFT JOIN records r ON r.id = s.record_id "
+            "WHERE s.member_id=? AND s.status='accepted' "
+            "ORDER BY COALESCE(NULLIF(s.revised_at,''), s.received_at) DESC, s.rowid DESC LIMIT ?",
+            (int(member_id), lim)).fetchall()
+    items = []
+    for r in rows:
+        fid_v = int(r["form_version"] or 0)
+        form, fallback = _form_snapshot_for(r["form_id"], fid_v)
+        fields = (form or {}).get("fields") or []
+        rec_data = None
+        if r["rec_data"] is not None:
+            try:
+                rec_data = json.loads(r["rec_data"] or "{}")
+            except Exception:
+                rec_data = None
+        record_deleted = bool(r["rec_deleted_at"]) or (r["record_id"] is not None and rec_data is None)
+        data = {}
+        if isinstance(rec_data, dict):
+            data = dict(rec_data)
+            for f in fields:
+                f_id, f_type = f.get("id"), f.get("type")
+                if f_type not in ("image", "file") or f_id not in data:
+                    continue
+                vals = data.get(f_id)
+                if isinstance(vals, list):
+                    metas = []
+                    for uid in vals:
+                        m = _attachment_meta_for_return(str(uid))
+                        if m:
+                            metas.append(m)
+                    data[f_id] = metas
+        if not data:
+            try:
+                data = json.loads(r["data_json"] or "{}")
+            except Exception:
+                data = {}
+        items.append({
+            "record_uid": r["record_uid"],
+            "record_id": int(r["record_id"]) if r["record_id"] else None,
+            "form_id": r["form_id"],
+            "form_name": r["form_name"] or (form or {}).get("name") or "",
+            "form_version": fid_v or 1,
+            "filled_at": r["filled_at"] or "",
+            "received_at": r["received_at"] or "",
+            "revised_at": r["revised_at"] or "",
+            "record_updated_at": r["rec_updated_at"] or "",
+            "record_deleted": record_deleted,
+            "pending": int(r["rec_pending"] or 0),
+            "data": data,
+            "form": form,
+            "snapshot_fallback": bool(fallback),
+        })
+    return items
+
+
 def ack_returns(member_id, record_uids):
     n = 0
     with db.connect() as c:
@@ -1132,8 +1249,23 @@ def _cleanup_attachments(uids):
         pass
 
 
+def _collect_attachment_uids(obj, out=None):
+    if out is None:
+        out = set()
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _collect_attachment_uids(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_attachment_uids(v, out)
+    elif isinstance(obj, str):
+        if db.ATTACHMENT_UID_RE.match(obj):
+            out.add(obj)
+    return out
+
+
 def receive_record(member, rec, uploads=None, auto_import=None, platform="", app_version="", device_name=""):
-    """处理一条提交记录：幂等去重 → 按提交版本快照校验 → 存附件 → 入库/待确认；返回单条回执。"""
+    """处理一条提交记录：幂等去重 / 修改已同步记录（revise）→ 按提交版本快照校验 → 存附件 → 入库/更新；返回单条回执。"""
     uploads = uploads or {}
     if not isinstance(rec, dict):
         return {"record_uid": "", "status": "rejected", "code": "INVALID_DATA", "message": "记录格式不正确"}
@@ -1151,14 +1283,42 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         return {"record_uid": record_uid, "status": "rejected", "code": "INVALID_DATA", "message": "记录内容过大"}
     attachments_meta = _attachments_meta(data)
     ph = _payload_hash(form_id, form_version, data, attachments_meta)
+    revise_requested = bool(rec.get("revise"))
+    base_stamp = str(rec.get("base_stamp") or "").strip()[:40]
 
-    # 1) 幂等：已接收过的 record_uid 直接回执；此前被拒收的重新评估
+    # 1) 幂等 / 修订：已接收过的 record_uid 普通提交直接回执；revise=True 且为同一队员则进入更新流程
+    revising = False
+    existing = None
     with db.connect() as c:
         ex = c.execute("SELECT * FROM fill_submissions WHERE record_uid=?", (record_uid,)).fetchone()
         if ex is not None and ex["status"] == "accepted":
-            return {"record_uid": record_uid, "status": "duplicate", "record_id": ex["record_id"],
-                    "content_mismatch": bool(ex["payload_hash"] and ex["payload_hash"] != ph)}
-        if ex is not None:
+            if not revise_requested:
+                _dup_stamp = ""
+                if ex["record_id"]:
+                    _dr = c.execute("SELECT updated_at FROM records WHERE id=?", (ex["record_id"],)).fetchone()
+                    if _dr is not None:
+                        _dup_stamp = _dr["updated_at"] or ""
+                return {"record_uid": record_uid, "status": "duplicate", "record_id": ex["record_id"],
+                        "record_updated_at": _dup_stamp,
+                        "content_mismatch": bool(ex["payload_hash"] and ex["payload_hash"] != ph)}
+            if int(ex["member_id"] or 0) != int(member.get("id") or 0):
+                return {"record_uid": record_uid, "status": "rejected", "code": "FORBIDDEN",
+                        "message": "只能修改自己提交的记录"}
+            revising = True
+            existing = dict(ex)
+            if existing.get("payload_hash") == ph and int(existing.get("form_version") or 0) == form_version:
+                _nc_stamp = ""
+                if existing.get("record_id"):
+                    _nr = c.execute("SELECT updated_at FROM records WHERE id=?", (existing.get("record_id"),)).fetchone()
+                    if _nr is not None:
+                        _nc_stamp = _nr["updated_at"] or ""
+                return {"record_uid": record_uid, "status": "updated", "record_id": existing.get("record_id"),
+                        "record_updated_at": _nc_stamp,
+                        "revised_at": existing.get("revised_at") or "", "nochange": True}
+        elif ex is not None:
+            if revise_requested and int(ex["member_id"] or 0) != int(member.get("id") or 0):
+                return {"record_uid": record_uid, "status": "rejected", "code": "FORBIDDEN",
+                        "message": "只能修改自己提交的记录"}
             c.execute("DELETE FROM fill_submissions WHERE record_uid=?", (record_uid,))
 
     # 2) 表单与版本快照（优先按提交携带的 form_version；缺省回退最新快照）
@@ -1171,8 +1331,9 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 vrow = c.execute("SELECT * FROM fill_form_versions WHERE form_id=? ORDER BY version DESC LIMIT 1", (form_id,)).fetchone()
     if frow is None or vrow is None:
         msg = "表单不存在或从未发布"
-        _save_rejected(record_uid, member, form_id, "", form_version, data, attachments_meta, filled_at, ph,
-                       platform, app_version, device_name, "FORM_UNKNOWN", msg)
+        if not revising:
+            _save_rejected(record_uid, member, form_id, "", form_version, data, attachments_meta, filled_at, ph,
+                           platform, app_version, device_name, "FORM_UNKNOWN", msg)
         return {"record_uid": record_uid, "status": "rejected", "code": "FORM_UNKNOWN", "message": msg}
 
     form = json.loads(vrow["package_json"]).get("form") or {}
@@ -1181,7 +1342,30 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     unit_cfg = _unit_quota_public(frow)
     unit_name_pre = _unit_name_from_data(fields, data, unit_cfg.get("field_id") or "")
 
-    # 2.5) 每人限填份数（配额）：只统计 accepted 的提交（退回 / 拒收不占名额）
+    def _reject(code, msg, unit_name=""):
+        if revising:
+            return {"record_uid": record_uid, "status": "rejected", "code": code, "message": msg}
+        _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
+                       ph, platform, app_version, device_name, code, msg, unit_name=unit_name)
+        return {"record_uid": record_uid, "status": "rejected", "code": code, "message": msg}
+
+    # 2.2) 修改已同步记录：原记录必须仍存在、未被删除，且自设备上次同步后未被管理员 / 其他设备修改
+    old_record = None
+    if revising:
+        try:
+            _rid0 = int(existing.get("record_id"))
+        except Exception:
+            _rid0 = 0
+        if _rid0 > 0:
+            with db.connect() as c:
+                rr = c.execute("SELECT * FROM records WHERE id=?", (_rid0,)).fetchone()
+            old_record = dict(rr) if rr is not None else None
+        if old_record is None or old_record.get("deleted_at"):
+            return _reject("RECORD_DELETED", "原记录已被管理员移入回收站或删除，无法修改；请重新填写一条新记录")
+        if base_stamp and str(old_record.get("updated_at") or "") != base_stamp:
+            return _reject("STALE_RECORD", "原记录已被管理员或其他设备修改，请先同步最新记录后再编辑")
+
+    # 2.5) 每人限填份数（配额）：只统计 accepted 的提交（退回 / 拒收不占名额；修改自身时排除自身）
     try:
         _quota = int(frow["quota_per_member"] or 0) if "quota_per_member" in frow.keys() else 0
     except Exception:
@@ -1192,19 +1376,14 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                                   (member.get("id"), form_id, record_uid)).fetchone()[0])
         if _used >= _quota:
             _qmsg = "该表单每人最多填报 %d 份，你已提交 %d 份" % (_quota, _used)
-            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                           ph, platform, app_version, device_name, "QUOTA_EXCEEDED", _qmsg)
-            return {"record_uid": record_uid, "status": "rejected", "code": "QUOTA_EXCEEDED", "message": _qmsg}
+            return _reject("QUOTA_EXCEEDED", _qmsg)
 
     # 2.6) 单位配额（如辖区酒店每家限填 1 份）：只统计 accepted 且按 unit_name 计数；退回 / 拒收不占名额
     if unit_cfg.get("enabled"):
         _uper = int(unit_cfg.get("per_unit") or 1)
         _uname = unit_name_pre
         if not _uname:
-            _umsg = "该表单按受检单位控制名额，请填写受检单位"
-            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                           ph, platform, app_version, device_name, "UNIT_REQUIRED", _umsg, unit_name="")
-            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_REQUIRED", "message": _umsg}
+            return _reject("UNIT_REQUIRED", "该表单按受检单位控制名额，请填写受检单位", unit_name="")
         if unit_cfg.get("units"):
             _allowed = list(unit_cfg["units"])
         else:
@@ -1213,10 +1392,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
             except Exception:
                 _allowed = []
         if _uname not in set(_allowed):
-            _umsg = "「%s」不在本次可填报的单位名单中" % _uname
-            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                           ph, platform, app_version, device_name, "UNIT_NOT_IN_LIST", _umsg, unit_name=_uname)
-            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_NOT_IN_LIST", "message": _umsg}
+            return _reject("UNIT_NOT_IN_LIST", "「%s」不在本次可填报的单位名单中" % _uname, unit_name=_uname)
         with db.connect() as c:
             _uused = int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE form_id=? AND status='accepted' AND unit_name=? AND record_uid<>?",
                                    (form_id, _uname, record_uid)).fetchone()[0])
@@ -1225,9 +1401,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 _umsg = "「%s」已填报，每个单位最多填报 1 份" % _uname
             else:
                 _umsg = "「%s」最多填报 %d 份，已提交 %d 份" % (_uname, _uper, _uused)
-            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                           ph, platform, app_version, device_name, "UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
-            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_QUOTA_EXCEEDED", "message": _umsg}
+            return _reject("UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
 
     # 3) 附件落库 + 按快照字段清洗校验
     new_data = dict(data)
@@ -1257,7 +1431,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                     raise FillReject("INVALID_DATA", "「%s」存在无效的附件编号" % label)
                 up = uploads.get(uid)
                 if not up or not up.get("data"):
-                    # 管理员退回后重新提交：附件仍在主程序（沿用原附件 uid），无需设备重新上传
+                    # 管理员退回 / 修改已同步记录：附件仍在主程序（沿用原附件 uid），无需设备重新上传
                     try:
                         _ex = db.get_attachment_meta(uid)
                     except Exception:
@@ -1280,22 +1454,51 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         clean = db.clean_record_data({"id": frow["template_id"], "name": form_name, "fields": fields}, new_data)
     except FillReject as e:
         _cleanup_attachments(created_uids)
-        _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                       ph, platform, app_version, device_name, e.code, e.message)
-        return {"record_uid": record_uid, "status": "rejected", "code": e.code, "message": e.message}
+        return _reject(e.code, e.message, unit_name=unit_name_pre)
     except ValueError as e:
         _cleanup_attachments(created_uids)
-        _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                       ph, platform, app_version, device_name, "INVALID_DATA", str(e)[:200])
-        return {"record_uid": record_uid, "status": "rejected", "code": "INVALID_DATA", "message": str(e)[:200]}
+        return _reject("INVALID_DATA", str(e)[:200], unit_name=unit_name_pre)
     except Exception as e:
         applog.log_error("fill receive validate", e)
         _cleanup_attachments(created_uids)
-        _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                       ph, platform, app_version, device_name, "SERVER_ERROR", "主程序校验数据失败，请稍后重试")
-        return {"record_uid": record_uid, "status": "rejected", "code": "SERVER_ERROR", "message": "主程序校验数据失败，请稍后重试"}
+        return _reject("SERVER_ERROR", "主程序校验数据失败，请稍后重试", unit_name=unit_name_pre)
 
-    # 4) 写收件行（占位 accepted），再入库
+    # 4) 修改已同步记录：更新原 records 行并写改动日志，保留 record_id；清理不再引用的旧附件
+    if revising:
+        rid = int(old_record["id"])
+        try:
+            old_clean = json.loads(old_record.get("data") or "{}")
+        except Exception:
+            old_clean = {}
+        pending = int(old_record.get("pending") or 0)
+        ts = db.now_str()
+        ts_iso = iso_now()
+        try:
+            with db.connect() as c:
+                c.execute("UPDATE records SET template_id=?, data=?, updated_at=?, owner_name=? WHERE id=?",
+                          (frow["template_id"], json.dumps(clean, ensure_ascii=False), ts, member.get("name") or "", rid))
+                detail = "队员「%s」修改已同步记录（表单 v%s，填报时间 %s），共 %d 个字段" % (
+                    member.get("name") or "未知队员", form_version, (filled_at or existing.get("filled_at") or ts)[:19], len(fields))
+                db._log_change(c, rid, frow["template_id"], "fill_edit", db.summarize(fields, clean, 80), detail, old_clean, clean, ts)
+                if not pending:
+                    db._ingest_units_from_record(c, fields, clean, ts)
+                c.execute(
+                    "UPDATE fill_submissions SET form_name=?, form_version=?, data_json=?, attachments_json=?, filled_at=?, payload_hash=?, message='', unit_name=?, revised_at=? WHERE record_uid=?",
+                    (form_name, form_version, json.dumps(data, ensure_ascii=False), json.dumps(attachments_meta, ensure_ascii=False),
+                     filled_at or (existing.get("filled_at") or ""), ph, unit_name_pre, ts_iso, record_uid))
+        except Exception as e:
+            applog.log_error("fill receive revise_record", e)
+            _cleanup_attachments(created_uids)
+            return {"record_uid": record_uid, "status": "rejected", "code": "SERVER_ERROR", "message": "主程序修改记录失败，请稍后重试"}
+        old_uids = _collect_attachment_uids(old_clean)
+        new_uids = _collect_attachment_uids(clean)
+        removed = old_uids - new_uids
+        if removed:
+            _cleanup_attachments(removed)
+        return {"record_uid": record_uid, "status": "updated", "record_id": rid, "revised_at": ts_iso,
+                "record_updated_at": ts}
+
+    # 4b) 新记录：写收件行（占位 accepted），再入库
     pending = 0 if (get_auto_import() if auto_import is None else bool(auto_import)) else 1
     try:
         with db.connect() as c:
@@ -1319,7 +1522,8 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         rid = int(rec_row["id"])
         with db.connect() as c:
             c.execute("UPDATE fill_submissions SET record_id=? WHERE record_uid=?", (rid, record_uid))
-        return {"record_uid": record_uid, "status": "accepted", "record_id": rid}
+        return {"record_uid": record_uid, "status": "accepted", "record_id": rid,
+                "record_updated_at": rec_row.get("updated_at") or ""}
     except Exception as e:
         applog.log_error("fill receive create_record", e)
         _cleanup_attachments(created_uids)

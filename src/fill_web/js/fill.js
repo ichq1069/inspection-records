@@ -271,7 +271,14 @@
     if (!units.length && session && Array.isArray(session.units)) {
       units = session.units.map(function (u) { return util.trim(u && u.name != null ? String(u.name) : ''); }).filter(function (x) { return !!x; });
     }
-    var used = (uq.used && typeof uq.used === 'object') ? uq.used : {};
+    var used = {};
+    var rawUsed = (uq.used && typeof uq.used === 'object') ? uq.used : {};
+    Object.keys(rawUsed).forEach(function (k) { used[k] = Number(rawUsed[k]) || 0; });
+    /* 编辑已同步记录 / 修改已同步记录时，服务端统计配额会排除该记录自身，前端同步排除 */
+    if (session && session.excludeUnit) {
+      var exName = util.trim(String(session.excludeUnit));
+      if (exName && used[exName] > 0) used[exName] = used[exName] - 1;
+    }
     return { per_unit: Math.max(1, Math.floor(Number(uq.per_unit) || 1)), units: units, used: used };
   }
 
@@ -319,6 +326,18 @@
       draftExists: !!o.draftId,
       recordUid: o.recordUid || null,
       preserveExtra: {},
+      originalData: null,
+      originalVersion: 0,
+      originalSnapshot: null,
+      latestSnapshot: null,
+      versionChanged: false,
+      versionDiff: null,
+      snapshotFallback: false,
+      reviseOfAccepted: false,
+      excludeUnit: '',
+      baseStamp: '',
+      dropExtra: false,
+      syncedRecord: null,
       errors: {},
       doms: {},
       objectUrls: {},
@@ -376,10 +395,122 @@
     var base = initialData(form, currentMemberName(), util.todayStr());
     var merged = mergeLoadedData(form, base, rec.data);
     var session = makeSession({
-      mode: 'record', form: form, data: merged.data, units: units, backTarget: '#/outbox',
+      mode: 'record', form: form, data: merged.data, units: units, backTarget: '#/records?tab=outbox',
       recordUid: rec.record_uid
     });
+    if (rec.revise) {
+      session.reviseOfAccepted = true;
+      session.excludeUnit = rec.original_unit || '';
+      session.originalData = rec.original_data ? util.clone(rec.original_data) : null;
+      session.originalVersion = Number(rec.original_version) || Number(rec.form_version) || 1;
+      session.baseStamp = rec.base_stamp || '';
+    }
     session.preserveExtra = merged.extra;
+    session.persistedRefs = store.collectUidsFromData(merged.data);
+    return session;
+  }
+
+  /* ---------------- 已同步记录编辑：版本对比 / 内容变更对比 ---------------- */
+
+  function typeName(t) {
+    var map = { text: '单行文本', textarea: '多行文本', number: '数字', date: '日期', select: '下拉单选',
+      radio: '单选', checkbox: '多选', multiselect: '下拉多选', unit: '单位信息', image: '图片', file: '附件' };
+    return map[t] || String(t || '');
+  }
+
+  function unitNameForQuota(form, data) {
+    if (!form || !data || typeof data !== 'object') return '';
+    var uq = form.unit_quota;
+    var fldId = (uq && uq.enabled && uq.field_id) ? String(uq.field_id) : '';
+    var fields = form.fields || [];
+    var target = null;
+    var i;
+    if (fldId) {
+      for (i = 0; i < fields.length; i++) {
+        if (fields[i] && String(fields[i].id) === fldId) { target = fields[i]; break; }
+      }
+    }
+    if (!target) {
+      for (i = 0; i < fields.length; i++) {
+        if (fields[i] && fields[i].type === 'unit') { target = fields[i]; break; }
+      }
+    }
+    if (!target) return '';
+    var v = data[target.id];
+    if (v && typeof v === 'object' && v.name != null) return util.trim(String(v.name));
+    if (typeof v === 'string') return util.trim(v);
+    return '';
+  }
+
+  function diffFormVersions(oldSnap, newSnap) {
+    var oldFields = (oldSnap && Array.isArray(oldSnap.fields)) ? oldSnap.fields : [];
+    var newFields = (newSnap && Array.isArray(newSnap.fields)) ? newSnap.fields : [];
+    var oldMap = {}, newMap = {};
+    oldFields.forEach(function (f) { if (f && f.id) oldMap[f.id] = f; });
+    newFields.forEach(function (f) { if (f && f.id) newMap[f.id] = f; });
+    var added = [], removed = [], changed = [];
+    newFields.forEach(function (nf) {
+      if (!nf || !nf.id) return;
+      var of = oldMap[nf.id];
+      if (!of) { added.push(nf); return; }
+      var msgs = [];
+      if (String(of.label || '') !== String(nf.label || '')) msgs.push('名称：' + (of.label || '') + ' → ' + (nf.label || ''));
+      if (String(of.type || '') !== String(nf.type || '')) msgs.push('类型：' + typeName(of.type) + ' → ' + typeName(nf.type));
+      if (!!of.required !== !!nf.required) msgs.push(!!nf.required ? '改为必填' : '改为非必填');
+      var oo = Array.isArray(of.options) ? of.options : [];
+      var no = Array.isArray(nf.options) ? nf.options : [];
+      if (JSON.stringify(oo) !== JSON.stringify(no)) msgs.push('选项有调整');
+      if (msgs.length) changed.push({ id: nf.id, label: nf.label || nf.id, msgs: msgs });
+    });
+    oldFields.forEach(function (of) {
+      if (of && of.id && !newMap[of.id]) removed.push(of);
+    });
+    return { added: added, removed: removed, changed: changed, changedCount: added.length + removed.length + changed.length };
+  }
+
+  async function buildSyncedSession(uid) {
+    var rec = await store.get('synced', uid);
+    if (!rec) return { error: '已同步记录不存在或已被清理。' };
+    var origSnap = await store.getSnapshot(rec.form_id, rec.form_version);
+    var curForm = null;
+    try { curForm = await store.get('forms', rec.form_id); } catch (e0) { curForm = null; }
+    var exactSnap = (origSnap && Number(origSnap.version) === Number(rec.form_version)) ? origSnap : null;
+    var latestSnap = exactSnap || origSnap || curForm;
+    var versionChanged = false;
+    if (curForm && (Number(curForm.version) || 0) > (Number(rec.form_version) || 0)) {
+      latestSnap = curForm;
+      versionChanged = true;
+    }
+    if (!latestSnap) return { error: '找不到该记录对应的表单定义，无法编辑。' };
+    var form = plainForm(latestSnap);
+    if (curForm && curForm.id === form.id) {
+      form.unit_quota = normalizeUnitQuota(curForm.unit_quota);
+      form.auto_sync = curForm.auto_sync === false ? false : true;
+      form.quota_limit = Math.max(0, Math.floor(Number(curForm.quota_limit) || 0));
+      form.quota_used = Math.max(0, Math.floor(Number(curForm.quota_used) || 0));
+    }
+    var units = await loadUnits();
+    var base = initialData(form, currentMemberName(), util.todayStr());
+    var loaded = (rec.data && typeof rec.data === 'object') ? rec.data : {};
+    var merged = mergeLoadedData(form, base, loaded);
+    var session = makeSession({
+      mode: 'synced', form: form, data: merged.data, units: units,
+      backTarget: '#/detail?uid=' + encodeURIComponent(uid), recordUid: uid
+    });
+    var snapshotFallback = !!rec.snapshot_fallback || (!exactSnap && !!origSnap && Number(origSnap.version) !== Number(rec.form_version));
+    session.syncedRecord = rec;
+    session.originalData = util.clone(loaded);
+    session.originalVersion = Number(rec.form_version) || (origSnap ? Number(origSnap.version) || 1 : 1);
+    session.originalSnapshot = exactSnap;
+    session.latestSnapshot = latestSnap;
+    session.versionChanged = versionChanged;
+    session.snapshotFallback = snapshotFallback;
+    session.versionDiff = (versionChanged && exactSnap) ? diffFormVersions(exactSnap, latestSnap) : { added: [], removed: [], changed: [], changedCount: 0 };
+    session.reviseOfAccepted = true;
+    session.baseStamp = rec.server_stamp || '';
+    session.dropExtra = versionChanged || snapshotFallback;
+    session.excludeUnit = unitNameForQuota(form, loaded);
+    session.preserveExtra = session.dropExtra ? {} : merged.extra;
     session.persistedRefs = store.collectUidsFromData(merged.data);
     return session;
   }
@@ -395,7 +526,7 @@
   }
 
   function scheduleSave(session) {
-    if (session.mode === 'record' || session.finished) return;
+    if (session.mode === 'record' || session.mode === 'synced' || session.finished) return;
     if (session.timer) clearTimeout(session.timer);
     session.timerPending = true;
     session.timer = setTimeout(function () {
@@ -420,7 +551,7 @@
   }
 
   async function doSaveDraft(session, explicit) {
-    if (session.finished || session.mode === 'record') return;
+    if (session.finished || session.mode === 'record' || session.mode === 'synced') return;
     if (!session.draftExists && !explicit && !session.dirty) return;
     var seqAtStart = session.changeSeq;
     var data = collectData(session);
@@ -492,10 +623,12 @@
         data[field.id] = v == null ? '' : String(v);
       }
     }
-    var extra = session.preserveExtra || {};
-    Object.keys(extra).forEach(function (k) {
-      if (!(k in data)) data[k] = util.clone(extra[k]);
-    });
+    if (!session.dropExtra) {
+      var extra = session.preserveExtra || {};
+      Object.keys(extra).forEach(function (k) {
+        if (!(k in data)) data[k] = util.clone(extra[k]);
+      });
+    }
     return data;
   }
 
@@ -1310,6 +1443,178 @@
     }
   }
 
+  function displayValueText(field, v) {
+    var t = field ? field.type : '';
+    var text = '';
+    if (v === undefined || v === null) text = '';
+    else if (t === 'unit') {
+      var u = (typeof v === 'object') ? v : { name: String(v) };
+      var parts = [];
+      if (u.name) parts.push(String(u.name));
+      if (u.address) parts.push('地址：' + u.address);
+      if (u.contact) parts.push('联系人：' + u.contact);
+      if (u.phone) parts.push('电话：' + u.phone);
+      text = parts.join(' / ');
+    } else if (t === 'image' || t === 'file') {
+      var arr = Array.isArray(v) ? v : [];
+      text = arr.map(function (m, i) {
+        if (m && typeof m === 'object') return String(m.name || ('附件' + (i + 1)));
+        return String(m);
+      }).join('、');
+    } else if (Array.isArray(v)) {
+      text = v.map(function (x) { return String(x); }).join('、');
+    } else if (typeof v === 'object') {
+      text = JSON.stringify(v);
+    } else {
+      text = util.trim(String(v));
+    }
+    if (text === '') text = '（空）';
+    if (text.length > 140) text = text.slice(0, 140) + '…';
+    return text;
+  }
+
+  function normalizeCompareValue(field, v) {
+    var t = field ? field.type : '';
+    if (v === undefined || v === null) return '';
+    if (t === 'unit') {
+      var u = (typeof v === 'object') ? v : { name: String(v) };
+      return ['name', 'address', 'contact', 'phone'].map(function (k) {
+        return util.trim(u[k] == null ? '' : String(u[k]));
+      }).join('|');
+    }
+    if (t === 'image' || t === 'file') {
+      var arr = Array.isArray(v) ? v : [];
+      return arr.map(function (m) {
+        if (m && typeof m === 'object') return [m.uid || '', m.name || '', Number(m.size) || 0].join(':');
+        return String(m);
+      }).join('|');
+    }
+    if (Array.isArray(v)) return v.map(function (x) { return String(x); }).join('|');
+    if (typeof v === 'object') return JSON.stringify(v);
+    return util.trim(String(v));
+  }
+
+  function buildChangeList(session, newData) {
+    var newFields = (session.form && session.form.fields) || [];
+    var oldFields = (session.originalSnapshot && Array.isArray(session.originalSnapshot.fields)) ? session.originalSnapshot.fields : [];
+    var oldMap = {}, newMap = {};
+    oldFields.forEach(function (f) { if (f && f.id) oldMap[f.id] = f; });
+    newFields.forEach(function (f) { if (f && f.id) newMap[f.id] = f; });
+    var seen = {}, out = [];
+    function consider(field, presentOld, presentNew) {
+      if (!field || !field.id || seen[field.id]) return;
+      seen[field.id] = true;
+      var ov = session.originalData ? session.originalData[field.id] : undefined;
+      var nv = newData[field.id];
+      if (normalizeCompareValue(field, ov) === normalizeCompareValue(field, nv)) return;
+      var note = '';
+      if (presentOld && !presentNew) note = '字段已从新版本移除';
+      else if (!presentOld && presentNew) note = '新版本新增字段';
+      out.push({
+        id: field.id,
+        label: field.label || field.id,
+        note: note,
+        oldText: presentOld ? displayValueText(field, ov) : '（无）',
+        newText: presentNew ? displayValueText(field, nv) : '（无）'
+      });
+    }
+    newFields.forEach(function (f) {
+      var presentOld = oldFields.length ? !!oldMap[f.id] : true;
+      consider(f, presentOld, true);
+    });
+    oldFields.forEach(function (f) { consider(f, true, false); });
+    if (session.originalData) {
+      Object.keys(session.originalData).forEach(function (k) {
+        if (seen[k]) return;
+        var ov = session.originalData[k], nv = newData[k];
+        if (JSON.stringify(ov) === JSON.stringify(nv)) return;
+        seen[k] = true;
+        out.push({ id: k, label: k, note: '', oldText: displayValueText(null, ov),
+          newText: nv === undefined ? '（无）' : displayValueText(null, nv) });
+      });
+    }
+    return out;
+  }
+
+  function buildVersionDiffCard(session) {
+    var card = h('div', 'card ver-diff-card');
+    card.appendChild(h('div', 'ver-diff-title', '表单版本对比：v' + (session.originalVersion || 1) + ' → v' + session.form.version));
+    if (session.snapshotFallback) {
+      card.appendChild(h('div', 'ver-diff-note', '提示：缺少原版本字段快照，字段差异可能不完整；保存时将按当前表单 v' + session.form.version + ' 校验。'));
+    }
+    if (session.versionChanged) {
+      var vd = session.versionDiff || { added: [], removed: [], changed: [], changedCount: 0 };
+      if (!vd.changedCount && !session.snapshotFallback) card.appendChild(h('div', 'ver-diff-note', '新旧版本字段结构无差异。'));
+      (vd.added || []).forEach(function (f) {
+        card.appendChild(h('div', 'ver-diff-line add', '＋ 新增字段：' + (f.label || f.id) + (f.required ? '（必填）' : '')));
+      });
+      (vd.removed || []).forEach(function (f) {
+        card.appendChild(h('div', 'ver-diff-line del', '－ 移除字段：' + (f.label || f.id) + '（保存后不再保留）'));
+      });
+      (vd.changed || []).forEach(function (c) {
+        card.appendChild(h('div', 'ver-diff-line', '～ ' + (c.label || c.id) + '：' + (c.msgs || []).join('；')));
+      });
+      card.appendChild(h('div', 'ver-diff-note', '按最新表单 v' + session.form.version + ' 编辑：相同字段保留原值，新增字段请补充；保存前会弹出内容变更对比确认。'));
+    }
+    return card;
+  }
+
+  function openDiffSheet(session, data, changes) {
+    var sheet = ui.openSheet('确认修改已同步记录');
+    var body = sheet.body;
+    var vFrom = session.originalVersion || 1;
+    var vTo = session.form.version;
+    body.appendChild(h('div', 'diff-summary', '表单：' + (session.form.name || '未命名表单') + ' · 版本 v' + vFrom +
+      (vTo !== vFrom ? ' → v' + vTo : '') + ' · 内容变更 ' + changes.length + ' 项'));
+    if (session.versionChanged) {
+      var vd = session.versionDiff || { added: [], removed: [], changed: [], changedCount: 0 };
+      var vbox = h('div', 'diff-section');
+      vbox.appendChild(h('div', 'diff-section-title', '表单版本变化（v' + vFrom + ' → v' + vTo + '）'));
+      if (session.snapshotFallback) vbox.appendChild(h('div', 'diff-note', '缺少原版本快照，字段差异可能不完整，仅供参考。'));
+      if (!vd.changedCount && !session.snapshotFallback) vbox.appendChild(h('div', 'diff-note', '新旧版本字段结构无差异（仅版本号变化）。'));
+      (vd.added || []).forEach(function (f) {
+        vbox.appendChild(h('div', 'diff-item diff-added', '＋ 新增字段：' + (f.label || f.id) + (f.required ? '（必填）' : '')));
+      });
+      (vd.removed || []).forEach(function (f) {
+        vbox.appendChild(h('div', 'diff-item diff-removed', '－ 移除字段：' + (f.label || f.id) + '（保存后不再保留）'));
+      });
+      (vd.changed || []).forEach(function (c) {
+        vbox.appendChild(h('div', 'diff-item', '～ ' + (c.label || c.id) + '：' + (c.msgs || []).join('；')));
+      });
+      body.appendChild(vbox);
+    }
+    var cbox = h('div', 'diff-section');
+    cbox.appendChild(h('div', 'diff-section-title', '内容变更（' + changes.length + ' 项）'));
+    if (!changes.length) {
+      cbox.appendChild(h('div', 'diff-note', '字段内容没有变化' + (session.versionChanged ? '，仅按新表单版本提交' : '') + '。'));
+    }
+    changes.forEach(function (c) {
+      var item = h('div', 'diff-change');
+      item.appendChild(h('div', 'diff-change-label', c.label + (c.note ? '（' + c.note + '）' : '')));
+      var od = h('div', 'diff-old', '原：' + c.oldText);
+      var nd = h('div', 'diff-new', '新：' + c.newText);
+      item.appendChild(od);
+      item.appendChild(nd);
+      cbox.appendChild(item);
+    });
+    body.appendChild(cbox);
+    body.appendChild(h('div', 'diff-note', '提交后将更新主程序中原记录（记录编号不变）并写入改动日志；若管理员已修改该记录，会提示先同步最新记录。'));
+    var actions = h('div', 'diff-actions');
+    var cancel = h('button', 'btn btn-ghost', '返回继续编辑');
+    cancel.type = 'button';
+    cancel.addEventListener('click', function () { sheet.close(); });
+    var ok = h('button', 'btn btn-primary', '确认提交修改');
+    ok.type = 'button';
+    ok.addEventListener('click', function () {
+      if (session.submitting) return;
+      sheet.close();
+      finishSubmit(session, data);
+    });
+    actions.appendChild(cancel);
+    actions.appendChild(ok);
+    body.appendChild(actions);
+  }
+
   async function submit() {
     var session = F;
     if (!session || session.submitting || session.finished) return;
@@ -1327,22 +1632,59 @@
       showErrors(session, errs);
       return;
     }
+    var data = collectData(session);
+    if (session.mode === 'synced') {
+      var changes = buildChangeList(session, data);
+      if (!changes.length && !session.versionChanged) {
+        ui.toast('内容没有变化，无需提交', 'info');
+        return;
+      }
+      openDiffSheet(session, data, changes);
+      return;
+    }
+    await finishSubmit(session, data);
+  }
+
+  async function finishSubmit(session, data) {
+    if (!session || session.submitting || session.finished) return;
+    if (F !== session) return;
     session.submitting = true;
     clearTimer(session);
     setSubmitting(session, true);
     try {
-      var data = collectData(session);
       var now = util.isoWithOffset(new Date());
       var prev = null;
-      if (session.mode === 'record') {
+      if (session.mode === 'record' || session.mode === 'synced') {
         prev = await store.get('outbox', session.recordUid);
-        if (!prev) throw new Error('原待同步记录不存在，可能已被删除或已同步');
-        if (prev.status === 'uploading') throw new Error('该记录正在同步中，请稍后再试');
+        if (session.mode === 'record') {
+          if (!prev) throw new Error('原待同步记录不存在，可能已被删除或已同步');
+          if (prev.status === 'uploading') throw new Error('该记录正在同步中，请稍后再试');
+        } else if (prev && prev.status === 'uploading') {
+          throw new Error('该记录正在同步中，请稍后再试');
+        }
       }
       var record;
       if (prev) {
         record = Object.assign({}, prev, { data: data, status: 'pending', last_error: '', updated_at: now });
         if (record.attempts === null || record.attempts === undefined) record.attempts = 0;
+      } else if (session.mode === 'synced') {
+        record = {
+          record_uid: session.recordUid,
+          form_id: session.form.id,
+          form_version: session.form.version,
+          filled_at: (session.syncedRecord && session.syncedRecord.filled_at) || now,
+          data: data,
+          status: 'pending',
+          revise: true,
+          base_stamp: session.baseStamp || '',
+          original_version: session.originalVersion || (session.syncedRecord && session.syncedRecord.form_version) || session.form.version,
+          original_unit: session.excludeUnit || '',
+          original_data: session.originalData ? util.clone(session.originalData) : null,
+          attempts: 0,
+          last_error: '',
+          created_at: now,
+          updated_at: now
+        };
       } else {
         record = {
           record_uid: util.uuidV4(),
@@ -1372,15 +1714,31 @@
       teardownDom(session);
       if (F === session) F = null;
       if (MF.app && MF.app.refreshBadge) MF.app.refreshBadge();
-      ui.toast(prev ? '修改已保存，等待同步' : '已保存，待同步 1 条', 'ok');
-      MF.app.navigate(prev ? '#/outbox' : '#/home');
+      var target;
+      if (session.mode === 'synced') {
+        ui.toast('修改已保存，正在同步…', 'ok');
+        target = '#/records?tab=outbox';
+      } else if (prev) {
+        ui.toast('修改已保存，等待同步', 'ok');
+        target = '#/records?tab=outbox';
+      } else {
+        ui.toast('已保存，待同步 1 条', 'ok');
+        target = '#/home';
+      }
+      MF.app.navigate(target);
+      if (session.mode === 'synced') {
+        setTimeout(function () {
+          try {
+            if (store.pairedIdentity() && MF.sync && !MF.sync.isRunning()) MF.app.startSync();
+          } catch (e3) { /* 忽略 */ }
+        }, 220);
+      }
     } catch (e) {
       session.submitting = false;
       setSubmitting(session, false);
-      ui.toast((session.mode === 'record' ? '保存失败：' : '提交失败：') + errMsg(e), 'err');
+      ui.toast((session.mode === 'record' || session.mode === 'synced' ? '保存失败：' : '提交失败：') + errMsg(e), 'err');
     }
   }
-
   /* ---------------- 挂载与生命周期 ---------------- */
 
   function mount(session, container) {
@@ -1390,10 +1748,16 @@
     var titleRow = h('div', 'fill-title-row');
     titleRow.appendChild(h('span', 'fill-title', session.form.name || '未命名表单'));
     titleRow.appendChild(h('span', 'ver', 'v' + session.form.version));
-    if (session.mode === 'record') titleRow.appendChild(h('span', 'badge badge-pending', '编辑待同步'));
+    if (session.mode === 'record') titleRow.appendChild(h('span', 'badge badge-pending', session.reviseOfAccepted ? '修改已同步' : '编辑待同步'));
+    if (session.mode === 'synced') {
+      titleRow.appendChild(h('span', 'badge badge-info', session.versionChanged ? ('按最新 v' + session.form.version + ' 编辑') : '编辑已同步'));
+    }
     head.appendChild(titleRow);
     if (session.form.description) head.appendChild(h('div', 'fill-desc', String(session.form.description)));
     page.appendChild(head);
+    if (session.mode === 'synced' && (session.versionChanged || session.snapshotFallback)) {
+      page.appendChild(buildVersionDiffCard(session));
+    }
     var fieldsWrap = h('div', 'fields');
     var fields = session.form.fields || [];
     if (!fields.length) fieldsWrap.appendChild(h('div', 'field-empty-hint', '该表单没有可填写的字段，可直接提交。'));
@@ -1407,10 +1771,17 @@
     var bar = h('div', 'fill-bar');
     var inner = h('div', 'fill-bar-inner');
     var leftBtn, rightBtn;
-    if (session.mode === 'record') {
+    if (session.mode === 'synced') {
       leftBtn = h('button', 'btn btn-ghost', '取消');
       leftBtn.type = 'button';
-      leftBtn.addEventListener('click', function () { MF.app.navigate('#/outbox'); });
+      leftBtn.addEventListener('click', function () { MF.app.navigate(session.backTarget || '#/records?tab=synced'); });
+      rightBtn = h('button', 'btn btn-primary', '保存修改');
+      rightBtn.type = 'button';
+      rightBtn.addEventListener('click', function () { submit(); });
+    } else if (session.mode === 'record') {
+      leftBtn = h('button', 'btn btn-ghost', '取消');
+      leftBtn.type = 'button';
+      leftBtn.addEventListener('click', function () { MF.app.navigate('#/records?tab=outbox'); });
       rightBtn = h('button', 'btn btn-primary', '保存修改');
       rightBtn.type = 'button';
       rightBtn.addEventListener('click', function () { submit(); });
@@ -1470,7 +1841,8 @@
     }
     var session = null;
     try {
-      if (params && params.record) session = await buildRecordSession(params.record);
+      if (params && params.synced) session = await buildSyncedSession(params.synced);
+      else if (params && params.record) session = await buildRecordSession(params.record);
       else if (params && params.draft) session = await buildDraftSession(params.draft);
       else if (params && params.form) session = await buildNewSession(params.form);
       else session = { error: '缺少表单参数，请从首页进入填写。' };
@@ -1495,7 +1867,7 @@
     if (!session.finished) {
       var pending = session.dirty || session.timerPending;
       clearTimer(session);
-      if (session.mode !== 'record') {
+      if (session.mode !== 'record' && session.mode !== 'synced') {
         if (pending) {
           try {
             await saveDraft(true);
@@ -1519,7 +1891,7 @@
   /* 切后台 / 页面隐藏时也落盘草稿 */
   function onHide() {
     var session = F;
-    if (!session || session.finished || session.mode === 'record') return;
+    if (!session || session.finished || session.mode === 'record' || session.mode === 'synced') return;
     if (!session.dirty && !session.timerPending) return;
     clearTimer(session);
     saveDraft(true).catch(function () { /* 静默失败，下次变化仍会触发保存 */ });
@@ -1536,7 +1908,10 @@
     render: render,
     onLeave: onLeave,
     onHide: onHide,
-    backTarget: function () { return (F && F.mode === 'record') ? '#/outbox' : '#/home'; },
+    backTarget: function () {
+      if (F && F.mode === 'synced') return F.backTarget || (F.recordUid ? ('#/detail?uid=' + encodeURIComponent(F.recordUid)) : '#/records?tab=synced');
+      return (F && F.mode === 'record') ? '#/records?tab=outbox' : '#/home';
+    },
     isActive: function () { return !!F; }
   };
 

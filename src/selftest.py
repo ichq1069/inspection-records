@@ -2335,6 +2335,147 @@ def run_selftest(outfile, app_cls=None):
                 _fshutil.rmtree(_tmp_apk, ignore_errors=True)
             result["checks"].append("fill_apk_update_url")
 
+            # 表单设计页模板级单位配额 / 复制 / 模板包 / 与发布同步
+            _dq_units = [_hu_a, _hu_b]
+            _dq_fields = [
+                {"id": "f_dqtxt", "label": "说明", "type": "text", "required": True},
+                {"id": "f_dqunit", "label": "受检单位", "type": "unit", "required": True},
+            ]
+            _dq_tpl = db.create_template("自检设计配额_%d" % _fts, "自检", _dq_fields,
+                                         unit_quota={"enabled": True, "per_unit": 2, "units": _dq_units, "field_id": "f_dqunit"})
+            _dq_tid = _dq_tpl["id"]
+            cleanup_template_ids.append(_dq_tid)
+            assert (_dq_tpl.get("unit_quota") or {}).get("enabled") is True and _dq_tpl["unit_quota"]["per_unit"] == 2, "design template quota create: %s" % _dq_tpl.get("unit_quota")
+            _dq_pub = _fs.publish_form(_dq_tid)
+            assert _dq_pub.get("created"), "design quota publish create"
+            _dq_fid = _dq_pub["form_id"]
+            _dq_chk = _fs.check_forms({}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _dq_uq = (_dq_chk.get("unit_quotas") or {}).get(_dq_fid) or {}
+            assert _dq_uq.get("enabled") is True and int(_dq_uq.get("limit") or 0) == 2 and _dq_uq.get("units") == _dq_units and _dq_uq.get("field_id") == "f_dqunit", "design quota publish initial: %s" % _dq_uq
+            # 修改模板配额（字段未变、hash 不变）→ 发布同步配额但不升版本
+            _dq_saved = db.update_template(_dq_tid, "自检设计配额_%d" % _fts, "自检", _dq_fields,
+                                           unit_quota={"enabled": True, "per_unit": 1, "units": [], "field_id": "f_dqunit"})
+            assert _dq_saved["unit_quota"]["per_unit"] == 1 and _dq_saved["unit_quota"]["units"] == [], "design template quota update"
+            _dq_pub2 = _fs.publish_form(_dq_tid, apply_unit_quota=True)
+            assert not _dq_pub2.get("changed") and _dq_pub2.get("unit_quota_updated") is True and _dq_pub2.get("version") == 1, "design quota publish apply w/o bump: %s" % _dq_pub2
+            _dq_chk2 = _fs.check_forms({_dq_fid: 1}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _dq_uq2 = (_dq_chk2.get("unit_quotas") or {}).get(_dq_fid) or {}
+            assert int(_dq_uq2.get("limit") or 0) == 1 and _hu_a in (_dq_uq2.get("units") or []), "design quota publish applied: %s" % _dq_uq2
+            # 填报设置页保存配额 → 反向同步到模板配置
+            _fs.update_form_settings(_dq_tid, assign_all=True, member_ids=[], quota_per_member=0, auto_sync=True,
+                                     unit_quota_enabled=True, unit_quota_per_unit=3, unit_quota_units=[_hu_b], unit_field_id="f_dqunit")
+            _dq_tpl2 = db.get_template(_dq_tid)
+            assert _dq_tpl2["unit_quota"]["per_unit"] == 3 and _dq_tpl2["unit_quota"]["units"] == [_hu_b], "fill settings sync back template quota: %s" % _dq_tpl2.get("unit_quota")
+            # 复制模板携带配额（字段 ID 重映射）
+            _dq_dup = db.duplicate_template(_dq_tid)
+            cleanup_template_ids.append(_dq_dup["id"])
+            _dq_dup_uq = _dq_dup.get("unit_quota") or {}
+            _dq_dup_unit_ids = [f["id"] for f in _dq_dup["fields"] if f.get("type") == "unit"]
+            assert _dq_dup_uq.get("enabled") is True and _dq_dup_uq.get("per_unit") == 3 and _dq_dup_uq.get("field_id") in _dq_dup_unit_ids, "duplicate template quota: %s" % _dq_dup_uq
+            # 模板包导出 / 导入携带配额
+            _dq_pkg = db.export_template_package(_dq_tid, include_records=False)
+            assert (_dq_pkg["template"].get("unit_quota") or {}).get("per_unit") == 3, "template package quota export"
+            _dq_imp = db.import_template_package(_dq_pkg)
+            cleanup_template_ids.append(_dq_imp["template_id"])
+            _dq_imp_tpl = db.get_template(_dq_imp["template_id"])
+            assert _dq_imp_tpl["unit_quota"]["enabled"] is True and _dq_imp_tpl["unit_quota"]["per_unit"] == 3, "template package quota import: %s" % _dq_imp_tpl.get("unit_quota")
+            try:
+                db.create_template("自检设计配额非法_%d" % _fts, "", [{"id": "f_onlytext", "label": "说明", "type": "text"}],
+                                   unit_quota={"enabled": True, "per_unit": 1, "units": [], "field_id": ""})
+                raise AssertionError("design quota without unit field should fail")
+            except ValueError:
+                pass
+            result["checks"].append("fill_template_quota_design")
+
+            # 我的提交回拉 + 编辑已同步记录（修订 / 配额排除自身 / 过期校验 / 版本升级 / 附件元数据）
+            _rv_member = {"id": _f_mid, "name": "自检"}
+            _rv_tpl = db.create_template("自检修订表单_%d" % _fts, "自检", _dq_fields,
+                                         unit_quota={"enabled": True, "per_unit": 1, "units": _dq_units, "field_id": "f_dqunit"})
+            _rv_tid = _rv_tpl["id"]
+            cleanup_template_ids.append(_rv_tid)
+            _rv_pub = _fs.publish_form(_rv_tid)
+            _rv_fid = _rv_pub["form_id"]
+            _fs.update_form_settings(_rv_tid, assign_all=True, member_ids=[], quota_per_member=99, auto_sync=True,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=_dq_units, unit_field_id="f_dqunit")
+            _rv_u1 = str(_fuuid.uuid4())
+            _rv_rec1 = {"record_uid": _rv_u1, "form_id": _rv_fid, "form_version": 1, "filled_at": "2026-12-25T12:00:00+08:00",
+                        "data": {"f_dqtxt": "初始", "f_dqunit": {"name": _hu_a, "address": "", "contact": "", "phone": ""}}}
+            _rv_res1 = _fs.receive_record(_rv_member, _rv_rec1)
+            assert _rv_res1["status"] == "accepted" and _rv_res1.get("record_id"), "revise base accepted: %s" % _rv_res1
+            _rv_rid = _rv_res1["record_id"]
+            created_ids.append(_rv_rid)
+            _rv_stamp = db.get_record(_rv_rid).get("updated_at") or db.get_record(_rv_rid)["updated_at"]
+            # 修改自身（同单位同人）：配额均排除自身 → 允许
+            _rv_edit1 = dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                             data={"f_dqtxt": "修改1", "f_dqunit": {"name": _hu_a, "address": "", "contact": "", "phone": ""}})
+            _rv_r1 = _fs.receive_record(_rv_member, _rv_edit1)
+            assert _rv_r1["status"] == "updated" and _rv_r1["record_id"] == _rv_rid, "revise same unit accepted: %s" % _rv_r1
+            assert db.get_record(_rv_rid)["data"]["f_dqtxt"] == "修改1", "revise record data updated"
+            assert (_fs.get_submission(_rv_u1).get("revised_at") or ""), "revise submission revised_at"
+            _rv_stamp = db.get_record(_rv_rid)["updated_at"]
+            # 改到 B 单位（B 空闲）→ 允许，A 名额释放
+            _rv_edit2 = dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                             data={"f_dqtxt": "修改2", "f_dqunit": {"name": _hu_b, "address": "", "contact": "", "phone": ""}})
+            _rv_r2 = _fs.receive_record(_rv_member, _rv_edit2)
+            assert _rv_r2["status"] == "updated", "revise move to B accepted: %s" % _rv_r2
+            _rv_stamp = db.get_record(_rv_rid)["updated_at"]
+            _rv_chk = _fs.check_forms({_rv_fid: 1}, _fuh, member=_rv_member)
+            _rv_uq = (_rv_chk.get("unit_quotas") or {}).get(_rv_fid) or {}
+            assert int((_rv_uq.get("used") or {}).get(_hu_a) or 0) == 0 and int((_rv_uq.get("used") or {}).get(_hu_b) or 0) == 1, "revise unit counts moved: %s" % (_rv_uq.get("used") or {})
+            # A 已释放 → 再提交一条 A 成功；此时把第一条改回 A 应超限且原记录不变
+            _rv_u2 = str(_fuuid.uuid4())
+            _rv_rec2 = {"record_uid": _rv_u2, "form_id": _rv_fid, "form_version": 1, "filled_at": "2026-12-25T12:10:00+08:00",
+                        "data": {"f_dqtxt": "第二条A", "f_dqunit": {"name": _hu_a, "address": "", "contact": "", "phone": ""}}}
+            _rv_res2 = _fs.receive_record(_rv_member, _rv_rec2)
+            assert _rv_res2["status"] == "accepted", "revise freed A accepted new: %s" % _rv_res2
+            created_ids.append(_rv_res2["record_id"])
+            _rv_edit3 = dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                             data={"f_dqtxt": "改回A", "f_dqunit": {"name": _hu_a, "address": "", "contact": "", "phone": ""}})
+            _rv_r3 = _fs.receive_record(_rv_member, _rv_edit3)
+            assert _rv_r3["status"] == "rejected" and _rv_r3["code"] == "UNIT_QUOTA_EXCEEDED", "revise to full unit rejected: %s" % _rv_r3
+            assert db.get_record(_rv_rid)["data"]["f_dqtxt"] == "修改2" and _fs.get_submission(_rv_u1)["status"] == "accepted", "rejected revise keeps accepted intact"
+            # 管理员 / 其他设备改过 → STALE_RECORD
+            with db.connect() as _rvc:
+                _rvc.execute("UPDATE records SET updated_at='2099-01-01 00:00:00' WHERE id=?", (_rv_rid,))
+            _rv_r4 = _fs.receive_record(_rv_member, dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                                                          data={"f_dqtxt": "过期修改", "f_dqunit": {"name": _hu_b, "address": "", "contact": "", "phone": ""}}))
+            assert _rv_r4["status"] == "rejected" and _rv_r4["code"] == "STALE_RECORD", "revise stale rejected: %s" % _rv_r4
+            assert db.get_record(_rv_rid)["data"]["f_dqtxt"] == "修改2", "stale revise keeps data"
+            _rv_stamp = db.get_record(_rv_rid)["updated_at"]
+            # 校验失败（必填为空）不破坏原已接收记录
+            _rv_r5 = _fs.receive_record(_rv_member, dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                                                          data={"f_dqtxt": "", "f_dqunit": {"name": _hu_b, "address": "", "contact": "", "phone": ""}}))
+            assert _rv_r5["status"] == "rejected" and _rv_r5["code"] == "INVALID_DATA", "revise invalid rejected: %s" % _rv_r5
+            assert _fs.get_submission(_rv_u1)["status"] == "accepted", "invalid revise keeps accepted"
+            # 其他队员不能修改
+            _rv_r6 = _fs.receive_record({"id": 999999, "name": "其他"}, dict(_rv_rec1, revise=True, base_stamp=_rv_stamp,
+                                                                           data={"f_dqtxt": "越权", "f_dqunit": {"name": _hu_b, "address": "", "contact": "", "phone": ""}}))
+            assert _rv_r6["status"] == "rejected" and _rv_r6["code"] == "FORBIDDEN", "revise forbidden: %s" % _rv_r6
+            # 表单升级 v2（新增字段）：按新版本快照修订成功且记录字段更新
+            _rv_fields2 = list(_dq_fields) + [{"id": "f_dqnew", "label": "新增项", "type": "text", "required": False}]
+            db.update_template(_rv_tid, "自检修订表单_%d" % _fts, "自检", _rv_fields2,
+                               unit_quota={"enabled": True, "per_unit": 1, "units": _dq_units, "field_id": "f_dqunit"})
+            _rv_pub2 = _fs.publish_form(_rv_tid, apply_unit_quota=True)
+            assert _rv_pub2["changed"] and _rv_pub2["version"] == 2, "revise form upgrade v2: %s" % _rv_pub2
+            _rv_edit_v2 = {"record_uid": _rv_u1, "form_id": _rv_fid, "form_version": 2, "revise": True, "base_stamp": _rv_stamp,
+                           "filled_at": "2026-12-25T12:00:00+08:00",
+                           "data": {"f_dqtxt": "v2修改", "f_dqnew": "新增值", "f_dqunit": {"name": _hu_b, "address": "", "contact": "", "phone": ""}}}
+            _rv_r7 = _fs.receive_record(_rv_member, _rv_edit_v2)
+            assert _rv_r7["status"] == "updated" and _rv_r7["record_id"] == _rv_rid, "revise on form v2 accepted: %s" % _rv_r7
+            _rv_rec_v2 = db.get_record(_rv_rid)
+            assert _rv_rec_v2["data"].get("f_dqnew") == "新增值" and _rv_rec_v2["data"].get("f_dqtxt") == "v2修改", "revise v2 record data"
+            assert int(_fs.get_submission(_rv_u1)["form_version"]) == 2, "revise submission form_version v2"
+            # 我的提交回拉：包含修订后记录 / 表单快照 / 附件 remote 元数据
+            _rv_mine = _fs.my_submissions(_f_mid)
+            _rv_item = next((x for x in _rv_mine if x["record_uid"] == _rv_u1), None)
+            assert _rv_item is not None and _rv_item["form_version"] == 2 and _rv_item["data"].get("f_dqnew") == "新增值", "my submissions revised item: %s" % _rv_item
+            assert _rv_item.get("record_updated_at") and (_rv_item.get("form") or {}).get("fields"), "my submissions item meta"
+            _rv_att_item = next((x for x in _rv_mine if x["record_uid"] == _ru1["record_uid"]), None)
+            assert _rv_att_item is not None and _rv_att_item["data"].get("f_fimg") and _rv_att_item["data"]["f_fimg"][0].get("remote") is True, "my submissions attachment remote meta"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/my/submissions", b"{}", _fjson2)
+            assert _fst == 200 and any(x.get("record_uid") == _rv_u1 for x in (_json.loads(_fbd).get("items") or [])), "my submissions api: %s" % _fbd[:160]
+            result["checks"].append("fill_my_submissions_revise")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
@@ -2347,6 +2488,14 @@ def run_selftest(outfile, app_cls=None):
             _fpage = app.current_obj
             assert getattr(_fpage, "trees", None) and "forms" in _fpage.trees and "members" in _fpage.trees and "inbox" in _fpage.trees, "fill page ui"
             result["checks"].append("fill_page_ui")
+
+            # 表单设计页：模板级单位配额入口与状态显示
+            app.show_page("design", template_id=_f_tpl_id, _force=True)
+            root.update()
+            _dpage = app.current_obj
+            assert hasattr(_dpage, "btn_quota") and hasattr(_dpage, "quota_label"), "design quota ui"
+            assert "单位配额" in str(_dpage.btn_quota.cget("text")) and "每单位限填" in str(_dpage.quota_label.cget("text")), "design quota label: %s" % _dpage.quota_label.cget("text")
+            result["checks"].append("fill_design_quota_ui")
         finally:
             try:
                 _fs.set_auto_import(_f_orig_auto)

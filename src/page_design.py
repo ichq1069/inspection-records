@@ -256,8 +256,11 @@ class DesignPage:
 
     def _load_template(self, tid):
         t = next((x for x in self.templates if x["id"] == tid), self.templates[0])
+        uq = t.get("unit_quota") or db.default_unit_quota()
         self.draft = {"id": t["id"], "name": t["name"], "description": t.get("description") or "",
-                      "fields": copy.deepcopy(t.get("fields") or [])}
+                      "fields": copy.deepcopy(t.get("fields") or []),
+                      "unit_quota": copy.deepcopy(uq)}
+        self._orig_quota = copy.deepcopy(uq)
         self.selected_id = None
         self.dirty = False
         LAST_TID["id"] = t["id"]
@@ -287,6 +290,13 @@ class DesignPage:
         T.entry(bi, textvariable=self.desc_var).grid(row=1, column=2, sticky="ew", ipady=4)
         self.name_var.trace_add("write", self._on_basic_change)
         self.desc_var.trace_add("write", self._on_basic_change)
+        qrow = tk.Frame(basic, bg=panel)
+        qrow.pack(fill="x", padx=16, pady=(0, 11))
+        tk.Label(qrow, text="单位配额", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        self.quota_label = tk.Label(qrow, text="", bg=panel, fg=T.COLORS["ink2"], font=T.f(9), anchor="w")
+        self.quota_label.pack(side="left", padx=(10, 0))
+        self.btn_quota = T.button(qrow, "单位配额设置…", self.on_edit_unit_quota, small=True)
+        self.btn_quota.pack(side="right")
 
         # 主体：左字段列表 + 右属性面板
         self.main = tk.Frame(self.frame, bg=bg)
@@ -345,7 +355,144 @@ class DesignPage:
             self.selected_id = self.draft["fields"][0]["id"] if self.draft["fields"] else None
         self._refresh_tree_all()
         self._render_inspector()
+        self._render_quota_label()
         T.set_enabled(self.btn_save, self.dirty)
+
+    # ------------------------------------------------------------------ 单位配额（模板级）
+    def _quota_desc(self, uq=None):
+        uq = uq if uq is not None else (self.draft.get("unit_quota") if self.draft else None) or db.default_unit_quota()
+        if not uq.get("enabled"):
+            return "未启用（启用后按受检单位控制名额，如辖区酒店每家限填 1 份）"
+        fields = (self.draft or {}).get("fields") or []
+        fmap = dict((str(f.get("id")), f.get("label") or f.get("id")) for f in fields)
+        fname = fmap.get(str(uq.get("field_id") or ""), uq.get("field_id") or "未选择")
+        units = uq.get("units") or []
+        ulist = "全部单位库（动态）" if not units else ("指定 %d 家单位" % len(units))
+        return "已启用 · 受检单位字段「%s」· 每单位限填 %d 份 · %s" % (fname, int(uq.get("per_unit") or 1), ulist)
+
+    def _render_quota_label(self):
+        try:
+            if getattr(self, "quota_label", None) is not None:
+                self.quota_label.configure(text=self._quota_desc())
+        except Exception:
+            pass
+
+    def on_edit_unit_quota(self):
+        if self.draft is None:
+            return
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(self.app.root)
+        top.title("单位配额设置 — %s" % (self.draft.get("name") or ""))
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.resizable(False, False)
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=18, pady=14, fill="both", expand=True)
+        tk.Label(wrap, text="模板：%s（随模板保存；已发布表单保存后自动同步）" % (self.draft.get("name") or "未命名模板"),
+                 bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w").pack(anchor="w")
+        tk.Label(wrap, text="按受检单位控制填报名额（例如辖区酒店检查表，每家酒店限填 1 份）；不选单位名单 = 使用整个单位库动态名单。退回 / 拒收的记录不占名额。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(3, 8))
+        uq = self.draft.get("unit_quota") or db.default_unit_quota()
+        unit_fields = [f for f in (self.draft.get("fields") or []) if f.get("type") == "unit"]
+        uvar = tk.BooleanVar(value=bool(uq.get("enabled") and unit_fields))
+        tk.Checkbutton(wrap, text="启用单位配额", variable=uvar, bg=panel, activebackground=panel,
+                       selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0).pack(anchor="w")
+        if not unit_fields:
+            tk.Label(wrap, text="当前设计还没有「单位信息」类型字段，请先在字段列表添加一个「单位信息」字段再启用单位配额。",
+                     bg=panel, fg="#b45309", font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(2, 6))
+        urow = tk.Frame(wrap, bg=panel)
+        urow.pack(fill="x", pady=(6, 0))
+        tk.Label(urow, text="受检单位字段", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        uf_labels, ufmap, ufvar = [], {}, tk.StringVar()
+        for f in unit_fields:
+            key = "%s（%s）" % (f.get("label") or f.get("id"), f.get("id"))
+            uf_labels.append(key)
+            ufmap[key] = str(f.get("id"))
+            if str(f.get("id")) == str(uq.get("field_id") or ""):
+                ufvar.set(key)
+        if not uf_labels:
+            uf_labels = ["（无单位信息字段）"]
+        elif not ufvar.get():
+            ufvar.set(uf_labels[0])
+        T.combo(urow, values=uf_labels, textvariable=ufvar, width=24).pack(side="left", padx=(8, 0))
+        tk.Label(urow, text="每单位限填份数", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left", padx=(14, 0))
+        upervar = tk.StringVar(value=str(int(uq.get("per_unit") or 1)))
+        T.entry(urow, textvariable=upervar, width=6).pack(side="left", padx=(6, 0), ipady=3)
+        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(8, 0))
+        utf, utree = T.make_tree(wrap, ("name", "extra"), ("单位名称", "地址 / 联系人"), widths=(190, 200), height=5, selectmode="extended")
+        utf.pack(fill="x", pady=(4, 0))
+        try:
+            _db_units = db.list_units()
+        except Exception:
+            _db_units = []
+        _unit_by_name = {}
+        for u in _db_units:
+            nm = str(u.get("name") or "").strip()
+            if nm and nm not in _unit_by_name:
+                _unit_by_name[nm] = u
+        u_iid_name = {}
+        for idx, nm in enumerate(sorted(_unit_by_name.keys())):
+            iid = "u%d" % idx
+            u_iid_name[iid] = nm
+            u = _unit_by_name.get(nm) or {}
+            extra = " / ".join([x for x in [str(u.get("address") or "").strip(), str(u.get("contact") or "").strip()] if x])
+            utree.insert("", "end", iid=iid, values=(nm, T.truncate(extra, 32) if extra else "-"))
+        old_units = set(uq.get("units") or [])
+        pre = [iid for iid, nm in u_iid_name.items() if nm in old_units]
+        if pre:
+            try:
+                utree.selection_set(pre)
+            except Exception:
+                pass
+        missing = [x for x in (uq.get("units") or []) if x not in _unit_by_name]
+        if missing:
+            tk.Label(wrap, text="原名单中以下单位已不在单位库：" + "、".join(missing[:6]) + ("…" if len(missing) > 6 else "") + "（保存后会移除）",
+                     bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(2, 0))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(12, 0))
+
+        def save_q(*a):
+            try:
+                uper = int(str(upervar.get() or "1").strip() or "1")
+            except Exception:
+                T.show_warning(top, "提示", "每个单位限填份数应为 1–9999 的整数")
+                return
+            if uper < 1 or uper > 9999:
+                T.show_warning(top, "提示", "每个单位限填份数应为 1–9999 的整数")
+                return
+            u_on = bool(uvar.get())
+            if u_on and not unit_fields:
+                T.show_warning(top, "提示", "请先在字段列表添加「单位信息」类型的字段，再启用单位配额。")
+                return
+            u_field_sel = ufmap.get(ufvar.get(), "")
+            if u_on and not u_field_sel:
+                T.show_warning(top, "提示", "请选择用于单位配额的受检单位字段。")
+                return
+            u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            try:
+                uq_new = db.normalize_unit_quota({
+                    "enabled": u_on, "per_unit": uper, "field_id": (u_field_sel or str(uq.get("field_id") or "")),
+                    "units": u_sel
+                }, self.draft.get("fields") or [])
+            except ValueError as e:
+                T.show_warning(top, "提示", str(e))
+                return
+            self.draft["unit_quota"] = uq_new
+            self._render_quota_label()
+            self._mark_dirty()
+            top.destroy()
+
+        T.button(btns, "取消", top.destroy, small=True).pack(side="right")
+        T.button(btns, "确定", save_q, kind="primary", small=True).pack(side="right", padx=(0, 6))
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
 
     # ------------------------------------------------------------------ guard / dirty
     def _guard(self):
@@ -1201,20 +1348,25 @@ class DesignPage:
                 d = f.get("default")
                 nf["default"] = "" if (isinstance(d, list) or d is None or d == "@today") else str(d)
             clean.append(nf)
+        old_q = copy.deepcopy(getattr(self, "_orig_quota", None) or db.default_unit_quota())
         try:
-            saved = db.update_template(self.draft["id"], name, (self.draft.get("description") or "").strip(), clean)
+            saved = db.update_template(self.draft["id"], name, (self.draft.get("description") or "").strip(), clean,
+                                       unit_quota=self.draft.get("unit_quota") or db.default_unit_quota())
         except ValueError as e:
             T.show_warning(self.app.root, "保存失败", str(e))
             return False
         except Exception as e:
             T.show_error(self.app.root, "保存失败", "保存模板时发生错误：%s" % e)
             return False
-        # 已发布给队员的表单：保存模板后自动更新发布（版本号 +1），保持队员端与主程序一致
+        new_q = saved.get("unit_quota") or db.default_unit_quota()
+        quota_changed = (old_q != new_q)
+        # 已发布给队员的表单：保存模板后自动更新发布（版本号 +1），保持队员端与主程序一致；
+        # 单位配额在模板设计页发生变更时同步到已发布表单（未改动配额则保留填报设置页的覆盖配置）。
         _fill_pub = None
         try:
             import fill_store as _fs
             if _fs.is_published(saved["id"]):
-                _fill_pub = _fs.publish_form(saved["id"])
+                _fill_pub = _fs.publish_form(saved["id"], apply_unit_quota=quota_changed)
         except Exception:
             _fill_pub = None
         self.app.refresh_templates()
@@ -1224,7 +1376,9 @@ class DesignPage:
                 self.templates[i] = saved
         keep = self.selected_id
         self.draft = {"id": saved["id"], "name": saved["name"], "description": saved.get("description") or "",
-                      "fields": copy.deepcopy(saved.get("fields") or [])}
+                      "fields": copy.deepcopy(saved.get("fields") or []),
+                      "unit_quota": copy.deepcopy(new_q)}
+        self._orig_quota = copy.deepcopy(new_q)
         self.selected_id = keep if any(f["id"] == keep for f in self.draft["fields"]) else (self.draft["fields"][0]["id"] if self.draft["fields"] else None)
         self.dirty = False
         LAST_TID["id"] = saved["id"]
@@ -1234,9 +1388,12 @@ class DesignPage:
         self._loading = False
         self._refresh_tree_all()
         self._render_inspector()
+        self._render_quota_label()
         T.set_enabled(self.btn_save, False)
         if _fill_pub and _fill_pub.get("changed"):
             T.toast(self.app.root, "模板已保存，并同步更新队员端表单 v%s" % _fill_pub.get("version"), "success")
+        elif _fill_pub and _fill_pub.get("unit_quota_updated"):
+            T.toast(self.app.root, "模板已保存，单位配额已同步到已发布表单", "success")
         else:
             T.toast(self.app.root, "模板已保存", "success")
         return True

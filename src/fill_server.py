@@ -275,6 +275,9 @@ def handle_post(handler, path, query):
     if path == "/api/fill/v1/returns/ack":
         _handle_returns_ack(handler)
         return
+    if path == "/api/fill/v1/my/submissions":
+        _handle_my_submissions(handler)
+        return
     _err(handler, 404, "NOT_FOUND", "接口不存在")
 
 
@@ -384,6 +387,18 @@ def _handle_returns_ack(handler):
     _json(handler, {"ok": True, "updated": n, "server_time": fill_store.iso_now()}, 200)
 
 
+def _handle_my_submissions(handler):
+    """按队员拉取自己已入库的提交记录（重装 / 换机后恢复「已同步」记录，也用于编辑前刷新）。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    body, err = _read_json(handler, MAX_JSON_BYTES)
+    if err is not None or not isinstance(body, dict):
+        body = {}
+    items = fill_store.my_submissions(member["id"], limit=body.get("limit") or 500)
+    _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "items": items}, 200)
+
+
 def _handle_submissions(handler):
     member = _require_member(handler)
     if member is None:
@@ -446,7 +461,7 @@ def _handle_submissions(handler):
             uid = str(rec.get("record_uid") or "")[:64] if isinstance(rec, dict) else ""
             results.append({"record_uid": uid, "status": "rejected", "code": "SERVER_ERROR",
                             "message": "服务器处理失败，请稍后重试"})
-    if any(r.get("status") in ("accepted", "duplicate") for r in results):
+    if any(r.get("status") in ("accepted", "duplicate", "updated") for r in results):
         try:
             fill_store.touch_member_sync(member["id"])
         except Exception:

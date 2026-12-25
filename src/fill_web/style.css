@@ -372,3 +372,71 @@ body.route-detail .toast-wrap { bottom: 26px; }
   .topbar { padding-left: calc((100vw - 760px) / 2); padding-right: calc((100vw - 760px) / 2); }
   .tabbar { padding-left: calc((100vw - 760px) / 2); padding-right: calc((100vw - 760px) / 2); }
 }
+
+/* ---------- v2.2.5：记录合并页 / 搜索 / 版本对比 / 编辑已同步 ---------- */
+body.route-records .view, body.route-search .view { padding-bottom: 86px; }
+.seg-tabs { display: flex; background: #e9eef7; border-radius: 12px; padding: 4px; margin-bottom: 12px; }
+.seg-tab {
+  flex: 1; min-height: 38px; border: none; background: transparent; color: #5b6b82;
+  font-size: 14.5px; font-weight: 600; border-radius: 9px; padding: 0 8px;
+}
+.seg-tab.on { background: #fff; color: #1a56db; box-shadow: 0 1px 4px rgba(15, 30, 53, .10); }
+.seg-tab:active { background: rgba(255, 255, 255, .65); }
+.rec-actions { display: flex; margin-bottom: 10px; }
+.rec-actions .btn { flex: 1; min-height: 42px; padding: 0 8px; font-size: 13.5px; }
+.rec-actions .btn + .btn { margin-left: 8px; }
+.sy-flag-info { background: #e8f0fe; color: #1a4392; }
+.dt-actions { margin-top: 12px; }
+.dt-actions .btn + .btn { margin-top: 10px; }
+.search-box { position: relative; margin-bottom: 10px; }
+.search-inp { padding-right: 44px; }
+.search-clear {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  width: 38px; height: 38px; border: none; background: transparent; color: #8a99ad;
+  font-size: 24px; line-height: 1; padding: 0;
+}
+.search-filters { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; margin-bottom: 8px; -webkit-overflow-scrolling: touch; }
+.search-chip {
+  flex: none; border: 1px solid #d7e1ef; background: #fff; color: #4a5a72;
+  border-radius: 999px; min-height: 34px; padding: 0 12px; font-size: 13.5px; font-weight: 600;
+}
+.search-chip.on { background: #1a56db; border-color: #1a56db; color: #fff; }
+.search-summary { font-size: 13px; color: #6b7a90; margin: 2px 2px 8px 2px; line-height: 1.5; }
+.sr-item {
+  display: block; width: 100%; text-align: left; font: inherit; color: inherit;
+  -webkit-appearance: none; appearance: none; padding: 12px 14px;
+}
+.sr-item:active { background: #f6f9ff; }
+.sr-top { display: flex; align-items: center; }
+.sr-top .badge { flex: none; margin-right: 8px; }
+.sr-title { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; color: #0f1e35; word-break: break-word; }
+.sr-arrow { flex: none; font-size: 22px; line-height: 1; color: #9aa7b8; margin-left: 6px; }
+.sr-meta { font-size: 13px; color: #5b6b82; margin-top: 4px; line-height: 1.5; }
+.sr-snippet {
+  font-size: 13.5px; color: #334155; margin-top: 5px; line-height: 1.55; word-break: break-word;
+  background: #f6f8fc; border-radius: 8px; padding: 5px 8px;
+}
+.empty-search { text-align: center; color: #6b7a90; font-size: 14px; padding: 26px 14px; line-height: 1.6; }
+.ver-diff-card { border-color: #c9dcfb; background: #f7faff; }
+.ver-diff-title { font-size: 14.5px; font-weight: 700; color: #1a4392; margin-bottom: 4px; line-height: 1.5; }
+.ver-diff-note { font-size: 13px; color: #5b6b82; line-height: 1.55; margin-top: 4px; }
+.ver-diff-line { font-size: 13.5px; line-height: 1.6; color: #334155; margin-top: 2px; word-break: break-word; }
+.ver-diff-line.add { color: #046c4e; }
+.ver-diff-line.del { color: #b91c1c; }
+.diff-summary {
+  font-size: 13.5px; color: #4a5a72; background: #f1f5fb; border-radius: 8px;
+  padding: 8px 10px; margin-bottom: 10px; line-height: 1.5;
+}
+.diff-section { margin-bottom: 12px; }
+.diff-section-title { font-size: 14px; font-weight: 700; color: #0f1e35; margin-bottom: 6px; }
+.diff-note { font-size: 13px; color: #6b7a90; line-height: 1.55; margin: 4px 0 8px 0; }
+.diff-item { font-size: 13.5px; line-height: 1.6; padding: 4px 0; color: #334155; word-break: break-word; }
+.diff-added { color: #046c4e; }
+.diff-removed { color: #b91c1c; }
+.diff-change { border: 1px solid #e6ecf5; border-radius: 10px; padding: 8px 10px; margin-bottom: 8px; background: #fff; }
+.diff-change-label { font-size: 14px; font-weight: 700; color: #0f1e35; margin-bottom: 4px; word-break: break-word; }
+.diff-old { font-size: 13.5px; color: #b91c1c; line-height: 1.5; word-break: break-word; }
+.diff-new { font-size: 13.5px; color: #046c4e; line-height: 1.5; word-break: break-word; margin-top: 2px; }
+.diff-actions { display: flex; margin: 14px 0 6px 0; }
+.diff-actions .btn { flex: 1; min-height: 44px; padding: 0 10px; font-size: 15px; }
+.diff-actions .btn + .btn { margin-left: 10px; }

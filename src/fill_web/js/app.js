@@ -42,7 +42,7 @@
       }
     }
     var name = path || 'home';
-    if (['home', 'fill', 'outbox', 'synced', 'detail', 'import', 'settings'].indexOf(name) < 0) name = 'home';
+    if (['home', 'fill', 'outbox', 'synced', 'records', 'search', 'detail', 'import', 'settings'].indexOf(name) < 0) name = 'home';
     return { name: name, params: params };
   }
 
@@ -67,8 +67,22 @@
     mem.className = 'member-chip' + (ident ? '' : ' is-none');
   }
 
+  var ROUTE_TITLES = {
+    home: '队员填报', records: '我的记录', outbox: '我的记录', synced: '我的记录', search: '搜索',
+    import: '导入表单', settings: '设置', detail: '记录详情', fill: '填写表单'
+  };
+
+  function paintTitle(name) {
+    var title = ROUTE_TITLES[name] || '队员填报';
+    var el = $('tbTitle');
+    if (el) el.textContent = title;
+    try { document.title = (name === 'home' ? '队员填报' : (title + ' · 队员填报')); } catch (e) { /* 忽略 */ }
+  }
+
   function paintNav(name) {
-    var active = name === 'detail' ? 'synced' : name;
+    var active = name;
+    if (name === 'detail' || name === 'outbox' || name === 'synced') active = 'records';
+    else if (name === 'fill') active = 'home';
     var tabs = document.querySelectorAll('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       var n = tabs[i].getAttribute('data-nav');
@@ -114,6 +128,7 @@
     }
     paintTopbar();
     paintNav(r.name);
+    paintTitle(r.name);
     var view = $('view');
     if (!view) return;
     view.textContent = '';
@@ -173,7 +188,7 @@
   function onBack() {
     var r = state.route;
     if (r.name === 'detail') {
-      navigate('#/synced');
+      navigate('#/records?tab=synced');
       return;
     }
     if (r.name === 'fill') {
@@ -239,18 +254,18 @@
     MF.bus.on('sync:start', function () {
       state.syncing = true;
       state.syncProgress = null;
-      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced') {
+      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced' || state.route.name === 'records') {
         renderRoute();
       }
     });
     MF.bus.on('sync:progress', function (p) {
       state.syncProgress = p;
-      if (state.route.name === 'outbox') applyProgress(p);
+      if (state.route.name === 'outbox' || state.route.name === 'records') applyProgress(p);
     });
     MF.bus.on('sync:end', function () {
       state.syncing = false;
       state.syncProgress = null;
-      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced') {
+      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced' || state.route.name === 'records' || state.route.name === 'search') {
         renderRoute();
       }
       refreshBadge();

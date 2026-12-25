@@ -17,6 +17,7 @@
 
   function summaryText(s) {
     var txt = '表单更新 ' + s.forms_updated + ' 个，上传 ' + s.uploaded + ' 条，拒收 ' + s.rejected + ' 条';
+    if (s.pulled) txt += '，拉回我的记录 ' + s.pulled + ' 条';
     return txt;
   }
 
@@ -248,6 +249,83 @@
     }
   }
 
+  /* 应用主程序「我的提交」列表：合并到本机已同步（synced）记录，支持卸载重装 / 换机后经局域网恢复 */
+  async function applyMySubmissions(items) {
+    if (!Array.isArray(items) || !items.length) return 0;
+    var now = util.isoWithOffset(new Date());
+    var n = 0;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it || !it.record_uid || !it.form_id) continue;
+      if (it.form && it.form.id) {
+        try { await store.put('form_versions', store.snapshotOf(it.form)); } catch (eF) { /* 忽略单个快照 */ }
+      }
+      var existing = null;
+      try { existing = await store.get('synced', it.record_uid); } catch (eE) { existing = null; }
+      var flags = '';
+      if (it.record_deleted) flags = 'deleted';
+      var rec = {
+        record_uid: it.record_uid,
+        record_id: (it.record_id !== undefined && it.record_id !== null) ? it.record_id : null,
+        synced_at: (existing && existing.synced_at) ? existing.synced_at : (it.received_at || now),
+        updated_from_server_at: now,
+        form_id: it.form_id,
+        form_name: it.form_name || (it.form && it.form.name) || (existing && existing.form_name) || '未知表单',
+        form_version: Number(it.form_version) || 1,
+        filled_at: it.filled_at || (existing && existing.filled_at) || '',
+        revised_at: it.revised_at || '',
+        server_stamp: it.record_updated_at || '',
+        snapshot_fallback: !!it.snapshot_fallback,
+        pending: Number(it.pending) || 0,
+        data: (it.data && typeof it.data === 'object') ? it.data : {},
+        flags: flags,
+        from_server: true
+      };
+      /* 如果本机存在尚未上传的修改（outbox.revise），不要把服务端旧内容覆盖成本地最新？服务端仍是权威，
+         保留 outbox 供重试；已同步视图展示服务端已入库内容。 */
+      await store.put('synced', rec);
+      n++;
+    }
+    return n;
+  }
+
+  async function pullMySubmissions(ident, baseUrl, token, summary) {
+    try {
+      var res = await api.mySubmissions(baseUrl, token, 500);
+      var n = await applyMySubmissions(res.items || []);
+      if (summary) summary.pulled = n;
+      return n;
+    } catch (e) {
+      /* 旧版主程序没有该接口（404）或网络波动时不阻断同步 */
+      return 0;
+    }
+  }
+
+  /* 手动拉取「我的提交」（记录页按钮）：只拉自己已入库的记录，不执行表单检查 / 上传 */
+  async function pullMine() {
+    var ident = store.pairedIdentity() || store.currentIdentity();
+    if (!ident || !ident.token) throw new Error('尚未配对，请先在设置中输入配对码');
+    if (!store.hasDb()) throw new Error('本机数据不可用，请先配对');
+    var baseUrl = baseUrlFor(ident);
+    try {
+      var res = await api.mySubmissions(baseUrl, ident.token, 500);
+      var n = await applyMySubmissions(res.items || []);
+      try { await store.kvSet('last_mine_pull_at', util.isoWithOffset(new Date())); } catch (e0) { /* 忽略 */ }
+      MF.app.setConn('online');
+      return n;
+    } catch (e) {
+      var st = e && e.status ? e.status : 0;
+      if (st === 401) {
+        store.clearToken(ident.key);
+        MF.bus.emit('identity');
+        MF.app.setConn('unpaired');
+      } else if (st === 0) {
+        MF.app.setConn('offline');
+      }
+      throw e;
+    }
+  }
+
   /* 上传待同步 / 被管理员退回 / 被拒绝的记录 */
   async function uploadOutbox(ident, baseUrl, token, summary, manual, formsById, reached) {
     var tokenNow = token;
@@ -358,13 +436,18 @@
       };
       for (var p = 0; p < batch.length; p++) {
         var cc = batch[p];
-        payload.records.push({
+        var payloadRec = {
           record_uid: cc.rec.record_uid,
           form_id: cc.rec.form_id,
           form_version: cc.rec.form_version,
           filled_at: cc.rec.filled_at,
           data: cc.rec.data
-        });
+        };
+        if (cc.rec.revise) {
+          payloadRec.revise = true;
+          if (cc.rec.base_stamp) payloadRec.base_stamp = String(cc.rec.base_stamp);
+        }
+        payload.records.push(payloadRec);
       }
       fd.append('payload', JSON.stringify(payload));
       for (var q = 0; q < batch.length; q++) {
@@ -443,22 +526,29 @@
           } catch (e2) { /* 忽略 */ }
           continue;
         }
-        if (rr.status === 'accepted' || rr.status === 'duplicate') {
+        if (rr.status === 'accepted' || rr.status === 'duplicate' || rr.status === 'updated') {
           var fname2 = '';
           try { fname2 = await store.formName(rec2.form_id, rec2.form_version); } catch (e3) { fname2 = ''; }
           if (!fname2 || fname2 === '未知表单') {
             if (formsById[rec2.form_id] && formsById[rec2.form_id].name) fname2 = String(formsById[rec2.form_id].name);
           }
+          var prevSynced = null;
+          try { prevSynced = await store.get('synced', rec2.record_uid); } catch (e3b) { prevSynced = null; }
+          var isUpdated = rr.status === 'updated';
           var synced = {
             record_uid: rec2.record_uid,
-            record_id: (rr.record_id !== undefined && rr.record_id !== null) ? rr.record_id : null,
-            synced_at: nowDone,
+            record_id: (rr.record_id !== undefined && rr.record_id !== null) ? rr.record_id : (prevSynced ? prevSynced.record_id : null),
+            synced_at: (prevSynced && prevSynced.synced_at) ? prevSynced.synced_at : nowDone,
             form_id: rec2.form_id,
-            form_name: fname2 || '未知表单',
+            form_name: fname2 || (prevSynced && prevSynced.form_name) || '未知表单',
             form_version: rec2.form_version,
             filled_at: rec2.filled_at,
             data: rec2.data,
-            flags: rr.content_mismatch ? 'conflict' : ''
+            revised_at: rr.revised_at || (isUpdated ? nowDone : ((prevSynced && prevSynced.revised_at) || '')),
+            server_stamp: rr.record_updated_at || (prevSynced && prevSynced.server_stamp) || '',
+            snapshot_fallback: false,
+            pending: (prevSynced && prevSynced.pending) ? prevSynced.pending : 0,
+            flags: rr.content_mismatch && !isUpdated ? 'conflict' : ''
           };
           await store.put('synced', synced);
           await store.del('outbox', rec2.record_uid);
@@ -494,7 +584,7 @@
 
   async function doRun(opts) {
     var manual = !!(opts && opts.manual);
-    var summary = { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, total: 0, error: '', offline: false, unauthorized: false, disabled: false };
+    var summary = { ok: false, forms_updated: 0, uploaded: 0, rejected: 0, pulled: 0, total: 0, error: '', offline: false, unauthorized: false, disabled: false };
     var ident = store.currentIdentity();
     var baseUrl = baseUrlFor(ident);
     MF.bus.emit('sync:start', { manual: manual });
@@ -603,6 +693,11 @@
       try { await store.resetUploading(); } catch (e6) { /* 忽略 */ }
     }
 
+    /* 4.5 拉回自己已入库的提交记录（重装 / 换机后恢复「已同步」记录；上传的修订也在此刷新为最新） */
+    if (!summary.offline && !summary.unauthorized && !summary.disabled && summary.error !== 'network') {
+      try { await pullMySubmissions(ident, baseUrl, ident.token, summary); } catch (eMine) { /* 忽略 */ }
+    }
+
     /* 5. 记录上次同步信息 */
     var now = util.isoWithOffset(new Date());
     var txt = summaryText(summary);
@@ -636,6 +731,7 @@
 
   MF.sync = {
     run: run,
+    pullMine: pullMine,
     isRunning: function () { return !!running; }
   };
 })();
