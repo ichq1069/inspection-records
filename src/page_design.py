@@ -1209,6 +1209,14 @@ class DesignPage:
         except Exception as e:
             T.show_error(self.app.root, "保存失败", "保存模板时发生错误：%s" % e)
             return False
+        # 已发布给队员的表单：保存模板后自动更新发布（版本号 +1），保持队员端与主程序一致
+        _fill_pub = None
+        try:
+            import fill_store as _fs
+            if _fs.is_published(saved["id"]):
+                _fill_pub = _fs.publish_form(saved["id"])
+        except Exception:
+            _fill_pub = None
         self.app.refresh_templates()
         self.templates = self.app.templates
         for i, t in enumerate(self.templates):
@@ -1227,7 +1235,10 @@ class DesignPage:
         self._refresh_tree_all()
         self._render_inspector()
         T.set_enabled(self.btn_save, False)
-        T.toast(self.app.root, "模板已保存", "success")
+        if _fill_pub and _fill_pub.get("changed"):
+            T.toast(self.app.root, "模板已保存，并同步更新队员端表单 v%s" % _fill_pub.get("version"), "success")
+        else:
+            T.toast(self.app.root, "模板已保存", "success")
         return True
 
     def _goto_template(self, tid):

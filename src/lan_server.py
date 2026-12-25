@@ -724,6 +724,16 @@ def _form_values_for_retry(tpl, data, existing_data=None):
     return out
 
 
+def _lan_fill_only_page():
+    return ("<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'><title>局域网访问未开启</title></head>"
+            "<body style='font-family:-apple-system,sans-serif;padding:24px;color:#18263d;line-height:1.7'>"
+            "<h2>局域网访问未开启</h2>"
+            "<p>当前运行的是「队员填报同步」服务，旧版手机端页面（查询记录 / 录入记录）未开启。</p>"
+            "<p>如需使用旧版手机端页面，请在主程序电脑上打开「设置 → 局域网访问」并开启；这不会影响队员填报。</p>"
+            "</body></html>")
+
+
 class _ThreadingServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -816,6 +826,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api/fill/") or path == "/fill" or path.startswith("/fill/"):
             import fill_server
             fill_server.handle_get(self, path, query)
+            return
+        if db.get_fill_sync_enabled() and not db.get_lan_enabled():
+            self._send(_lan_fill_only_page(), status=403)
             return
         if path == "/favicon.ico":
             self._send(b"", status=204, ctype="image/x-icon")
@@ -964,6 +977,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/api/fill/"):
             import fill_server
             fill_server.handle_post(self, path, query)
+            return
+        if db.get_fill_sync_enabled() and not db.get_lan_enabled():
+            self._send(_lan_fill_only_page(), status=403)
             return
         if path == "/login":
             srv = self.server.lan

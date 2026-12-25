@@ -374,7 +374,8 @@
       mime: (m && m.mime != null) ? String(m.mime) : '',
       size: (m && isFinite(Number(m.size))) ? Number(m.size) : 0,
       width: (m && isFinite(Number(m.width))) ? Number(m.width) : 0,
-      height: (m && isFinite(Number(m.height))) ? Number(m.height) : 0
+      height: (m && isFinite(Number(m.height))) ? Number(m.height) : 0,
+      remote: !!(m && m.remote)
     };
   };
 

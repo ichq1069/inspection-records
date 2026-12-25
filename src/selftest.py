@@ -1931,7 +1931,9 @@ def run_selftest(outfile, app_cls=None):
         _f_mid = None
         _f_srv = None
         _f_orig_auto = _fs.get_auto_import()
+        _f_orig_sync = _fs.get_fill_sync_enabled()
         try:
+            _fs.set_fill_sync_enabled(True)
             _fts = int(time.time() * 1000)
             _ftpl = db.create_template("自检队员填报表单_%d" % _fts, "自检", [
                 {"id": "f_ftxt", "label": "检查人", "type": "text", "required": True, "default_from": "member"},
@@ -2133,6 +2135,38 @@ def run_selftest(outfile, app_cls=None):
             assert len(_fqr.png_base64(_furi)) > 200, "fill qr png"
             result["checks"].append("fill_presence_pull_qr")
 
+            # 管理员确认 / 退回闭环 + 同步收件列表状态
+            _fsub_pend = _fs.get_submission(_frec_p["record_uid"])
+            assert _fsub_pend and _fsub_pend.get("status") == "accepted", "fill pending submission exists"
+            _fp = next((x for x in _fs.list_submissions(50) if x["record_uid"] == _frec_p["record_uid"]), None)
+            assert _fp is not None and int(_fp.get("rec_pending") or 0) == 1, "fill list pending flag"
+            assert _fs.return_pending_record(_frp["record_id"], "照片不清晰，请重拍"), "fill return pending"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns", b"{}", dict(_fauth2, **{"Content-Type": "application/json"}))
+            _fret = _json.loads(_fbd)
+            assert _fst == 200 and len(_fret["items"]) >= 1, "fill returns list"
+            _fitem = next(x for x in _fret["items"] if x["record_uid"] == _frec_p["record_uid"])
+            assert "照片不清晰" in _fitem["reason"] and _fitem["form"] is not None, "fill return item"
+            assert _fitem["data"].get("f_fimg") and _fitem["data"]["f_fimg"][0].get("remote") is True, "fill return remote attachment"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns/ack", _json.dumps({"record_uids": [_frec_p["record_uid"]]}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _fst == 200 and _json.loads(_fbd)["updated"] == 1, "fill returns ack"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns", b"{}", dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _json.loads(_fbd)["items"] == [], "fill returns empty after ack"
+            _frec_resub = {"record_uid": _frec_p["record_uid"], "form_id": _frec_p["form_id"], "form_version": _frec_p["form_version"],
+                           "filled_at": _frec_p["filled_at"], "data": _fitem["data"]}
+            _fb8, _fc8 = _f_multipart({"schema": 1, "batch_id": "b_resub", "platform": "web", "app_version": "1.0.0", "device_name": "selftest2", "records": [_frec_resub]}, {})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb8, dict(_fauth2, **{"Content-Type": _fc8}))
+            _frr = _json.loads(_fbd)["results"][0]
+            assert _frr["status"] == "accepted", "fill resubmit returned: %s" % _fbd[:200]
+            created_ids.append(_frr["record_id"])
+            _fnew_rec = db.get_record(_frr["record_id"])
+            assert len(_fnew_rec["data"]["f_fimg"]) == 1 and db.get_attachment_meta(_fnew_rec["data"]["f_fimg"][0]) is not None, "fill resubmit reuse attachment"
+            result["checks"].append("fill_return_cycle")
+            _fs.set_fill_sync_enabled(False)
+            _fst, _fhs, _fbd = _f_req("GET", "/api/fill/v1/ping")
+            assert _fst == 403 and _json.loads(_fbd)["code"] == "FILL_SYNC_DISABLED", "fill sync disabled gate"
+            _fs.set_fill_sync_enabled(True)
+            result["checks"].append("fill_sync_gate")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
@@ -2148,6 +2182,10 @@ def run_selftest(outfile, app_cls=None):
         finally:
             try:
                 _fs.set_auto_import(_f_orig_auto)
+            except Exception:
+                pass
+            try:
+                _fs.set_fill_sync_enabled(_f_orig_sync)
             except Exception:
                 pass
             if _f_srv is not None:

@@ -533,6 +533,7 @@
       var list = Array.isArray(session.data[field.id]) ? session.data[field.id] : [];
       for (var j = 0; j < list.length; j++) {
         var m = list[j];
+        if (m && m.remote) continue; /* 管理员退回的附件仍在主程序，无需本机 blob */
         var be = null;
         try { be = await store.get('blobs', m.uid); } catch (e) { be = null; }
         if (!be || !be.blob) {
@@ -719,6 +720,9 @@
               if (img.parentNode) img.parentNode.removeChild(img);
               ph.textContent = '无法预览';
             }
+          } else if (meta && meta.remote) {
+            if (img.parentNode) img.parentNode.removeChild(img);
+            ph.textContent = '主程序已存图';
           } else {
             if (img.parentNode) img.parentNode.removeChild(img);
             ph.textContent = '图片数据缺失';

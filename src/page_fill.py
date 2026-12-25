@@ -203,35 +203,39 @@ class FillPage:
         self._update_actions()
 
     def reload_status(self):
-        enabled = False
         try:
-            enabled = db.get_lan_enabled()
+            fill_on = db.get_fill_sync_enabled()
         except Exception:
-            pass
+            fill_on = False
+        try:
+            lan_on = db.get_lan_enabled()
+        except Exception:
+            lan_on = False
         srv = getattr(self.app, "lan_server", None)
         running = srv is not None and getattr(srv, "running", False)
         urls = self._urls()
-        if running:
+        lan_note = "旧版手机端页面（设置 → 局域网访问）：%s" % ("已开启" if lan_on else "未开启（不影响队员填报）")
+        if fill_on and running:
             self.lan_dot.configure(fg="#2f855a")
-            self.lan_label.configure(text="同步服务运行中")
+            self.lan_label.configure(text="队员填报同步：运行中")
             self.addr_label.configure(text=("   ".join(urls)) if urls else ("端口 %s" % getattr(srv, "port", "")))
             first = urls[0] if urls else "http://<本机IP>:%s" % getattr(srv, "port", db.get_lan_port())
-            self.web_hint.configure(text="队员网页版：%s/fill/    ·    APK 配对：在队员端输入上方地址 + 管理员生成的 6 位配对码（10 分钟有效，一次使用）" % first)
-            self.btn_toggle_lan.configure(text="关闭局域网访问")
+            self.web_hint.configure(text="队员网页版：%s/fill/    ·    APK：设置页输入上方地址 + 配对码，或点「扫码配对」扫描「配对二维码」；%s" % (first, lan_note))
+            self.btn_toggle_lan.configure(text="关闭队员填报同步")
             T.set_enabled(self.btn_copy, bool(urls))
-        elif enabled:
+        elif fill_on:
             self.lan_dot.configure(fg="#c43d32")
-            self.lan_label.configure(text="同步服务未运行")
+            self.lan_label.configure(text="队员填报同步：服务未启动")
             self.addr_label.configure(text=(getattr(self.app, "lan_error", "") or "端口可能被占用"))
-            self.web_hint.configure(text="已开启局域网访问但服务未启动，请点右侧按钮重试；若仍失败请到「设置 → 局域网访问」更换端口。")
+            self.web_hint.configure(text="已开启队员填报同步但服务未启动，请点右侧按钮重试；若仍失败请到「设置 → 局域网访问」更换端口。")
             self.btn_toggle_lan.configure(text="重新启动服务")
             T.set_enabled(self.btn_copy, False)
         else:
             self.lan_dot.configure(fg="#8a9bb5")
-            self.lan_label.configure(text="局域网同步未开启")
-            self.addr_label.configure(text="开启后队员才能同步（沿用「设置 → 局域网访问」的端口）")
-            self.web_hint.configure(text="开启后这里会显示主程序地址与队员网页版入口；也可以到「设置 → 局域网访问」里开启。首次开启若弹出 Windows 防火墙提示，请选择允许。")
-            self.btn_toggle_lan.configure(text="开启局域网访问")
+            self.lan_label.configure(text="队员填报同步：未开启")
+            self.addr_label.configure(text="开启后队员才能同步表单、提交记录（与「设置 → 局域网访问」共用同一端口）")
+            self.web_hint.configure(text="队员填报同步与旧版「局域网访问」相互独立：开启本开关不会打开旧版手机端页面；%s。首次开启若弹出 Windows 防火墙提示，请选择允许。" % lan_note)
+            self.btn_toggle_lan.configure(text="开启队员填报同步")
             T.set_enabled(self.btn_copy, False)
 
     def reload_forms(self):
@@ -311,13 +315,26 @@ class FillPage:
         selected = tree.selection()[0] if tree.selection() else None
         tree.delete(*tree.get_children())
         for s in self.submissions:
-            if s.get("status") == "accepted":
-                state = "已入库" if s.get("record_id") else "已收件"
-            else:
+            st = s.get("status")
+            msg = ""
+            if st == "returned":
+                state = "已退回"
+                msg = s.get("return_reason") or "管理员退回，请修改后重新提交"
+            elif st == "rejected":
                 state = "已拒收"
-            msg = s.get("message") or ""
-            if s.get("record_id"):
-                msg = "记录 #%s" % s.get("record_id")
+                msg = (s.get("message") or "").strip("[] ")
+            elif s.get("record_id"):
+                if int(s.get("rec_pending") or 0):
+                    state = "待管理员确认"
+                    msg = "在「待确认入库」确认或拒绝（拒绝会退回队员并附原因）"
+                elif s.get("rec_deleted"):
+                    state = "记录已删除"
+                    msg = "记录 #%s 已在回收站" % s.get("record_id")
+                else:
+                    state = "已入库"
+                    msg = "记录 #%s" % s.get("record_id")
+            else:
+                state = "已收件"
             tree.insert("", "end", iid=s["record_uid"], values=(
                 _fmt(s.get("received_at")), s.get("member_name") or "-",
                 "%s v%s" % (s.get("form_name") or "-", s.get("form_version")),
@@ -377,19 +394,23 @@ class FillPage:
 
     # ------------------------------------------------------------------ 服务状态操作
     def on_toggle_lan(self):
-        if self._urls():
-            if not T.ask_confirm(self.app.root, "关闭局域网访问",
-                                 "关闭后队员将无法同步、网页版也无法打开。\n队员手机里未同步的数据不会丢失，重新开启后可以继续同步。\n确定关闭吗？", danger=True):
+        try:
+            fill_on = db.get_fill_sync_enabled()
+        except Exception:
+            fill_on = False
+        if fill_on:
+            if not T.ask_confirm(self.app.root, "关闭队员填报同步",
+                                 "关闭后队员将无法同步表单、无法上传记录，网页版也无法打开。\n队员手机里未同步的数据不会丢失，重新开启后可以继续同步。\n确定关闭吗？", danger=True):
                 return
-            db.set_lan_enabled(False)
+            db.set_fill_sync_enabled(False)
         else:
-            db.set_lan_enabled(True)
+            db.set_fill_sync_enabled(True)
         try:
             self.app.apply_lan_settings()
         except Exception as e:
-            T.show_error(self.app.root, "操作失败", "切换局域网服务失败：%s" % e)
-        if db.get_lan_enabled() and not self._urls():
-            T.show_error(self.app.root, "开启失败", "局域网服务启动失败：\n%s" % (getattr(self.app, "lan_error", "") or "未知原因"))
+            T.show_error(self.app.root, "操作失败", "切换同步服务失败：%s" % e)
+        if db.get_fill_sync_enabled() and not self._urls():
+            T.show_error(self.app.root, "开启失败", "同步服务启动失败：\n%s" % (getattr(self.app, "lan_error", "") or "未知原因"))
         self.reload_status()
         self._update_actions()
 
@@ -744,10 +765,17 @@ class FillPage:
         lines.append("填报时间：%s" % (s.get("filled_at") or "-").replace("T", " "))
         lines.append("接收时间：%s" % (s.get("received_at") or "-").replace("T", " "))
         lines.append("来源：%s %s  %s" % (s.get("platform") or "-", s.get("app_version") or "", s.get("device_name") or ""))
-        if s.get("record_id"):
-            lines.append("状态：已入库 · 记录 #%s（可在「记录管理」中查看 / 修改 / 导出）" % s.get("record_id"))
+        if s.get("status") == "returned":
+            lines.append("状态：已退回给队员 · 原因：%s（退回时间 %s）" % (s.get("return_reason") or "", (s.get("returned_at") or "").replace("T", " ")))
         elif s.get("status") == "rejected":
             lines.append("状态：已拒收 · %s" % (s.get("message") or ""))
+        elif s.get("record_id"):
+            if int(s.get("rec_pending") or 0):
+                lines.append("状态：待管理员确认 · 记录 #%s（请在「待确认入库」确认或拒绝；拒绝会退回队员并附原因）" % s.get("record_id"))
+            elif s.get("rec_deleted"):
+                lines.append("状态：记录 #%s 已移入回收站" % s.get("record_id"))
+            else:
+                lines.append("状态：已入库 · 记录 #%s（可在「记录管理」中查看 / 修改 / 导出）" % s.get("record_id"))
         else:
             lines.append("状态：已接收（未关联记录）")
         lines.append("")

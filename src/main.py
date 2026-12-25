@@ -369,9 +369,14 @@ class App:
             self.lan_server = None
         self.lan_error = ""
         try:
-            enabled = db.get_lan_enabled()
+            enabled = bool(db.get_lan_enabled())
         except Exception:
             enabled = False
+        try:
+            if db.get_fill_sync_enabled():
+                enabled = True
+        except Exception:
+            pass
         if not enabled:
             return None
         try:

@@ -229,5 +229,13 @@
     return jsonRequest('POST', api.apiUrl(baseUrl, '/pull/respond'), payload || {}, token, 10000);
   };
 
+  /* 拉取管理员退回的记录（设备确认收到后 ack，避免重复下发） */
+  api.returnsCheck = function (baseUrl, token) {
+    return jsonRequest('POST', api.apiUrl(baseUrl, '/returns'), {}, token, 12000);
+  };
+  api.returnsAck = function (baseUrl, token, recordUids) {
+    return jsonRequest('POST', api.apiUrl(baseUrl, '/returns/ack'), { record_uids: recordUids || [] }, token, 10000);
+  };
+
   MF.api = api;
 })();

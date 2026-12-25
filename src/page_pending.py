@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """待确认入库页面：管理员查看游客提交的记录，批量确认或拒绝。"""
 import tkinter as tk
+from tkinter import simpledialog
 
 import db
+import fill_store
 import tkutil as T
 from record_dialogs import show_record_detail
 
@@ -132,12 +134,45 @@ class PendingPage:
         if not ids:
             T.show_warning(self.app.root, "提示", "请先在列表中选择要拒绝的记录。")
             return 0
-        msg = ("确定拒绝这条游客提交并移入回收站吗？\n移入后仍可在「回收站」中查看或恢复。" if len(ids) == 1
-               else "确定拒绝选中的 %d 条游客提交并移入回收站吗？\n移入后仍可在「回收站」中查看或恢复。" % len(ids))
-        if not T.ask_confirm(self.app.root, "拒绝游客提交", msg, danger=True):
-            return 0
+        fill_ids = []
+        for rid in ids:
+            try:
+                if fill_store.find_submission_by_record(rid) is not None:
+                    fill_ids.append(rid)
+            except Exception:
+                pass
+        reason = ""
+        if fill_ids:
+            reason = simpledialog.askstring(
+                "退回给队员",
+                "选中的 %d 条队员记录会退回给提交的队员（并移入回收站）。\n请填写退回原因（会显示在队员端，方便其修改后重新提交）：" % len(fill_ids),
+                parent=self.app.root, initialvalue="请核对并修改后重新提交")
+            if reason is None:
+                return 0
+            reason = str(reason).strip()[:200] or "管理员未通过，请核对后修改并重新提交"
+            if len(ids) == len(fill_ids):
+                msg = "确定拒绝并退回选中的 %d 条队员记录吗？\n\n退回原因：%s\n\n记录会移入回收站；队员端下次同步时会在「待同步」看到退回记录和原因，修改后可重新提交。" % (len(fill_ids), reason)
+            else:
+                msg = "确定拒绝选中的 %d 条记录吗？\n其中 %d 条队员记录会退回给队员（原因：%s），其余移入回收站。" % (len(ids), len(fill_ids), reason)
+            if not T.ask_confirm(self.app.root, "拒绝并退回队员", msg, danger=True):
+                return 0
+        else:
+            msg = ("确定拒绝这条游客提交并移入回收站吗？\n移入后仍可在「回收站」中查看或恢复。" if len(ids) == 1
+                   else "确定拒绝选中的 %d 条游客提交并移入回收站吗？\n移入后仍可在「回收站」中查看或恢复。" % len(ids))
+            if not T.ask_confirm(self.app.root, "拒绝游客提交", msg, danger=True):
+                return 0
         n = db.soft_delete_records(ids)
-        T.toast(self.app.root, "已拒绝 %d 条记录（移入回收站）" % n, "success")
+        returned = 0
+        for rid in fill_ids:
+            try:
+                if fill_store.return_pending_record(rid, reason):
+                    returned += 1
+            except Exception:
+                pass
+        if returned:
+            T.toast(self.app.root, "已拒绝 %d 条（其中 %d 条已退回给队员并附原因）" % (n, returned), "success")
+        else:
+            T.toast(self.app.root, "已拒绝 %d 条记录（移入回收站）" % n, "success")
         self.app.refresh_badge()
         self.reload()
         return n

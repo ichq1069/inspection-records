@@ -136,11 +136,62 @@
     return formsById;
   }
 
-  /* 上传待同步 / 被拒绝的记录 */
+  /* 管理员退回：拉取并放入待同步（状态 returned），队员修改后可重新提交（同一 record_uid） */
+  async function pullReturns(ident, baseUrl, token, summary) {
+    var res = null;
+    try {
+      res = await api.returnsCheck(baseUrl, token);
+    } catch (e) {
+      var st = e && e.status ? e.status : 0;
+      if (st === 403 && e && e.code === 'FILL_SYNC_DISABLED') {
+        summary.error = 'sync_disabled';
+        summary.syncDisabled = true;
+      }
+      return;
+    }
+    var items = (res && Array.isArray(res.items)) ? res.items : [];
+    if (!items.length) return;
+    var acked = [];
+    var now = util.isoWithOffset(new Date());
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it || !it.record_uid || !it.form_id) continue;
+      try {
+        if (it.form && it.form.id) {
+          await store.put('form_versions', store.snapshotOf(it.form));
+        }
+        var existing = await store.get('outbox', it.record_uid);
+        var prevSynced = null;
+        try { prevSynced = await store.get('synced', it.record_uid); } catch (e2) { prevSynced = null; }
+        if (prevSynced) { try { await store.del('synced', it.record_uid); } catch (e3) { /* 忽略 */ } }
+        var rec = existing || {};
+        rec.record_uid = it.record_uid;
+        rec.form_id = it.form_id;
+        rec.form_version = Number(it.form_version) || 1;
+        rec.filled_at = it.filled_at || rec.filled_at || now;
+        rec.data = it.data || rec.data || {};
+        rec.status = 'returned';
+        rec.attempts = Number(rec.attempts) || 0;
+        rec.return_reason = it.reason || '';
+        rec.last_error = '管理员退回：' + (it.reason || '请修改后重新提交');
+        rec.created_at = rec.created_at || it.filled_at || now;
+        rec.updated_at = now;
+        await store.put('outbox', rec);
+        acked.push(it.record_uid);
+        summary.returns = (summary.returns || 0) + 1;
+      } catch (e4) { /* 忽略单条 */ }
+    }
+    if (acked.length) {
+      try { await api.returnsAck(baseUrl, token, acked); } catch (e5) { /* 下次再拉，重复导入会覆盖同一条 */ }
+      MF.ui.toast('有 ' + acked.length + ' 条记录被管理员退回，请在「待同步」查看原因并修改后重新提交', 'info', 4200);
+    }
+  }
+
+  /* 上传待同步 / 被管理员退回 / 被拒绝的记录 */
   async function uploadOutbox(ident, baseUrl, token, summary, manual, formsById, reached) {
     var tokenNow = token;
     var list = await store.getAll('outbox');
-    list = list.filter(function (r) { return r && (r.status === 'pending' || r.status === 'rejected'); });
+    list = list.filter(function (r) { return r && (r.status === 'pending' || r.status === 'rejected' || r.status === 'returned'); });
     list.sort(function (a, b) {
       var x = String(a.created_at || ''), y = String(b.created_at || '');
       if (x < y) return -1;
@@ -169,7 +220,10 @@
       for (var j = 0; j < atts.length; j++) {
         var be = null;
         try { be = await store.get('blobs', atts[j].uid); } catch (e) { be = null; }
-        if (!be || !be.blob) { missing = true; break; }
+        if (!be || !be.blob) {
+          if (atts[j].remote) { continue; } /* 管理员退回的附件仍在主程序，无需重传 */
+          missing = true; break;
+        }
         blobs[atts[j].uid] = be;
         actual += Number(be.blob.size) || 0;
       }
@@ -249,6 +303,7 @@
         for (var a = 0; a < cq.atts.length; a++) {
           var meta = cq.atts[a];
           var entry = cq.blobs[meta.uid];
+          if (!entry || !entry.blob) continue; /* remote 附件已在主程序，不上传二进制 */
           var fname = meta.name || (entry && entry.meta && entry.meta.name) || 'file';
           fd.append('att:' + meta.uid, entry.blob, fname);
         }
@@ -271,9 +326,15 @@
         }
         if (st === 403) {
           await resetBatchToPending(batch);
-          MF.ui.toast('账号已停用，请联系管理员', 'err');
-          summary.error = 'disabled';
-          summary.disabled = true;
+          if (e && e.code === 'FILL_SYNC_DISABLED') {
+            MF.ui.toast('主程序已关闭队员填报同步，请联系管理员开启', 'err');
+            summary.error = 'sync_disabled';
+            summary.syncDisabled = true;
+          } else {
+            MF.ui.toast('账号已停用，请联系管理员', 'err');
+            summary.error = 'disabled';
+            summary.disabled = true;
+          }
           return;
         }
         if (st === 413) {
@@ -430,9 +491,15 @@
         return summary;
       }
       if (st === 403) {
-        MF.ui.toast('账号已停用，请联系管理员', 'err');
-        summary.error = 'disabled';
-        summary.disabled = true;
+        if (e3 && e3.code === 'FILL_SYNC_DISABLED') {
+          MF.ui.toast('主程序已关闭队员填报同步，请联系管理员开启', 'err');
+          summary.error = 'sync_disabled';
+          summary.syncDisabled = true;
+        } else {
+          MF.ui.toast('账号已停用，请联系管理员', 'err');
+          summary.error = 'disabled';
+          summary.disabled = true;
+        }
         return summary;
       }
       if (st === 0 || (e3 && (e3.code === 'NETWORK' || e3.code === 'TIMEOUT' || e3.code === 'ABORTED'))) {
@@ -454,6 +521,9 @@
       if (manual) MF.ui.toast('保存表单数据失败：' + util.errMsg(e4), 'err');
       return summary;
     }
+
+    /* 3.5 管理员退回的记录：拉取并放入待同步，等待队员修改后重新提交 */
+    try { await pullReturns(ident, baseUrl, ident.token, summary); } catch (eRet) { /* 忽略 */ }
 
     /* 4. 上传 outbox */
     try {

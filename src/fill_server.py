@@ -66,6 +66,47 @@ def _apk_path():
     return os.path.join(db.DATA_DIR, "fill", "队员填报.apk")
 
 
+def _station_info(handler):
+    """主程序连接信息（名称 / 当前局域网地址列表 / 版本）：随 ping、心跳下发给队员端缓存显示。"""
+    try:
+        from lan_server import get_lan_urls
+    except Exception:
+        get_lan_urls = None
+    port = None
+    try:
+        port = getattr(getattr(handler.server, "lan", None), "port", None)
+    except Exception:
+        port = None
+    if not port:
+        port = db.get_lan_port()
+    urls = []
+    if get_lan_urls is not None:
+        try:
+            urls = get_lan_urls(port)
+        except Exception:
+            urls = []
+    return {"name": db.get_app_title(), "urls": urls, "port": port, "version": db.APP_VERSION}
+
+
+def _apk_update_info():
+    """读取 data/fill/apk_info.json（由 APK 构建流水线生成）判断是否有可更新版本。"""
+    info_path = os.path.join(db.DATA_DIR, "fill", "apk_info.json")
+    apk_path = _apk_path()
+    if not os.path.isfile(info_path) or not os.path.isfile(apk_path):
+        return None
+    try:
+        with open(info_path, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        vc = int(meta.get("versionCode") or 0)
+        vn = str(meta.get("versionName") or "").strip()
+        if vc <= 0:
+            return None
+        return {"versionCode": vc, "versionName": vn, "size": os.path.getsize(apk_path),
+                "url": "/fill/app.apk", "notes": str(meta.get("notes") or "")[:200]}
+    except Exception:
+        return None
+
+
 def _read_body(handler, max_bytes):
     try:
         length = int(handler.headers.get("Content-Length") or 0)
@@ -115,9 +156,16 @@ def _require_member(handler):
 # ---------------------------------------------------------------------------
 
 def handle_get(handler, path, query):
+    if not fill_store.get_fill_sync_enabled():
+        if path.startswith("/api/fill/"):
+            _err(handler, 403, "FILL_SYNC_DISABLED", "主程序已关闭「队员填报同步」，请在主程序「队员填报」页开启")
+        else:
+            _text(handler, 403, "队员填报同步未开启：请在主程序电脑上打开「队员填报」页并开启同步服务。")
+        return
     if path == "/api/fill/v1/ping":
         _json(handler, {"ok": True, "app": "inspection-records", "version": db.APP_VERSION,
-                        "server_time": fill_store.iso_now()})
+                        "server_time": fill_store.iso_now(), "station": _station_info(handler),
+                        "update": _apk_update_info()})
         return
     if path.startswith("/api/fill/"):
         _err(handler, 404, "NOT_FOUND", "接口不存在")
@@ -176,6 +224,9 @@ def handle_get(handler, path, query):
 # ---------------------------------------------------------------------------
 
 def handle_post(handler, path, query):
+    if not fill_store.get_fill_sync_enabled():
+        _err(handler, 403, "FILL_SYNC_DISABLED", "主程序已关闭「队员填报同步」，请在主程序「队员填报」页开启")
+        return
     if path == "/api/fill/v1/pair":
         _handle_pair(handler)
         return
@@ -190,6 +241,12 @@ def handle_post(handler, path, query):
         return
     if path == "/api/fill/v1/pull/respond":
         _handle_pull_respond(handler)
+        return
+    if path == "/api/fill/v1/returns":
+        _handle_returns(handler)
+        return
+    if path == "/api/fill/v1/returns/ack":
+        _handle_returns_ack(handler)
         return
     _err(handler, 404, "NOT_FOUND", "接口不存在")
 
@@ -253,7 +310,8 @@ def _handle_heartbeat(handler):
         pending = 0
     fill_store.touch_presence(member["token_hash"], ip=ip, pending_count=pending)
     pr = fill_store.poll_pull_request(member["token_hash"])
-    _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "pull_request": pr}, 200)
+    _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "pull_request": pr,
+                    "station": _station_info(handler), "update": _apk_update_info()}, 200)
 
 
 def _handle_pull_respond(handler):
@@ -273,6 +331,30 @@ def _handle_pull_respond(handler):
         return
     res["server_time"] = fill_store.iso_now()
     _json(handler, res, 200)
+
+
+def _handle_returns(handler):
+    """设备同步时拉取管理员退回的记录（尚未送达设备的），设备编辑后可用同一 record_uid 重新提交。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    items = fill_store.returns_for_member(member["id"])
+    _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "items": items}, 200)
+
+
+def _handle_returns_ack(handler):
+    member = _require_member(handler)
+    if member is None:
+        return
+    body, err = _read_json(handler, MAX_JSON_BYTES)
+    if err is not None or not isinstance(body, dict):
+        _err(handler, 400, "BAD_REQUEST", "请求内容无效")
+        return
+    uids = body.get("record_uids") or []
+    if not isinstance(uids, list):
+        uids = []
+    n = fill_store.ack_returns(member["id"], [str(x)[:64] for x in uids[:50]])
+    _json(handler, {"ok": True, "updated": n, "server_time": fill_store.iso_now()}, 200)
 
 
 def _handle_submissions(handler):

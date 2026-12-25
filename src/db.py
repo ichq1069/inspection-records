@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -373,6 +373,12 @@ def init_db():
             note TEXT NOT NULL DEFAULT ''
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_pull_member ON fill_pull_requests(member_id, status)")
+        # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备
+        _fill_sub_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_submissions)").fetchall()]
+        for _col, _ddl in (("return_reason", "TEXT NOT NULL DEFAULT ''"), ("returned_at", "TEXT NOT NULL DEFAULT ''"),
+                           ("return_seen", "INTEGER NOT NULL DEFAULT 0")):
+            if _col not in _fill_sub_cols:
+                c.execute("ALTER TABLE fill_submissions ADD COLUMN %s %s" % (_col, _ddl))
 
 
 # ---------------------------------------------------------------------------
@@ -2663,6 +2669,14 @@ def get_lan_enabled():
 
 def set_lan_enabled(enabled):
     set_meta("lan_enabled", "1" if enabled else "0")
+
+
+def get_fill_sync_enabled():
+    return str(get_meta("fill_sync_enabled", "0")) == "1"
+
+
+def set_fill_sync_enabled(enabled):
+    set_meta("fill_sync_enabled", "1" if enabled else "0")
 
 
 def get_lan_port():

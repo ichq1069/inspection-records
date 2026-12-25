@@ -91,6 +91,18 @@ public class MainActivity extends Activity {
                 }
                 return true;
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // 把当前 APK 的版本号注入页面：用于队站信息展示与「发现新版本」提示
+                try {
+                    android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+                    long vc = (android.os.Build.VERSION.SDK_INT >= 28) ? pi.getLongVersionCode() : pi.versionCode;
+                    String vn = pi.versionName == null ? "" : pi.versionName;
+                    view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";", null);
+                } catch (Exception ignored) {
+                }
+            }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {

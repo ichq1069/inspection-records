@@ -228,6 +228,23 @@
     if (lastAt) {
       page.appendChild(h('div', 'last-sync', '上次同步：' + util.formatTime(lastAt) + (lastSummary ? ' · ' + lastSummary : '')));
     }
+    if (store.hasDb()) {
+      var stLine = h('div', 'last-sync', '');
+      stLine.style.display = 'none';
+      page.appendChild(stLine);
+      try {
+        store.kvGet('station', null).then(function (st) {
+          if (!st) return;
+          var parts = [];
+          if (st.name) parts.push('队站：' + st.name);
+          if (st.urls && st.urls.length) parts.push('连接地址：' + st.urls.join(' / '));
+          if (st.updated_at) parts.push('更新于 ' + util.formatTime(st.updated_at));
+          if (!parts.length) return;
+          stLine.textContent = parts.join(' · ');
+          stLine.style.display = '';
+        }, function () {});
+      } catch (eSt) { /* 忽略 */ }
+    }
     if (!store.hasDb()) {
       page.appendChild(h('div', 'last-sync', '尚未配对：配对后即可从主程序同步表单并上传记录。'));
     }
@@ -322,12 +339,13 @@
           top.appendChild(tt);
           var bText = '待同步', bCls = 'badge-pending';
           if (rec.status === 'uploading') { bText = '同步中'; bCls = 'badge-uploading'; }
+          else if (rec.status === 'returned') { bText = '管理员退回'; bCls = 'badge-rejected'; }
           else if (rec.status === 'rejected') { bText = '被拒绝'; bCls = 'badge-rejected'; }
           top.appendChild(h('span', 'badge ' + bCls, bText));
           card.appendChild(top);
           card.appendChild(h('div', 'ob-meta', '填报时间：' + (util.formatTime(rec.filled_at) || '—')));
-          if (rec.status === 'rejected') {
-            card.appendChild(h('div', 'ob-reason', '原因：' + (rec.last_error || '服务端拒收，请编辑后重新同步')));
+          if (rec.status === 'rejected' || rec.status === 'returned') {
+            card.appendChild(h('div', 'ob-reason', (rec.status === 'returned' ? '退回原因：' : '原因：') + (rec.last_error || '请编辑后重新同步')));
           }
           var acts = h('div', 'ob-actions');
           var editBtn = h('button', 'btn btn-ghost', '编辑');

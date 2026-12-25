@@ -35,18 +35,44 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Show Android SDK
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME/platforms" | tail -5 || true
+          set -e
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.p12"
+            echo "签名：使用仓库 Secrets 中的固定 keystore（release 签名）"
+            gradle -p android :app:assembleRelease --no-daemon --stacktrace
+            echo "APK_PATH=android/app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            echo "签名：未配置 Secrets，回退 debug 签名（不同批次签名不一致，仅用于测试）"
+            gradle -p android :app:assembleDebug --no-daemon --stacktrace
+            echo "APK_PATH=android/app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
-      - name: Build debug APK
-        run: gradle -p android :app:assembleDebug --no-daemon --stacktrace
+      - name: Package artifact (APK + apk_info.json)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -e
+          mkdir -p dist-apk
+          cp "$APK_PATH" "dist-apk/队员填报.apk"
+          VN=$(grep -oP "versionName '\K[^']+" android/app/build.gradle | head -1)
+          VC=$(grep -oP "versionCode \K[0-9]+" android/app/build.gradle | head -1)
+          SIGNING=debug
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then SIGNING=release; fi
+          printf '{"versionCode":%s,"versionName":"%s","builtAt":"%s","signing":"%s"}\n' "$VC" "$VN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SIGNING" > dist-apk/apk_info.json
+          cat dist-apk/apk_info.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: member-fill-apk-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: dist-apk/
           if-no-files-found: error
           retention-days: 30

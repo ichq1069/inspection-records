@@ -500,14 +500,136 @@ def set_auto_import(enabled):
     db.set_meta("fill_auto_import", "1" if enabled else "0")
 
 
+def get_fill_sync_enabled():
+    """队员填报同步服务是否开启（与旧版「局域网访问」开关相互独立，共用同一个 HTTP 服务与端口）。"""
+    return str(db.get_meta("fill_sync_enabled", "0")) == "1"
+
+
+def set_fill_sync_enabled(enabled):
+    db.set_meta("fill_sync_enabled", "1" if enabled else "0")
+
+
+def is_published(template_id):
+    with db.connect() as c:
+        return c.execute("SELECT 1 FROM fill_forms WHERE template_id=? AND published=1", (template_id,)).fetchone() is not None
+
+
+def find_submission_by_record(record_id):
+    try:
+        rid = int(record_id)
+    except Exception:
+        return None
+    with db.connect() as c:
+        r = c.execute("SELECT record_uid, member_name, status FROM fill_submissions WHERE record_id=? AND status='accepted' ORDER BY received_at DESC LIMIT 1",
+                      (rid,)).fetchone()
+    return dict(r) if r else None
+
+
+def return_pending_record(record_id, reason=""):
+    """管理员在「待确认入库」拒绝一条队员同步记录：退回给该队员设备并附原因，供其修改后重新提交。"""
+    reason = str(reason or "").strip()[:200] or "管理员未通过，请核对后修改并重新提交"
+    ts = iso_now()
+    try:
+        rid = int(record_id)
+    except Exception:
+        return False
+    with db.connect() as c:
+        r = c.execute("SELECT record_uid FROM fill_submissions WHERE record_id=? AND status='accepted' ORDER BY received_at DESC LIMIT 1",
+                      (rid,)).fetchone()
+        if r is None:
+            return False
+        c.execute("UPDATE fill_submissions SET status='returned', return_reason=?, returned_at=?, return_seen=0 WHERE record_uid=?",
+                  (reason, ts, r["record_uid"]))
+        return True
+
+
+def _attachment_meta_for_return(uid):
+    try:
+        m = db.get_attachment_meta(uid)
+    except Exception:
+        m = None
+    if not m:
+        return None
+    return {"uid": m.get("uid") or uid, "name": m.get("filename") or m.get("name") or "附件",
+            "mime": m.get("mime") or "", "size": int(m.get("size") or 0),
+            "width": int(m.get("width") or 0), "height": int(m.get("height") or 0), "remote": True}
+
+
+def returns_for_member(member_id):
+    """设备同步时拉取「管理员退回、尚未送达设备」的记录：含退回原因、表单快照与可直接重提的 data。
+    附件字段返回主程序已保存的附件元数据（带 remote 标记），设备修改重提时无需重新上传未改动的附件。"""
+    with db.connect() as c:
+        rows = c.execute("SELECT * FROM fill_submissions WHERE member_id=? AND status='returned' AND return_seen=0 ORDER BY returned_at, received_at",
+                         (member_id,)).fetchall()
+    items = []
+    for r in rows:
+        form = None
+        try:
+            with db.connect() as cc:
+                vrow = cc.execute("SELECT package_json FROM fill_form_versions WHERE form_id=? AND version=?",
+                                  (r["form_id"], r["form_version"])).fetchone()
+                if vrow is None:
+                    vrow = cc.execute("SELECT package_json FROM fill_form_versions WHERE form_id=? ORDER BY version DESC LIMIT 1",
+                                      (r["form_id"],)).fetchone()
+            if vrow is not None:
+                form = json.loads(vrow["package_json"]).get("form")
+        except Exception:
+            form = None
+        data = {}
+        try:
+            if r["record_id"]:
+                rec = db.get_record(int(r["record_id"]))
+                rdata = rec.get("data") or {}
+                fields = (form or {}).get("fields") or []
+                for f in fields:
+                    fid, ft = f.get("id"), f.get("type")
+                    if fid not in rdata:
+                        continue
+                    v = rdata.get(fid)
+                    if ft in ("image", "file"):
+                        metas = []
+                        if isinstance(v, list):
+                            for uid in v:
+                                m = _attachment_meta_for_return(str(uid))
+                                if m:
+                                    metas.append(m)
+                        data[fid] = metas
+                    else:
+                        data[fid] = v
+        except Exception:
+            data = {}
+        if not data:
+            try:
+                data = json.loads(r["data_json"] or "{}")
+            except Exception:
+                data = {}
+        items.append({"record_uid": r["record_uid"], "form_id": r["form_id"], "form_version": int(r["form_version"]),
+                      "form_name": r["form_name"] or "", "reason": r["return_reason"] or "",
+                      "returned_at": r["returned_at"] or "", "filled_at": r["filled_at"] or "",
+                      "data": data, "form": form})
+    return items
+
+
+def ack_returns(member_id, record_uids):
+    n = 0
+    with db.connect() as c:
+        for uid in record_uids or []:
+            cur = c.execute("UPDATE fill_submissions SET return_seen=1 WHERE member_id=? AND record_uid=? AND status='returned'",
+                            (member_id, str(uid)[:64]))
+            n += cur.rowcount or 0
+    return n
+
+
 # ---------------------------------------------------------------------------
 # 收件与入库
 # ---------------------------------------------------------------------------
 
 def list_submissions(limit=200):
     with db.connect() as c:
-        rows = c.execute("SELECT * FROM fill_submissions ORDER BY received_at DESC, rowid DESC LIMIT ?",
-                         (max(1, int(limit)),)).fetchall()
+        rows = c.execute(
+            "SELECT s.*, r.pending AS rec_pending, r.deleted_at AS rec_deleted FROM fill_submissions s "
+            "LEFT JOIN records r ON r.id = s.record_id ORDER BY s.received_at DESC, s.rowid DESC LIMIT ?",
+            (max(1, int(limit)),)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -669,6 +791,14 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                     raise FillReject("INVALID_DATA", "「%s」存在无效的附件编号" % label)
                 up = uploads.get(uid)
                 if not up or not up.get("data"):
+                    # 管理员退回后重新提交：附件仍在主程序（沿用原附件 uid），无需设备重新上传
+                    try:
+                        _ex = db.get_attachment_meta(uid)
+                    except Exception:
+                        _ex = None
+                    if _ex is not None and str(_ex.get("kind") or ft) == ft:
+                        out_uids.append(uid)
+                        continue
                     raise FillReject("INVALID_DATA", "「%s」缺少附件文件" % label)
                 raw = up["data"]
                 if len(raw) > max_mb * 1024 * 1024:
