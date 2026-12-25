@@ -1,0 +1,429 @@
+{
+ "kind": "xf-fill-bundle",
+ "schema": 1,
+ "exported_at": "2026-12-26T03:21:01+08:00",
+ "station": "梅园新村一体化工作站",
+ "app_version": "2.2.7",
+ "forms": [
+  {
+   "id": "f_a3748a2a48a5",
+   "name": "通用检查记录",
+   "description": "通用检查记录模板：包含检查日期、地点、检查人、检查情况、存在问题、整改要求、检查结果等字段，可在「表单设计」中自由增删修改。",
+   "version": 2,
+   "hash": "sha256:c247991189438260fd598aebd5efdd20632d5194d991d22f8d3dbbb7913cfb8a",
+   "published_at": "2026-12-26T01:17:47+08:00",
+   "fields": [
+    {
+     "id": "f_date",
+     "label": "检查日期",
+     "type": "date",
+     "required": true,
+     "options": [],
+     "placeholder": "",
+     "help": "",
+     "default": "@today",
+     "source": "options"
+    },
+    {
+     "id": "f_place",
+     "label": "检查地点/单位",
+     "type": "text",
+     "required": true,
+     "options": [],
+     "placeholder": "请输入被检查的单位或场所名称",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_person",
+     "label": "检查人",
+     "type": "text",
+     "required": true,
+     "options": [],
+     "placeholder": "请输入检查人姓名",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_companion",
+     "label": "陪同人",
+     "type": "text",
+     "required": false,
+     "options": [],
+     "placeholder": "选填",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_category",
+     "label": "检查类别",
+     "type": "select",
+     "required": false,
+     "options": [
+      "日常检查",
+      "专项检查",
+      "综合检查",
+      "其他"
+     ],
+     "placeholder": "",
+     "help": "",
+     "default": "日常检查",
+     "source": "options"
+    },
+    {
+     "id": "f_content",
+     "label": "检查内容",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "本次检查的主要内容和范围",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_situation",
+     "label": "检查情况",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "记录现场检查的实际情况",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_problem",
+     "label": "存在问题",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "列出发现的问题；没有问题可填“无”",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_rectify",
+     "label": "整改要求",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "针对问题提出的整改意见和措施",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_result",
+     "label": "检查结果",
+     "type": "radio",
+     "required": true,
+     "options": [
+      "合格",
+      "基本合格",
+      "不合格"
+     ],
+     "placeholder": "",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_deadline",
+     "label": "整改期限",
+     "type": "date",
+     "required": false,
+     "options": [],
+     "placeholder": "",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_recheck",
+     "label": "复查情况",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "复查时间、复查人及整改完成情况",
+     "help": "",
+     "default": "",
+     "source": "options"
+    },
+    {
+     "id": "f_remark",
+     "label": "备注",
+     "type": "textarea",
+     "required": false,
+     "options": [],
+     "placeholder": "",
+     "help": "",
+     "default": "",
+     "source": "options"
+    }
+   ],
+   "auto_sync": true,
+   "notify_members": true,
+   "unit_quota": {
+    "enabled": false,
+    "per_unit": 1,
+    "field_id": "",
+    "units": []
+   }
+  }
+ ],
+ "units": [
+  {
+   "id": 63,
+   "name": "11"
+  },
+  {
+   "id": 9,
+   "name": "中国邮政集团公司南京市北京东路邮政所"
+  },
+  {
+   "id": 57,
+   "name": "六合区萌乐勤速运部"
+  },
+  {
+   "id": 40,
+   "name": "南京中通物流有限公司"
+  },
+  {
+   "id": 16,
+   "name": "南京乔文电子有限公司"
+  },
+  {
+   "id": 28,
+   "name": "南京众惠通打印机维修中心"
+  },
+  {
+   "id": 24,
+   "name": "南京优彩电子经营部"
+  },
+  {
+   "id": 6,
+   "name": "南京伟和电动工具服务部"
+  },
+  {
+   "id": 13,
+   "name": "南京卓晖科技有限公司"
+  },
+  {
+   "id": 62,
+   "name": "南京双港五金店"
+  },
+  {
+   "id": 18,
+   "name": "南京嘉升和电子科技有限公司"
+  },
+  {
+   "id": 47,
+   "name": "南京固之轩建筑装饰工程有限公司"
+  },
+  {
+   "id": 27,
+   "name": "南京天仕兴科技中心"
+  },
+  {
+   "id": 14,
+   "name": "南京市玄武区依励诺电脑经营部"
+  },
+  {
+   "id": 17,
+   "name": "南京市玄武区全鑫达办公设备销售中心"
+  },
+  {
+   "id": 34,
+   "name": "南京市玄武区冯亚东食品店"
+  },
+  {
+   "id": 11,
+   "name": "南京市玄武区华能管道清理服务中心"
+  },
+  {
+   "id": 21,
+   "name": "南京市玄武区宾达办公设备销售中心"
+  },
+  {
+   "id": 39,
+   "name": "南京市玄武区忠昊通电子服务中心"
+  },
+  {
+   "id": 60,
+   "name": "南京市玄武区施方梅塑钢门窗店"
+  },
+  {
+   "id": 36,
+   "name": "南京市玄武区昌伟群果品贸易中心"
+  },
+  {
+   "id": 35,
+   "name": "南京市玄武区景二誉图文工作室"
+  },
+  {
+   "id": 38,
+   "name": "南京市玄武区暮悠食品店（个体工商户）"
+  },
+  {
+   "id": 31,
+   "name": "南京市玄武区杨维红冷饮店"
+  },
+  {
+   "id": 50,
+   "name": "南京市玄武区水暖五金装修"
+  },
+  {
+   "id": 52,
+   "name": "南京市玄武区甜果小栈水果店（个体工商户）"
+  },
+  {
+   "id": 8,
+   "name": "南京市玄武区百年家百货店"
+  },
+  {
+   "id": 55,
+   "name": "南京市玄武区缘来缘去服饰店"
+  },
+  {
+   "id": 51,
+   "name": "南京市玄武区胡光辉鸭子店"
+  },
+  {
+   "id": 58,
+   "name": "南京市玄武区赵家亮铝合金门窗店"
+  },
+  {
+   "id": 59,
+   "name": "南京市玄武区邹盛勇铝合金店"
+  },
+  {
+   "id": 12,
+   "name": "南京市玄武区隆欣瑞电子科技中心"
+  },
+  {
+   "id": 33,
+   "name": "南京市雪琦烟酒店"
+  },
+  {
+   "id": 20,
+   "name": "南京弘海兴电子科技有限公司"
+  },
+  {
+   "id": 42,
+   "name": "南京惠嘉哲百货经营部"
+  },
+  {
+   "id": 22,
+   "name": "南京欣又嘉电子科技有限公司"
+  },
+  {
+   "id": 46,
+   "name": "南京水先森商贸有限公司"
+  },
+  {
+   "id": 5,
+   "name": "南京泗明艺术培训有限责任公司"
+  },
+  {
+   "id": 26,
+   "name": "南京清丽特办公设备经营部"
+  },
+  {
+   "id": 7,
+   "name": "南京清沐西大影壁宾馆"
+  },
+  {
+   "id": 30,
+   "name": "南京玄房拆迁有限公司"
+  },
+  {
+   "id": 23,
+   "name": "南京玄武科贸世界致远电子经营部"
+  },
+  {
+   "id": 25,
+   "name": "南京聚蚁网网络科技有限公司"
+  },
+  {
+   "id": 48,
+   "name": "南京金脚盆足部保健店"
+  },
+  {
+   "id": 29,
+   "name": "南京鑫祺华光电科技有限公司"
+  },
+  {
+   "id": 32,
+   "name": "南京阿力克电器制造有限公司"
+  },
+  {
+   "id": 15,
+   "name": "南京龙其华网络科技有限公司"
+  },
+  {
+   "id": 64,
+   "name": "可以"
+  },
+  {
+   "id": 10,
+   "name": "恒越发型工作室"
+  },
+  {
+   "id": 4,
+   "name": "摩托车电动车修理"
+  },
+  {
+   "id": 54,
+   "name": "玄武区全鼎食品经营部"
+  },
+  {
+   "id": 61,
+   "name": "玄武区徐洪进食品销售中心"
+  },
+  {
+   "id": 37,
+   "name": "玄武区新丽源商贸店"
+  },
+  {
+   "id": 53,
+   "name": "玄武区汇美琳健康管理中心（个体工商户)"
+  },
+  {
+   "id": 19,
+   "name": "玄武区诚宁佳电子经营部"
+  },
+  {
+   "id": 49,
+   "name": "红霞发屋"
+  },
+  {
+   "id": 43,
+   "name": "蔬果店（牛羊肉汤）"
+  },
+  {
+   "id": 45,
+   "name": "诚信门窗"
+  },
+  {
+   "id": 56,
+   "name": "野生鱼专卖"
+  },
+  {
+   "id": 41,
+   "name": "馨鑫发型"
+  },
+  {
+   "id": 44,
+   "name": "高雅装潢"
+  }
+ ],
+ "announcement": {
+  "text": "",
+  "updated_at": ""
+ }
+}
