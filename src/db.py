@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.10"
+APP_VERSION = "2.2.11"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -714,6 +714,153 @@ def unit_quota_resolve_units(uq, units_list=None):
         matched.sort()
         out.extend(matched)
     return out, False
+
+
+def quota_unit_name_from_data(field_id, data):
+    """从记录数据中取单位配额字段的受检单位名称。"""
+    if not field_id or not isinstance(data, dict):
+        return ""
+    v = data.get(field_id)
+    if isinstance(v, dict):
+        return str(v.get("name") or "").strip()
+    if isinstance(v, str):
+        return v.strip()
+    return ""
+
+
+def _quota_cfg_of(tpl):
+    uq = tpl.get("unit_quota") if isinstance(tpl, dict) else None
+    if isinstance(uq, dict):
+        return uq
+    try:
+        return _unit_quota_from_row(tpl)
+    except Exception:
+        return default_unit_quota()
+
+
+def unit_quota_field(tpl):
+    """模板单位配额实际对应的「受检单位」字段（unit 类型）。"""
+    fields = (tpl or {}).get("fields") or []
+    uq = _quota_cfg_of(tpl or {})
+    fid = str(uq.get("field_id") or "").strip()
+    ufs = [f for f in fields if isinstance(f, dict) and f.get("type") == "unit"]
+    if fid:
+        for f in ufs:
+            if str(f.get("id")) == fid:
+                return f
+    return ufs[0] if ufs else None
+
+
+def unit_quota_usage_map(template_id, field_id, form_id=None, exclude_record_id=None, exclude_record_uid=None):
+    """单位配额已填统计：records 表未删除记录 + 已接收但未对应有效记录的 fill_submissions。
+
+    主程序录入与 App 提交共用同一统计口径：已接收并入库的记录只算一次；
+    管理端直接新增的记录与 App 提交都会计入；已删除 / 退回 / 拒收不占名额。
+    """
+    out = {}
+    if not field_id:
+        return out
+    with connect() as c:
+        rows = c.execute("SELECT id, data FROM records WHERE template_id=? AND deleted_at IS NULL", (template_id,)).fetchall()
+        rec_ids = set()
+        for r in rows:
+            try:
+                rec_ids.add(int(r["id"]))
+            except Exception:
+                pass
+            if exclude_record_id is not None:
+                try:
+                    if int(r["id"]) == int(exclude_record_id):
+                        continue
+                except Exception:
+                    pass
+            try:
+                d = json.loads(r["data"] or "{}")
+            except Exception:
+                continue
+            nm = quota_unit_name_from_data(field_id, d)
+            if nm:
+                out[nm] = out.get(nm, 0) + 1
+        if form_id is None:
+            try:
+                fr = c.execute("SELECT id FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
+                form_id = fr["id"] if fr else None
+            except Exception:
+                form_id = None
+        if form_id:
+            try:
+                subs = c.execute("SELECT record_uid, record_id, unit_name FROM fill_submissions WHERE form_id=? AND status='accepted'", (form_id,)).fetchall()
+            except Exception:
+                subs = []
+            for s in subs:
+                if exclude_record_uid is not None and str(s["record_uid"] or "") == str(exclude_record_uid):
+                    continue
+                rid = s["record_id"]
+                try:
+                    rid_i = int(rid) if rid is not None else 0
+                except Exception:
+                    rid_i = 0
+                if rid_i and rid_i in rec_ids:
+                    continue  # 记录已在 records 中统计过
+                if exclude_record_id is not None and rid_i and rid_i == int(exclude_record_id):
+                    continue
+                nm = str(s["unit_name"] or "").strip()
+                if nm:
+                    out[nm] = out.get(nm, 0) + 1
+    return out
+
+
+def unit_quota_usage_count(template_id, field_id, unit_name, exclude_record_id=None, form_id=None, exclude_record_uid=None):
+    target = str(unit_name or "").strip().casefold()
+    if not target or not field_id:
+        return 0
+    mp = unit_quota_usage_map(template_id, field_id, form_id=form_id, exclude_record_id=exclude_record_id, exclude_record_uid=exclude_record_uid)
+    n = 0
+    for k, v in mp.items():
+        if str(k).strip().casefold() == target:
+            n += int(v or 0)
+    return n
+
+
+def unit_quota_validate(template, data, exclude_record_id=None, original_data=None):
+    """主程序新增 / 编辑记录时的单位配额校验。
+
+    返回 (错误信息, 配额字段 id)；通过或未启用返回 ("", field_id)。
+    编辑记录时若受检单位未更换则不占用新名额（也不因配额调整锁死历史记录）。
+    """
+    tpl = template if isinstance(template, dict) else {}
+    uq = _quota_cfg_of(tpl)
+    if not uq.get("enabled"):
+        return "", ""
+    fields = tpl.get("fields") or []
+    fid_cfg = str(uq.get("field_id") or "").strip()
+    ufs = [f for f in fields if isinstance(f, dict) and f.get("type") == "unit"]
+    fld = None
+    if fid_cfg:
+        fld = next((f for f in ufs if str(f.get("id")) == fid_cfg), None)
+    if fld is None and ufs:
+        fld = ufs[0]
+    if fld is None:
+        return "", ""
+    qfid = str(fld.get("id") or "")
+    uname = quota_unit_name_from_data(qfid, data)
+    label = str(fld.get("label") or "受检单位")
+    if not uname:
+        return "该表单按受检单位控制名额，请填写「%s」" % label, qfid
+    orig_name = quota_unit_name_from_data(qfid, original_data) if isinstance(original_data, dict) else ""
+    if original_data is not None and orig_name and uname.casefold() == orig_name.casefold():
+        return "", qfid
+    allowed, _dyn = unit_quota_resolve_units(uq)
+    allowed_keys = set(str(x).strip().casefold() for x in allowed if str(x).strip())
+    if uname.casefold() not in allowed_keys:
+        return "「%s」不在本次可填报的单位名单中" % uname, qfid
+    per = max(1, int(uq.get("per_unit") or 1))
+    used = unit_quota_usage_count(tpl.get("id"), qfid, uname, exclude_record_id=exclude_record_id)
+    if used >= per:
+        if per == 1:
+            return "「%s」已填报，每个单位最多填报 1 份" % uname, qfid
+        return "「%s」最多填报 %d 份，已填报 %d 份" % (uname, per, used), qfid
+    return "", qfid
 
 
 def _unit_quota_sql(uq):

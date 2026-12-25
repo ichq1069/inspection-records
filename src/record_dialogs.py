@@ -49,6 +49,17 @@ class RecordFormDialog:
         self.widgets = {}
         self.field_frames = {}
         self.err_labels = {}
+        self.quota_hint_label = None
+        self.quota_tpl = dict(template or {})
+        try:
+            _fresh_tpl = db.get_template(int(self.quota_tpl.get("id")))
+            if isinstance(_fresh_tpl.get("unit_quota"), dict):
+                self.quota_tpl["unit_quota"] = _fresh_tpl.get("unit_quota")
+            if _fresh_tpl.get("fields"):
+                self.quota_tpl["fields"] = _fresh_tpl.get("fields")
+        except Exception:
+            pass
+        self.quota_info = self._build_quota_info()
         self.closed = False
         self.saved_count = 0
         self._initial = None
@@ -57,6 +68,76 @@ class RecordFormDialog:
         self._drop_token = None
         self._build()
         self.app.last_dialog = self
+
+    # ------------------------------------------------------------------ 单位配额（主程序录入同样生效）
+    def _build_quota_info(self):
+        try:
+            tpl = self.quota_tpl or {}
+            uq = tpl.get("unit_quota")
+            if not isinstance(uq, dict) or not uq.get("enabled"):
+                return None
+            fld = db.unit_quota_field(tpl)
+            if not fld:
+                return None
+            allowed, dynamic = db.unit_quota_resolve_units(uq)
+            return {"uq": uq, "field": fld, "fid": str(fld.get("id") or ""), "allowed": list(allowed),
+                    "dynamic": bool(dynamic), "per_unit": max(1, int(uq.get("per_unit") or 1))}
+        except Exception:
+            return None
+
+    def _quota_options_for_field(self, fid, current=None):
+        qi = self.quota_info
+        if not qi or qi["fid"] != str(fid):
+            return None
+        try:
+            used = db.unit_quota_usage_map(self.tpl.get("id"), qi["fid"])
+        except Exception:
+            used = {}
+        if self.mode == "edit":
+            opts = list(qi["allowed"])
+            cur = str(current or "").strip()
+            if cur and cur not in opts:
+                opts.append(cur)
+            return opts
+        return [nm for nm in qi["allowed"] if int(used.get(nm, 0) or 0) < qi["per_unit"]]
+
+    def _paint_quota_hint(self):
+        if self.quota_hint_label is None or not self.quota_info:
+            return
+        qi = self.quota_info
+        try:
+            used = db.unit_quota_usage_map(self.tpl.get("id"), qi["fid"])
+        except Exception:
+            used = {}
+        allowed = list(qi["allowed"])
+        full = [nm for nm in allowed if int(used.get(nm, 0) or 0) >= qi["per_unit"]]
+        if not allowed:
+            txt = "单位配额：每单位限填 %d 份 · 配额名单为空（请检查单位名单 / 单位标签设置）" % qi["per_unit"]
+        elif self.mode == "edit":
+            txt = "单位配额：每单位限填 %d 份 · 名单内 %d 家单位（已满 %d 家）；不更换受检单位时不受名额限制" % (
+                qi["per_unit"], len(allowed), len(full))
+        else:
+            avail = len(allowed) - len(full)
+            txt = "单位配额：每单位限填 %d 份 · 名单内 %d 家单位 · 当前可选 %d 家（已满 %d 家已隐藏）" % (
+                qi["per_unit"], len(allowed), max(0, avail), len(full))
+            if avail <= 0:
+                txt += "；所有单位均已填满，无法新增"
+        try:
+            self.quota_hint_label.configure(text=txt)
+        except Exception:
+            pass
+
+    def _refresh_quota_after_reset(self):
+        qi = self.quota_info
+        if not qi:
+            return
+        try:
+            w = self.widgets.get(qi["fid"])
+            if w is not None and hasattr(w, "update_options"):
+                w.update_options(self._quota_options_for_field(qi["fid"], None))
+        except Exception:
+            pass
+        self._paint_quota_hint()
 
     # ------------------------------------------------------------------ build
     def _build(self):
@@ -339,9 +420,15 @@ class RecordFormDialog:
             self.vars[fid] = pairs
             self.widgets[fid] = cf
         elif t == "unit":
-            w = UnitInfoControl(ff, field=fd, value=val, bg=panel)
+            _qcur = (val.get("name") if isinstance(val, dict) else val) if val is not None else None
+            _qopts = self._quota_options_for_field(fid, _qcur)
+            w = UnitInfoControl(ff, field=fd, value=val, bg=panel, options=_qopts)
             w.pack(fill="x", pady=(4, 0))
             self.widgets[fid] = w
+            if _qopts is not None:
+                self.quota_hint_label = tk.Label(ff, text="", bg=panel, fg="#1a4392", font=T.f(8), anchor="w", justify="left", wraplength=740)
+                self.quota_hint_label.pack(fill="x", pady=(3, 0))
+                self._paint_quota_hint()
         elif t in ("image", "file"):
             w = AttachmentPicker(ff, fd, values=val, bg=panel, on_activate=self._on_picker_activate,
                                  context_provider=lambda fd=fd: self._attachment_context(fd))
@@ -473,6 +560,15 @@ class RecordFormDialog:
                             msg = "「%s」不是有效日期" % name
             if msg:
                 errs[fid] = msg
+        try:
+            _qerr, _qfid = db.unit_quota_validate(
+                self.quota_tpl or self.tpl, data,
+                exclude_record_id=(self.record["id"] if self.mode == "edit" and self.record else None),
+                original_data=(self.record.get("data") if self.mode == "edit" and self.record else None))
+            if _qerr and _qfid and _qfid not in errs:
+                errs[_qfid] = _qerr
+        except Exception:
+            pass
         return errs
 
     def _scroll_to(self, widget):
@@ -576,6 +672,7 @@ class RecordFormDialog:
             self.scroll.canvas.yview_moveto(0.0)
         except Exception:
             pass
+        self._refresh_quota_after_reset()
         self._initial = self._collect()
         self._focus_first()
 

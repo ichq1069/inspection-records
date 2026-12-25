@@ -182,7 +182,12 @@ def run_selftest(outfile, app_cls=None):
         udlg.vars["name"].set("自检测试单位")
         udlg.vars["contact"].set("张三")
         udlg.vars["phone"].set("13800000000")
-        udlg.vars["tags"].set("宾馆、重点")
+        udlg.vars["tags"].set("宾馆")
+        assert udlg._on_tag_enter() == "break" and udlg.tags == ["宾馆"] and udlg.tag_list.size() == 1, "unit tag enter add"
+        udlg.vars["tags"].set("重点")
+        udlg._on_tag_enter()
+        assert udlg.tags == ["宾馆", "重点"] and udlg.tag_list.size() == 2, "unit tag enter add 2"
+        assert (udlg.vars["tags"].get() or "") == "", "unit tag input cleared after enter"
         u1 = udlg.save()
         assert u1 and u1["name"] == "自检测试单位", "unit add"
         assert u1.get("tags") == ["宾馆", "重点"], "unit dialog tags save: %s" % (u1 or {})
@@ -2417,6 +2422,53 @@ def run_selftest(outfile, app_cls=None):
             _tg_qp2 = _fs.quota_progress(_tg_tid)
             assert _tg_qp2["units_total"] == 3, "quota progress total grows with tagged unit: %s" % _tg_qp2["units_total"]
             result["checks"].append("fill_unit_tags_quota")
+
+            # 主程序新增/编辑记录同样执行单位配额（候选过滤 + 保存校验 + 使用统计）
+            _tg_tpl_live = db.get_template(_tg_tid)
+            _qm_field = db.unit_quota_field(_tg_tpl_live)
+            assert _qm_field and _qm_field.get("id") == "f_tg_unit", "main quota field resolve"
+            _qm_used = db.unit_quota_usage_map(_tg_tid, "f_tg_unit")
+            assert int(_qm_used.get(_tu1["name"]) or 0) == 1 and int(_qm_used.get(_tu2["name"]) or 0) == 1, "main quota usage map: %s" % _qm_used
+            def _qm_data(_un):
+                return {"f_tg_name": "主程序", "f_tg_unit": {"name": _un, "address": "", "contact": "", "phone": ""}}
+            _qm_err, _qm_fid = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu1["name"]))
+            assert _qm_fid == "f_tg_unit" and "已填报" in _qm_err, "main quota full rejected: %s" % _qm_err
+            _qm_err2, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu3["name"]))
+            assert "不在本次可填报" in _qm_err2, "main quota out-of-list rejected: %s" % _qm_err2
+            _qm_err3, _ = db.unit_quota_validate(_tg_tpl_live, {"f_tg_name": "主程序", "f_tg_unit": {"name": ""}})
+            assert "请填写" in _qm_err3, "main quota requires unit: %s" % _qm_err3
+            _qm_err4, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu5["name"]))
+            assert _qm_err4 == "", "main quota free tagged unit allowed: %s" % _qm_err4
+            with db.connect() as _qmc:
+                _qm_rows = _qmc.execute("SELECT id, data FROM records WHERE template_id=? AND deleted_at IS NULL", (_tg_tid,)).fetchall()
+            _qm_one = None
+            for _qmr in _qm_rows:
+                try:
+                    _qmd = _json.loads(_qmr["data"] or "{}")
+                except Exception:
+                    continue
+                if db.quota_unit_name_from_data("f_tg_unit", _qmd) == _tu1["name"]:
+                    _qm_one = (int(_qmr["id"]), _qmd)
+                    break
+            assert _qm_one is not None, "main quota existing record found"
+            _qm_err5, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu1["name"]), exclude_record_id=_qm_one[0], original_data=_qm_one[1])
+            assert _qm_err5 == "", "edit same unit allowed: %s" % _qm_err5
+            _qm_err6, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu2["name"]), exclude_record_id=_qm_one[0], original_data=_qm_one[1])
+            assert "已填报" in _qm_err6, "edit to full unit rejected: %s" % _qm_err6
+            _qm_err7, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu3["name"]), exclude_record_id=_qm_one[0], original_data=_qm_one[1])
+            assert "不在本次可填报" in _qm_err7, "edit to out-of-list unit rejected: %s" % _qm_err7
+            _qdlg = RecordFormDialog(app, _tg_tpl_live, mode="new")
+            root.update()
+            assert _qdlg.quota_info is not None and _qdlg.quota_hint_label is not None and "单位配额" in str(_qdlg.quota_hint_label.cget("text")), "record dialog quota hint: %s" % (_qdlg.quota_hint_label.cget("text") if _qdlg.quota_hint_label else None)
+            _qunit_ctrl = _qdlg.widgets.get("f_tg_unit")
+            _qopts_now = list(getattr(_qunit_ctrl, "_unit_names", []) or [])
+            assert _qunit_ctrl is not None and _tu5["name"] in _qopts_now and _tu1["name"] not in _qopts_now, "record dialog quota options filter: %s" % _qopts_now
+            _qdlg.set_value("f_tg_name", "主程序弹窗")
+            _qdlg.set_value("f_tg_unit", {"name": _tu1["name"], "address": "", "contact": "", "phone": ""})
+            _qerrs = _qdlg._validate(_qdlg._collect())
+            assert "f_tg_unit" in _qerrs and "已填报" in str(_qerrs.get("f_tg_unit")), "record dialog quota validate: %s" % _qerrs
+            _qdlg._close()
+            result["checks"].append("quota_main_program")
 
             # 云端 bundle 导出
             _bundle = _fs.export_bundle()

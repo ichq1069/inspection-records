@@ -16,7 +16,7 @@ class UnitInfoControl(tk.Frame):
     - none：不显示、不入库、不入记录表。
     """
 
-    def __init__(self, parent, field=None, value=None, bg=None):
+    def __init__(self, parent, field=None, value=None, bg=None, options=None):
         bg = bg or T.COLORS["panel"]
         tk.Frame.__init__(self, parent, bg=bg)
         self.field = field if isinstance(field, dict) else {}
@@ -24,6 +24,13 @@ class UnitInfoControl(tk.Frame):
         self.bg = bg
         self._loading = False
         self._last_autofill = {"address": "", "contact": "", "phone": ""}
+        self._allowed_names = None
+        if options is not None:
+            self._allowed_names = []
+            for _o in options:
+                _s = str(_o or "").strip()
+                if _s and _s not in self._allowed_names:
+                    self._allowed_names.append(_s)
         self._unit_names = []
         self._units_by_key = {}
         self.var_name = tk.StringVar()
@@ -78,8 +85,24 @@ class UnitInfoControl(tk.Frame):
             units = db.list_units()
         except Exception:
             units = []
-        self._unit_names = [u["name"] for u in units]
+        all_names = [u["name"] for u in units]
+        self._unit_names = list(self._allowed_names) if self._allowed_names is not None else list(all_names)
         self._units_by_key = {str(u["name"]).strip().casefold(): u for u in units}
+
+    def update_options(self, options):
+        """更新单位下拉候选（例如配额校验后过滤已满单位）。"""
+        self._allowed_names = []
+        if options is not None:
+            for _o in options:
+                _s = str(_o or "").strip()
+                if _s and _s not in self._allowed_names:
+                    self._allowed_names.append(_s)
+        self._load_units()
+        try:
+            if hasattr(self.combo, "refresh_options"):
+                self.combo.refresh_options(list(self._unit_names))
+        except Exception:
+            pass
 
     def _visible_keys(self):
         return [k for k in ("address", "contact", "phone") if self.modes[k] != "none"]

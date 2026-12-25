@@ -17,8 +17,8 @@ class UnitDialog:
         self.closed = False
         self.vars = {}
         title = "编辑单位" if unit else "新增单位"
-        win = T.make_dialog(app.root, title, 540, 610)
-        win.minsize(480, 560)
+        win = T.make_dialog(app.root, title, 560, 700)
+        win.minsize(500, 620)
         self.win = win
         bg = T.COLORS["bg"]
         panel = T.COLORS["panel"]
@@ -72,18 +72,45 @@ class UnitDialog:
         add_entry("phone", "联系电话", (unit or {}).get("phone", ""), row=1, col=1, span=1, padx=(5, 0))
         add_entry("address", "地址", (unit or {}).get("address", ""), row=2, col=0, span=2)
         _old_tags = unit.get("tags") if isinstance(unit, dict) else []
-        _tags_text = "、".join(_old_tags) if isinstance(_old_tags, list) else str(_old_tags or "")
-        _tag_entry = add_entry("tags", "单位标签（可选，多个用逗号或顿号分隔，如：宾馆、餐饮）", _tags_text, row=3, col=0, span=2)
+        if isinstance(_old_tags, str):
+            try:
+                _old_tags = db.parse_unit_tags(_old_tags)
+            except Exception:
+                _old_tags = []
+        self.tags = [str(x) for x in (_old_tags or []) if str(x).strip()]
+        tag_cell = tk.Frame(grid, bg=panel)
+        tag_cell.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        tag_cell.columnconfigure(0, weight=1)
+        tk.Label(tag_cell, text="单位标签（输入一个标签后按回车添加，可连续添加多个）", bg=panel, fg=T.COLORS["ink2"],
+                 font=T.f(9, True), anchor="w").pack(fill="x")
+        trow = tk.Frame(tag_cell, bg=panel)
+        trow.pack(fill="x", pady=(5, 0))
+        _tag_var = tk.StringVar(value="")
+        self.vars["tags"] = _tag_var
+        self.tag_entry = T.entry(trow, textvariable=_tag_var)
+        self.tag_entry.pack(side="left", fill="x", expand=True, ipady=5)
+        self.tag_entry.bind("<Return>", self._on_tag_enter)
+        self.tag_entry.bind("<KP_Enter>", self._on_tag_enter)
+        T.button(trow, "添加标签", self._on_tag_enter, small=True).pack(side="left", padx=(6, 0))
+        lrow = tk.Frame(tag_cell, bg=panel)
+        lrow.pack(fill="x", pady=(5, 0))
+        self.tag_list = tk.Listbox(lrow, height=3, activestyle="none", font=T.f(9), bg=T.COLORS["panel2"], fg=T.COLORS["ink"],
+                                   selectbackground="#dbe7ff", selectforeground="#0f1e35", highlightthickness=1,
+                                   highlightbackground=T.COLORS["line2"], bd=0, exportselection=False)
+        self.tag_list.pack(side="left", fill="x", expand=True)
+        T.button(lrow, "删除选中标签", self._on_tag_delete, small=True).pack(side="left", padx=(6, 0), anchor="n")
+        self._refresh_tag_list()
         try:
             _all_tags = db.list_unit_tags()
         except Exception:
             _all_tags = []
         if _all_tags:
             _tag_hint = "已有标签：" + "、".join(t["tag"] for t in _all_tags[:16]) + ("…" if len(_all_tags) > 16 else "")
+            _tag_hint += "（回车添加一个标签；每个最多 20 字，最多 30 个）"
         else:
-            _tag_hint = "标签可用于表单单位配额按标签筛选（例如给辖区宾馆统一加上「宾馆」标签）"
+            _tag_hint = "输入后按回车添加一个标签（每个最多 20 字，最多 30 个）；用于表单单位配额按标签筛选（如给宾馆加「宾馆」标签）"
         tk.Label(grid, text=_tag_hint, bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w",
-                 justify="left", wraplength=440).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+                 justify="left", wraplength=460).grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell = tk.Frame(grid, bg=panel)
         note_cell.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(0, 8))
         note_cell.columnconfigure(0, weight=1)
@@ -110,6 +137,51 @@ class UnitDialog:
                 pass
         app.last_dialog = self
 
+    def _refresh_tag_list(self):
+        try:
+            self.tag_list.delete(0, "end")
+            for _t in self.tags:
+                self.tag_list.insert("end", _t)
+        except Exception:
+            pass
+
+    def _on_tag_enter(self, event=None):
+        """在标签输入框按回车（或点「添加标签」）：把当前输入作为一个 / 多个标签加入列表。"""
+        raw = (self.vars["tags"].get() or "").strip()
+        if raw:
+            try:
+                tokens = db.normalize_unit_tags(raw, max_count=30)
+            except ValueError as e:
+                self.err.configure(text=str(e))
+                if not T.SILENT:
+                    T.show_warning(self.win, "标签格式不正确", str(e))
+                return "break"
+            for tok in tokens:
+                if tok in self.tags:
+                    continue
+                if len(self.tags) >= 30:
+                    self.err.configure(text="每个单位最多 30 个标签")
+                    break
+                self.tags.append(tok)
+            self.vars["tags"].set("")
+            self._refresh_tag_list()
+            if len(self.tags) < 30:
+                self.err.configure(text="")
+        return "break"
+
+    def _on_tag_delete(self, event=None):
+        try:
+            sel = list(self.tag_list.curselection())
+        except Exception:
+            sel = []
+        for idx in sorted(sel, reverse=True):
+            try:
+                del self.tags[idx]
+            except Exception:
+                pass
+        self._refresh_tag_list()
+        return "break"
+
     def save(self):
         if self.closed:
             return None
@@ -118,7 +190,23 @@ class UnitDialog:
         phone = (self.vars["phone"].get() or "").strip()
         address = (self.vars["address"].get() or "").strip()
         note = self.note_text.get("1.0", "end-1c").strip()
-        tags = self.vars["tags"].get().strip()
+        try:
+            _pending_tags = db.normalize_unit_tags(self.vars["tags"].get() or "", max_count=30)
+        except ValueError as e:
+            self.err.configure(text=str(e))
+            if not T.SILENT:
+                T.show_warning(self.win, "无法保存", str(e))
+            return None
+        tags = list(self.tags)
+        for _t in _pending_tags:
+            if _t not in tags:
+                tags.append(_t)
+        if len(tags) > 30:
+            msg = "每个单位最多 30 个标签"
+            self.err.configure(text=msg)
+            if not T.SILENT:
+                T.show_warning(self.win, "无法保存", msg)
+            return None
         try:
             if self.unit:
                 saved = db.update_unit(self.unit["id"], name, contact, phone, address, note, tags=tags)

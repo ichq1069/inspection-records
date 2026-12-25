@@ -242,6 +242,21 @@ def _clean_unit_list(raw):
     return out
 
 
+def _quota_field_id_for_form_row(row, uq=None):
+    uq = uq if isinstance(uq, dict) else _unit_quota_public(row)
+    qfid = str(uq.get("field_id") or "").strip()
+    if qfid:
+        return qfid
+    try:
+        form = json.loads(row["package_json"])["form"]
+        for f in (form.get("fields") or []):
+            if isinstance(f, dict) and f.get("type") == "unit":
+                return str(f.get("id") or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _unit_quota_public(row):
     """表单当前的单位配额设置（fill_forms 当前行，不依赖版本快照）。"""
     try:
@@ -379,7 +394,10 @@ def check_forms(have, client_units_hash, member=None):
         u_enabled = bool(uq["enabled"] and uq["per_unit"] > 0)
         if u_enabled:
             u_units, _u_dyn = _unit_quota_resolved(uq, all_units)
-            u_used = dict(unit_used.get(fid, {}))
+            try:
+                u_used = db.unit_quota_usage_map(r["template_id"], _quota_field_id_for_form_row(r, uq), form_id=fid)
+            except Exception:
+                u_used = dict(unit_used.get(fid, {}))
             unit_quotas[fid] = {"enabled": True, "field_id": uq["field_id"], "limit": uq["per_unit"],
                                 "units": u_units, "used": u_used, "tags": list(uq.get("tags") or [])}
         else:
@@ -1817,9 +1835,22 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 _allowed = []
         if _uname not in set(_allowed):
             return _reject("UNIT_NOT_IN_LIST", "「%s」不在本次可填报的单位名单中" % _uname, unit_name=_uname)
-        with db.connect() as c:
-            _uused = int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE form_id=? AND status='accepted' AND unit_name=? AND record_uid<>?",
-                                   (form_id, _uname, record_uid)).fetchone()[0])
+        try:
+            _q_excl_rid = None
+            if revising and old_record:
+                _q_excl_rid = old_record.get("id")
+            elif existing:
+                _q_excl_rid = existing.get("record_id")
+            _qfid_enforce = unit_cfg.get("field_id") or ""
+            if not _qfid_enforce:
+                for _f in fields:
+                    if isinstance(_f, dict) and _f.get("type") == "unit":
+                        _qfid_enforce = str(_f.get("id") or "")
+                        break
+            _uused = db.unit_quota_usage_count(frow["template_id"], _qfid_enforce, _uname,
+                                               exclude_record_id=_q_excl_rid, form_id=form_id, exclude_record_uid=record_uid)
+        except Exception:
+            _uused = 0
         if _uused >= _uper:
             if _uper == 1:
                 _umsg = "「%s」已填报，每个单位最多填报 1 份" % _uname
