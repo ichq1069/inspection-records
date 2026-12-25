@@ -2,8 +2,8 @@
     <string name="app_name">队员填报</string>
     <!-- 默认主程序地址（用户未填写时使用；可在设置页修改） -->
     <string name="default_server_url" translatable="false">192.168.0.106:8765</string>
-    <!-- 默认云端 bundle 地址（可选）：例如 https://raw.githubusercontent.com/ichq1069/inspection-records/main/fill-forms/bundle.json；留空则使用队站主程序云端设置或上次使用地址 -->
-    <string name="default_cloud_bundle_url" translatable="false"></string>
+    <!-- 默认云端 bundle 地址：默认指向本仓库 main 分支的 fill-forms/bundle.json（公开仓库免令牌拉取）；可改为其他仓库地址或留空 -->
+    <string name="default_cloud_bundle_url" translatable="false">https://raw.githubusercontent.com/ichq1069/inspection-records/main/fill-forms/bundle.json</string>
     <!-- 私有仓库只读令牌（可选，默认留空）。注意：打包进 APK 的令牌可被反编译提取，请仅在能接受该风险时填写，切勿提交到公开仓库 -->
     <string name="default_cloud_token" translatable="false"></string>
 </resources>
