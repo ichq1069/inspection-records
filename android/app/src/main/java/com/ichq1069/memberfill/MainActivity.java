@@ -428,9 +428,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
+    private void resumePendingInstall() {
         if (pendingInstallPath != null) {
             final String path = pendingInstallPath;
             pendingInstallPath = null;
@@ -552,6 +550,7 @@ public class MainActivity extends Activity {
         if (webView != null) {
             webView.onResume();
         }
+        resumePendingInstall();
     }
 
     @Override
