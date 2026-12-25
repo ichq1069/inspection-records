@@ -112,6 +112,8 @@ def _field_for_publish(f):
         out["unit_modes"] = db.unit_modes(f)
     if ft == "text" and f.get("default_from") == "member":
         out["default_from"] = "member"
+    if f.get("title_field") and ft not in ("image", "file"):
+        out["title_field"] = True
     if ft in ("image", "file"):
         is_img = (ft == "image")
         max_count = max(1, min(20, _int_or(f.get("max_count"), 6 if is_img else 3)))

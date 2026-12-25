@@ -582,6 +582,8 @@ class DesignPage:
             flags.append("单位库")
         if f.get("type") == "date" and f.get("remind"):
             flags.append("到期提醒")
+        if f.get("title_field") and f.get("type") not in ("image", "file"):
+            flags.append("标题")
         return (f.get("label") or "未命名字段", T.type_label(f.get("type")), " / ".join(flags) if flags else "—")
 
     def _refresh_tree_all(self):
@@ -853,6 +855,17 @@ class DesignPage:
                            selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=7)
             dfv.trace_add("write", lambda *a: self._on_insp_default_from(dfv))
             tk.Label(self.insp, text="仅对发布给队员的表单生效；队员端会自动带入当前队员姓名，仍可修改。", bg=panel, fg=T.COLORS["ink4"],
+                     font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
+        if f["type"] not in ("image", "file"):
+            tk.Label(self.insp, text="记录标题（App 记录列表）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+            tfr = tk.Frame(self.insp, bg=T.COLORS["panel2"], highlightbackground=T.COLORS["line2"], highlightthickness=1)
+            tfr.pack(fill="x", pady=(4, 0))
+            tfv = tk.BooleanVar(value=bool(f.get("title_field")))
+            self.form["title_field_var"] = tfv
+            tk.Checkbutton(tfr, text="用该字段内容作为记录标题（可多选，按字段顺序优先）", variable=tfv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
+                           selectcolor="#ffffff", font=T.f(9), anchor="w", justify="left", wraplength=260, highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=7)
+            tfv.trace_add("write", lambda *a: self._on_insp_flag("title_field", tfv))
+            tk.Label(self.insp, text="App 记录列表标题优先级：单位名称 > 指定标题字段 > 表单第一个有内容的字段；仅对发布给队员的表单生效。", bg=panel, fg=T.COLORS["ink4"],
                      font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
         if f["type"] in ("image", "file"):
             is_img = (f["type"] == "image")
@@ -1340,6 +1353,8 @@ class DesignPage:
                 nf["unit_modes"] = db.unit_modes(f)
             if ft == "text" and f.get("default_from") == "member":
                 nf["default_from"] = "member"
+            if f.get("title_field") and ft not in ("image", "file"):
+                nf["title_field"] = True
             if ft in ("image", "file"):
                 for _k in ("min_count", "max_count", "max_mb"):
                     _v = f.get(_k)

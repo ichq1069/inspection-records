@@ -1394,7 +1394,7 @@ class FillPage:
             self.on_cloud_settings()
             return
         if not T.ask_confirm(self.app.root, "推送到云端",
-                             "把当前已发布表单与单位库快照推送到：\n%s · %s/%s\n\n将新建或覆盖云端 bundle.json（需要令牌具备 Contents 读写权限）。\n确定推送吗？" % (cs.get("repo"), cs.get("branch"), cs.get("path"))):
+                             "把当前已发布表单、单位库快照与云端公告推送到：\n%s · %s/%s\n\n将新建或覆盖云端 bundle.json（需要令牌具备 Contents 读写权限）。\n确定推送吗？" % (cs.get("repo"), cs.get("branch"), cs.get("path"))):
             return
         self._cloud_pushing = True
         self._cloud_push_result = None

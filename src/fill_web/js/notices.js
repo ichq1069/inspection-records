@@ -56,6 +56,69 @@
     return changed;
   };
 
+  /* 按条件批量标记已读（只保存有变化时，保存会触发 notices 事件刷新顶栏红点角标） */
+  notices.markReadWhere = async function (pred) {
+    if (typeof pred !== 'function') return 0;
+    var l = await notices.load();
+    var changed = 0;
+    for (var i = 0; i < l.length; i++) {
+      if (l[i] && !l[i].read && pred(l[i])) { l[i].read = true; changed++; }
+    }
+    if (changed) await notices.save(l);
+    return changed;
+  };
+
+  notices.markReturnRead = function (recordUid) {
+    if (recordUid === null || recordUid === undefined || recordUid === '') return Promise.resolve(0);
+    var k = String(recordUid);
+    return notices.markReadWhere(function (n) { return n.type === 'return' && String(n.record_uid || '') === k; });
+  };
+
+  notices.markFormRead = function (formId) {
+    if (formId === null || formId === undefined || formId === '') return Promise.resolve(0);
+    var k = String(formId);
+    return notices.markReadWhere(function (n) { return n.type === 'form' && String(n.form_id || '') === k; });
+  };
+
+  notices.markTodoRead = function (todoId) {
+    if (todoId === null || todoId === undefined || todoId === '') return Promise.resolve(0);
+    var k = String(todoId);
+    return notices.markReadWhere(function (n) { return n.type === 'todo' && n.todo_id !== null && n.todo_id !== undefined && String(n.todo_id) === k; });
+  };
+
+  notices.markAnnounceRead = function () {
+    return notices.markReadWhere(function (n) { return n.type === 'announce'; });
+  };
+
+  /* 点击某条通知：该通知 + 同一表单 / 同一退回记录 / 同一待办的未读通知一起标记已读 */
+  notices.markNoticeRead = function (nt) {
+    if (!nt) return Promise.resolve(0);
+    var id = nt.id || '';
+    var key = nt.key || '';
+    return notices.markReadWhere(function (n) {
+      if ((id && n.id === id) || (key && n.key === key)) return true;
+      if (nt.type === 'form' && nt.form_id && n.type === 'form' && String(n.form_id) === String(nt.form_id)) return true;
+      if (nt.type === 'return' && nt.record_uid && n.type === 'return' && String(n.record_uid) === String(nt.record_uid)) return true;
+      if (nt.type === 'todo' && nt.todo_id !== null && nt.todo_id !== undefined && n.type === 'todo' && String(n.todo_id) === String(nt.todo_id)) return true;
+      return false;
+    });
+  };
+
+  /* 按页面跳转目标标记已读：打开退回记录（#/detail?uid= / #/fill?record= / #/fill?synced=）或表单卡片（#/fill?form=） */
+  notices.markForTarget = function (target) {
+    var t = String(target || '');
+    if (!t) return Promise.resolve(0);
+    function dec(v) { try { return decodeURIComponent(String(v).replace(/\+/g, ' ')); } catch (e) { return String(v); } }
+    var jobs = [];
+    var m = /[?&](?:uid|record)=([^&#]+)/.exec(t);
+    if (m) jobs.push(notices.markReturnRead(dec(m[1])));
+    var ms = /[?&]synced=([^&#]+)/.exec(t);
+    if (ms) jobs.push(notices.markReturnRead(dec(ms[1])));
+    var mf = /[?&]form=([^&#]+)/.exec(t);
+    if (mf) jobs.push(notices.markFormRead(dec(mf[1])));
+    return Promise.all(jobs).then(function (arr) { var n = 0; for (var i = 0; i < arr.length; i++) n += Number(arr[i]) || 0; return n; });
+  };
+
   notices.systemNotify = function (title, body, tag) {
     var t = String(title || '队员填报提醒');
     var b = String(body || '');
@@ -81,11 +144,21 @@
       var body = sheet.body;
       var n = Math.min(newItems.length, 6);
       for (var i = 0; i < n; i++) {
-        var it = newItems[i];
-        var card = util.el('div', 'notice-pop-item');
-        card.appendChild(util.el('div', 'notice-pop-title', it.title || '提醒'));
-        if (it.body) card.appendChild(util.el('div', 'notice-pop-body', it.body));
-        body.appendChild(card);
+        (function (it) {
+          var card = util.el('button', 'notice-pop-item');
+          card.type = 'button';
+          card.appendChild(util.el('div', 'notice-pop-title', it.title || '提醒'));
+          if (it.body) card.appendChild(util.el('div', 'notice-pop-body', it.body));
+          card.addEventListener('click', async function () {
+            try { await notices.markNoticeRead(it); } catch (eR) { /* 忽略 */ }
+            try { sheet.close(); } catch (eC) { /* 忽略 */ }
+            var target = '#/messages';
+            if (it.type === 'return') target = '#/records?tab=outbox';
+            else if (it.type === 'form') target = '#/home';
+            try { MF.app.navigate(target); } catch (eN) { /* 忽略 */ }
+          });
+          body.appendChild(card);
+        })(newItems[i]);
       }
       if (newItems.length > n) {
         body.appendChild(util.el('div', 'notice-pop-more', '还有 ' + (newItems.length - n) + ' 条新消息，请在「待办与消息」查看'));

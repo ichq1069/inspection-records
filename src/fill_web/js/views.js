@@ -43,6 +43,73 @@
     return '未知表单';
   }
 
+  /* 记录标题：单位名称 > 表单「指定标题字段」(title_field) > 表单第一个有内容的字段 */
+  function fieldValueText(field, value) {
+    if (!field || value === null || value === undefined) return '';
+    var t = ftypeOf(field.type);
+    if (t === 'image' || t === 'file') return '';
+    if (t === 'unit') {
+      if (value && typeof value === 'object') return util.trim(value.name != null ? String(value.name) : '');
+      return util.trim(String(value));
+    }
+    if (Array.isArray(value)) {
+      return value.map(function (x) { return (x === null || x === undefined) ? '' : String(x); }).filter(function (x) { return !!util.trim(x); }).join('、').trim();
+    }
+    if (typeof value === 'object') {
+      if (value.name) return util.trim(String(value.name));
+      return '';
+    }
+    return util.trim(String(value)).replace(/\s+/g, ' ');
+  }
+
+  function clipTitle(s) {
+    var t = util.trim(String(s == null ? '' : s)).replace(/\s+/g, ' ');
+    if (t.length > 64) t = t.slice(0, 64) + '…';
+    return t;
+  }
+
+  function recordTitleFromFields(rec, fields) {
+    if (!rec || !Array.isArray(fields) || !fields.length) return '';
+    var data = (rec.data && typeof rec.data === 'object') ? rec.data : {};
+    var i, f, v;
+    for (i = 0; i < fields.length; i++) {
+      f = fields[i];
+      if (!f || f.type !== 'unit') continue;
+      v = fieldValueText(f, data[f.id]);
+      if (v) return clipTitle(v);
+    }
+    for (i = 0; i < fields.length; i++) {
+      f = fields[i];
+      if (!f || !f.title_field) continue;
+      v = fieldValueText(f, data[f.id]);
+      if (v) return clipTitle(v);
+    }
+    for (i = 0; i < fields.length; i++) {
+      f = fields[i];
+      if (!f || f.type === 'image' || f.type === 'file') continue;
+      v = fieldValueText(f, data[f.id]);
+      if (v) return clipTitle(v);
+    }
+    return '';
+  }
+
+  async function recordTitleOf(rec, formsById, cache) {
+    if (!rec || !rec.form_id) return '';
+    var ver = Number(rec.form_version) || 1;
+    var key = rec.form_id + '@' + ver;
+    var fields = null;
+    if (cache && cache[key]) fields = cache[key];
+    if (!fields) {
+      var snap = null;
+      try { snap = await store.getSnapshot(rec.form_id, ver); } catch (e) { snap = null; }
+      if (snap && Array.isArray(snap.fields)) fields = snap.fields;
+      else if (formsById && formsById[rec.form_id] && Array.isArray(formsById[rec.form_id].fields)) fields = formsById[rec.form_id].fields;
+      if (!fields) fields = [];
+      if (cache) cache[key] = fields;
+    }
+    return recordTitleFromFields(rec, fields);
+  }
+
   function emptyCard(iconText, title, desc, buttons) {
     var card = h('div', 'card empty-card');
     if (iconText === 'svg') card.appendChild(ui.emptyIcon());
@@ -285,6 +352,9 @@
                   store.kvSet('pushed_forms', pushedMap);
                 } catch (eP) { /* 忽略 */ }
               }
+              if (MF.notices && MF.notices.markFormRead) {
+                try { MF.notices.markFormRead(f.id); } catch (eMR) { /* 忽略 */ }
+              }
               app.navigate('#/fill?form=' + encodeURIComponent(f.id));
             });
           }
@@ -393,6 +463,17 @@
     var names = {};
     for (var ni = 0; ni < outbox.length; ni++) {
       names[outbox[ni].record_uid] = await resolveFormName(formsById, outbox[ni].form_id, outbox[ni].form_version);
+    }
+    /* 每条记录显示标题：单位名称 > 指定标题字段 > 表单第一个有内容字段 */
+    var recTitles = {};
+    var titleFieldCache = {};
+    for (var oTi = 0; oTi < outbox.length; oTi++) {
+      var oTitle = await recordTitleOf(outbox[oTi], formsById, titleFieldCache);
+      if (oTitle) recTitles['o:' + outbox[oTi].record_uid] = oTitle;
+    }
+    for (var sTi = 0; sTi < synced.length; sTi++) {
+      var sTitle = await recordTitleOf(synced[sTi], formsById, titleFieldCache);
+      if (sTitle) recTitles['s:' + synced[sTi].record_uid] = sTitle;
     }
     if (!app.isCurrent(seq)) return;
     var syncing = !!(MF.state && MF.state.syncing) || MF.sync.isRunning();
@@ -536,6 +617,12 @@
             else if (rec.status === 'rejected') { bText = '被拒绝'; bCls = 'badge-rejected'; }
             top.appendChild(h('span', 'badge ' + bCls, bText));
             card.appendChild(top);
+            var oRecTitle = recTitles['o:' + rec.record_uid] || '';
+            if (oRecTitle) {
+              var oTitleBox = h('div', 'rec-title');
+              oTitleBox.appendChild(h('span', '', oRecTitle));
+              card.appendChild(oTitleBox);
+            }
             card.appendChild(h('div', 'ob-meta', '填报时间：' + (util.formatTime(rec.filled_at) || '—') +
               (rec.revise ? ' · 修改已入库记录（同步后原记录内容更新）' : '')));
             if (rec.status === 'rejected' || rec.status === 'returned') {
@@ -547,6 +634,9 @@
             editBtn.disabled = syncing;
             editBtn.addEventListener('click', function () {
               if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
+              if (MF.notices && MF.notices.markReturnRead) {
+                try { MF.notices.markReturnRead(rec.record_uid); } catch (eMR1) { /* 忽略 */ }
+              }
               app.navigate('#/fill?record=' + encodeURIComponent(rec.record_uid));
             });
             var delBtn = h('button', 'btn btn-danger-ghost', '删除');
@@ -623,6 +713,12 @@
             top.appendChild(tt);
             top.appendChild(h('span', 'sy-no', rec.record_id !== null && rec.record_id !== undefined ? ('#' + rec.record_id) : '#—'));
             card.appendChild(top);
+            var sRecTitle = recTitles['s:' + rec.record_uid] || '';
+            if (sRecTitle) {
+              var sTitleBox = h('div', 'rec-title');
+              sTitleBox.appendChild(h('span', '', sRecTitle));
+              card.appendChild(sTitleBox);
+            }
             card.appendChild(h('div', 'sy-meta', '填报时间：' + (util.formatTime(rec.filled_at) || '—') +
               (rec.revised_at ? (' · 修改时间：' + (util.formatTime(rec.revised_at) || '—')) : '')));
             card.appendChild(h('div', 'sy-meta', '接收时间：' + (util.formatTime(rec.synced_at) || '—') +
@@ -640,6 +736,9 @@
               card.appendChild(h('div', 'sy-flag', '缺少原版本表单快照，查看或编辑时可能不完整'));
             }
             card.addEventListener('click', function () {
+              if (MF.notices && MF.notices.markReturnRead) {
+                try { MF.notices.markReturnRead(rec.record_uid); } catch (eMR2) { /* 忽略 */ }
+              }
               app.navigate('#/detail?uid=' + encodeURIComponent(rec.record_uid));
             });
             sWrap.appendChild(card);
@@ -747,6 +846,9 @@
       container.appendChild(page);
       return;
     }
+    if (MF.notices && MF.notices.markReturnRead) {
+      try { MF.notices.markReturnRead(rec.record_uid); } catch (eMRd) { /* 忽略 */ }
+    }
     var headCard = h('div', 'card dt-head');
     var htop = h('div', 'sy-top');
     var htitle = h('div', 'ob-title');
@@ -755,6 +857,13 @@
     htop.appendChild(htitle);
     htop.appendChild(h('span', 'sy-no', rec.record_id !== null && rec.record_id !== undefined ? ('#' + rec.record_id) : '#—'));
     headCard.appendChild(htop);
+    var dtFieldsForTitle = (snap && Array.isArray(snap.fields)) ? snap.fields : ((latestForm && Array.isArray(latestForm.fields)) ? latestForm.fields : []);
+    var dtRecTitle = recordTitleFromFields(rec, dtFieldsForTitle);
+    if (dtRecTitle) {
+      var dtTitleBox = h('div', 'dt-rec-title');
+      dtTitleBox.appendChild(h('span', '', dtRecTitle));
+      headCard.appendChild(dtTitleBox);
+    }
     headCard.appendChild(h('div', 'sy-meta', '填报时间：' + (util.formatTime(rec.filled_at) || '—')));
     headCard.appendChild(h('div', 'sy-meta', '接收时间：' + (util.formatTime(rec.synced_at) || '—')));
     if (rec.revised_at) headCard.appendChild(h('div', 'sy-meta', '最近修改：' + (util.formatTime(rec.revised_at) || '—')));
@@ -918,6 +1027,7 @@
       btn.disabled = true;
       btn.textContent = target ? '保存中…' : '保存中…';
       MF.sync.setTodoDone(td.id, target).then(function () {
+        try { if (MF.notices && MF.notices.markTodoRead) MF.notices.markTodoRead(td.id); } catch (eTm) { /* 忽略 */ }
         ui.toast(target ? '已完成待办：' + (td.title || '') : '已取消完成，待办恢复为未完成', 'ok');
         app.rerender();
       }).catch(function (e) {
@@ -952,6 +1062,13 @@
       for (var i = 0; i < todos.length; i++) {
         (function (td) {
           var card = h('div', 'card todo-item' + (td.done ? ' is-done' : ''));
+          card.addEventListener('click', function (ev) {
+            var tg = ev && ev.target;
+            if (tg && tg.closest && tg.closest('button')) return;
+            if (MF.notices && MF.notices.markTodoRead) {
+              MF.notices.markTodoRead(td.id).then(function (n) { if (n) app.rerender(); }).catch(function () { /* 忽略 */ });
+            }
+          });
           var top = h('div', 'todo-top');
           top.appendChild(h('div', 'todo-title', td.title || '待办事项'));
           var badgeTxt = td.done ? '已完成' : (td.due_at && td.due_at < today ? '已逾期' : (td.due_at === today ? '今天截止' : '待办'));
@@ -1010,7 +1127,8 @@
           if (nt.body) card.appendChild(h('div', 'notice-body', String(nt.body)));
           card.appendChild(h('div', 'notice-time', util.formatTime(nt.created_at) || ''));
           card.addEventListener('click', function () {
-            MF.notices.markRead(nt.id).then(function () {
+            var p = (MF.notices.markNoticeRead ? MF.notices.markNoticeRead(nt) : MF.notices.markRead(nt.id));
+            p.then(function () {
               if (nt.type === 'return' && nt.record_uid) {
                 app.navigate('#/records?tab=outbox');
               } else if (nt.type === 'form') {
@@ -1281,7 +1399,12 @@
           card.appendChild(h('div', 'sr-meta', entry.meta));
           var snip = searchSnippet(entry, tokens);
           if (snip) card.appendChild(h('div', 'sr-snippet', snip));
-          card.addEventListener('click', function () { app.navigate(entry.target); });
+          card.addEventListener('click', function () {
+            if (MF.notices && MF.notices.markForTarget) {
+              try { MF.notices.markForTarget(entry.target); } catch (eNS) { /* 忽略 */ }
+            }
+            app.navigate(entry.target);
+          });
           resultBox.appendChild(card);
         })(shown[k]);
       }

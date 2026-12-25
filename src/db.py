@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.8"
+APP_VERSION = "2.2.9"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -526,6 +526,8 @@ def normalize_fields(raw):
             rec["unit_modes"] = unit_modes(f)
         if ftype == "text" and str(f.get("default_from") or "") == "member":
             rec["default_from"] = "member"
+        if f.get("title_field") and ftype not in ATTACHMENT_TYPES:
+            rec["title_field"] = True
         if ftype in ATTACHMENT_TYPES:
             for _k, _lo, _hi in (("min_count", 0, MAX_FIELD_ATTACHMENTS), ("max_count", 1, MAX_FIELD_ATTACHMENTS), ("max_mb", 1, 25)):
                 if f.get(_k) not in (None, ""):

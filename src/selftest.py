@@ -205,6 +205,26 @@ def run_selftest(outfile, app_cls=None):
         assert "自检测试单位" in db.list_unit_names(), "unit names"
         result["checks"].append("gui_units")
 
+        # 回收站多选（Ctrl/Shift 多选、全选本页、批量恢复）
+        db.soft_delete_records([rec["id"], rec2["id"]])
+        app.show_page("trash", _force=True)
+        root.update()
+        tp = app.current_obj
+        tp.state["q"] = ""
+        tp.state["page"] = 1
+        tp.reload()
+        root.update()
+        _tr_children = tp.tree.get_children()
+        assert len(_tr_children) == 2 and db.get_record(rec["id"])["deleted_at"] and db.get_record(rec2["id"])["deleted_at"], "trash setup"
+        assert str(tp.tree.cget("selectmode")) == "extended", "trash tree extended selectmode"
+        tp.tree.selection_set(_tr_children)
+        tp._update_actions()
+        assert len(tp._selected_ids()) == 2 and "已选 2 条" in str(tp.sel_label.cget("text")), "trash multi select"
+        assert hasattr(tp, "btn_all"), "trash select all button"
+        _tr_n = tp.on_restore()
+        assert _tr_n == 2 and not db.get_record(rec["id"])["deleted_at"] and not db.get_record(rec2["id"])["deleted_at"], "trash restore selected 2"
+        result["checks"].append("trash_multi_select")
+
         # 2) 表单设计：下拉多选（可搜索）+ 单位库来源 + 到期提醒字段
         ms_name = "自检多选模板_%d" % int(time.time() * 1000)
         ms_fields = [
@@ -2322,7 +2342,7 @@ def run_selftest(outfile, app_cls=None):
             assert set(_tmres["target"].get("tags") or []) == set([_tg_tag1, _tg_tag2]), "unit merge tags: %s" % (_tmres["target"].get("tags") or [])
             db.delete_units([_tm1["id"]])
             _tg_tpl = db.create_template("自检标签配额_%d" % _fts, "", [
-                {"id": "f_tg_name", "label": "检查人", "type": "text", "required": True},
+                {"id": "f_tg_name", "label": "检查人", "type": "text", "required": True, "title_field": True},
                 {"id": "f_tg_unit", "label": "受检单位", "type": "unit", "required": True},
             ], unit_quota={"enabled": True, "per_unit": 1, "units": [], "tags": [_tg_tag1], "field_id": "f_tg_unit"})
             _tg_tid = _tg_tpl["id"]
@@ -2331,6 +2351,10 @@ def run_selftest(outfile, app_cls=None):
             _tg_pub = _fs.publish_form(_tg_tid)
             _tg_fid = _tg_pub["form_id"]
             assert (_tg_pub.get("unit_quota") or {}).get("tags") == [_tg_tag1], "publish quota tags: %s" % _tg_pub.get("unit_quota")
+            _tg_epkg = _fs.export_package(_tg_tid)
+            assert any(x.get("id") == "f_tg_name" and x.get("title_field") is True for x in ((_tg_epkg.get("form") or {}).get("fields") or [])), "publish title_field"
+            _tg_nf = db.normalize_fields([{"id": "f_nt_t", "label": "标题项", "type": "text", "title_field": True}, {"id": "f_nt_i", "label": "图片", "type": "image", "title_field": True}])
+            assert _tg_nf[0].get("title_field") is True and "title_field" not in _tg_nf[1], "normalize title_field only non-attachment"
             _tg_dup = db.duplicate_template(_tg_tid)
             cleanup_template_ids.append(_tg_dup["id"])
             assert (_tg_dup.get("unit_quota") or {}).get("tags") == [_tg_tag1], "duplicate template quota tags: %s" % _tg_dup.get("unit_quota")
@@ -2350,6 +2374,7 @@ def run_selftest(outfile, app_cls=None):
             _tg_uq = (_tg_chk.get("unit_quotas") or {}).get(_tg_fid) or {}
             assert _tg_uq.get("enabled") is True and set(_tg_uq.get("units") or []) == set([_tu1["name"], _tu2["name"]]) and _tg_uq.get("tags") == [_tg_tag1], "check_forms tag quota: %s" % _tg_uq
             _tg_form = next((x for x in (_tg_chk.get("forms") or []) if x.get("id") == _tg_fid), None)
+            assert _tg_form is not None and any(x.get("id") == "f_tg_name" and x.get("title_field") is True for x in (_tg_form.get("fields") or [])), "check_forms title_field"
             assert _tg_form is not None and set((_tg_form.get("unit_quota") or {}).get("units") or []) == set([_tu1["name"], _tu2["name"]]) and (_tg_form.get("unit_quota") or {}).get("tags") == [_tg_tag1], "check_forms form unit_quota tags: %s" % (_tg_form or {}).get("unit_quota")
             _tg_none = _fs.update_form_settings(_tg_tid, assign_all=True, member_ids=[], quota_per_member=0, auto_sync=True,
                                                unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_tg_unit")

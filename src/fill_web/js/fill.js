@@ -1928,6 +1928,9 @@
       renderFillError(container, (session && session.error) || '无法打开表单', '#/home');
       return;
     }
+    if (session.recordUid && MF.notices && MF.notices.markReturnRead) {
+      try { MF.notices.markReturnRead(session.recordUid); } catch (eMarkRead) { /* 忽略 */ }
+    }
     F = session;
     mount(session, container);
   }

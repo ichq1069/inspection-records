@@ -487,6 +487,33 @@ body.route-messages .view { padding-bottom: 30px; }
 .unit-item-full { opacity: .55; }
 .field-tip { font-size: 12.5px; color: #6b7a90; line-height: 1.5; margin-top: 5px; }
 
+/* ---------- v2.2.9：记录标题 / 通知已读点击态 / 回收站多选提示 ---------- */
+.rec-title {
+  display: flex; align-items: stretch; font-size: 15px; font-weight: 700; color: #0f1e35;
+  line-height: 1.45; margin-top: 6px; word-break: break-word;
+}
+.rec-title::before {
+  content: ""; flex: none; width: 3px; border-radius: 2px; background: #1a56db;
+  margin: 3px 7px 3px 0;
+}
+.rec-title > span { flex: 1; min-width: 0; }
+.sy-item .rec-title { color: #16233a; }
+.dt-rec-title {
+  display: flex; align-items: stretch; font-size: 16.5px; font-weight: 700; color: #0f1e35;
+  line-height: 1.4; margin-top: 8px; word-break: break-word;
+}
+.dt-rec-title::before {
+  content: ""; flex: none; width: 3px; border-radius: 2px; background: #1a56db;
+  margin: 3px 7px 3px 0;
+}
+.notice-pop-item {
+  display: block; width: 100%; text-align: left; font: inherit; color: inherit;
+  -webkit-appearance: none; appearance: none; cursor: pointer;
+}
+.notice-pop-item:active { background: #eef4ff; }
+.todo-item { cursor: pointer; }
+
+
 /* ---------- v2.2.7：首页列表 / 网格、推送标记、记录按表单分组、消息类型 ---------- */
 .view-toggle { display: inline-flex; background: #e9eef7; border-radius: 9px; padding: 3px; flex: none; }
 .view-btn {

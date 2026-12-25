@@ -28,7 +28,7 @@ class TrashPage:
         left = tk.Frame(hdr, bg=bg)
         left.pack(side="left", fill="x", expand=True)
         tk.Label(left, text="回收站", bg=bg, fg=T.COLORS["ink"], font=T.f(18, True)).pack(anchor="w")
-        tk.Label(left, text="删除的记录会暂存在这里，可恢复到原表单，也可彻底删除", bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
+        tk.Label(left, text="删除的记录会暂存在这里，可恢复到原表单，也可彻底删除；按住 Ctrl / Shift 可多选，Ctrl+A 全选本页", bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
         self.btn_empty = T.button(hdr, "清空回收站", self.on_empty, kind="danger_ghost")
         self.btn_empty.pack(side="right", anchor="n")
 
@@ -48,7 +48,7 @@ class TrashPage:
 
         self.tree_frame, self.tree = T.make_tree(self.card, ("template", "summary", "deleted", "created"),
                                                  ("所属表单", "内容摘要", "删除时间", "录入时间"),
-                                                 widths=(170, 520, 132, 132), height=14)
+                                                 widths=(170, 520, 132, 132), height=14, selectmode="extended")
         self.tree_frame.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
         self.tree.bind("<Double-1>", self._on_double)
@@ -61,6 +61,8 @@ class TrashPage:
         self.sel_label.pack(side="left")
         self.btn_view = T.button(bar2, "查看详情", self.on_view, small=True)
         self.btn_view.pack(side="left", padx=(10, 0))
+        self.btn_all = T.button(bar2, "全选本页", self._select_all, small=True)
+        self.btn_all.pack(side="left", padx=(6, 0))
         self.btn_restore = T.button(bar2, "恢复选中", self.on_restore, small=True)
         self.btn_restore.pack(side="left", padx=(6, 0))
         self.btn_purge = T.button(bar2, "彻底删除选中", self.on_purge, kind="danger_ghost", small=True)
@@ -94,6 +96,8 @@ class TrashPage:
         T.set_enabled(self.btn_prev, res["page"] > 1)
         T.set_enabled(self.btn_next, res["page"] < res["pages"])
         T.set_enabled(self.btn_clear, bool(q))
+        if getattr(self, "btn_all", None) is not None:
+            T.set_enabled(self.btn_all, bool(res["items"]))
         total_all = res["total"] if not q else db.list_trash(q="", page=1, page_size=1)["total"]
         T.set_enabled(self.btn_empty, total_all > 0)
         self._update_actions()
@@ -136,7 +140,13 @@ class TrashPage:
         T.set_enabled(self.btn_purge, n >= 1)
 
     def _select_all(self, event=None):
-        self.tree.selection_set(self.tree.get_children())
+        children = self.tree.get_children()
+        if children:
+            self.tree.selection_set(children)
+            try:
+                self.tree.focus_set()
+            except Exception:
+                pass
         self._update_actions()
         return "break"
 
