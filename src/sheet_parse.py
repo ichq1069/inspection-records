@@ -529,6 +529,8 @@ def _cfb_extract(raw):
             if x["name"].strip().lower() == "workbook":
                 break
     if wb_entry is None:
+        if b"EncryptedPackage" in raw or "EncryptedPackage".encode("utf-16le") in raw:
+            raise ValueError("该 Excel 文件已加密（设置了打开密码），请先在 Excel / WPS 中取消密码，或另存为 .xlsx / .csv 后再导入")
         raise ValueError("该 .xls 文件中未找到工作簿数据，可能不是有效的 Excel 97-2003 文件或已损坏")
     if wb_entry["size"] < mini_cutoff and root is not None and root["size"] > 0:
         mini_stream = read_chain(root["start"], root["size"])
@@ -587,6 +589,26 @@ def _unpack_rk(rk):
     return val
 
 
+def _legacy_text(payload, start, cch):
+    """BIFF5 及更早版本字符串：cch 为字符数；中文（GBK 等双字节）按 2 字节/字尝试。"""
+    try:
+        cch = int(cch)
+    except Exception:
+        return ""
+    if cch <= 0:
+        return ""
+    raw2 = payload[start:start + cch * 2]
+    if len(raw2) >= cch * 2:
+        try:
+            s2 = raw2.decode("gb18030")
+            if len(s2) == cch:
+                return s2.strip()
+        except Exception:
+            pass
+    raw1 = payload[start:start + cch]
+    return _decode_legacy(raw1).strip()
+
+
 def _xls_string(payload, off, biff8):
     if biff8:
         if off + 3 > len(payload):
@@ -600,7 +622,7 @@ def _xls_string(payload, off, biff8):
     if off + 2 > len(payload):
         return ""
     cch = struct.unpack_from("<H", payload, off)[0]
-    return _decode_legacy(payload[off + 2:off + 2 + cch]).strip()
+    return _legacy_text(payload, off + 2, cch)
 
 
 def parse_sst_chunks(chunks):
@@ -729,7 +751,7 @@ def _parse_biff_workbook(data):
             if biff8 and (flags & 0x01):
                 nm = payload[8:8 + cch * 2].decode("utf-16le", "ignore")
             else:
-                nm = _decode_legacy(payload[8:8 + cch])
+                nm = _legacy_text(payload, 8, cch)
             sheets_meta.append({"offset": lb, "name": nm.strip() or ("Sheet%d" % (len(sheets_meta) + 1))})
         elif rid == 0x00FC and biff8:
             chunks = [payload]
@@ -939,14 +961,26 @@ def read_sheets(path):
     stem = os.path.splitext(fname)[0]
     sheets = []
     if ext in (".xlsx", ".xlsm"):
-        try:
-            sheets = _read_xlsx(raw)
-        except ValueError:
-            raise
-        except Exception:
-            sheets = []
-        if not sheets:
+        if raw[:8] == CFB_MAGIC:
+            # 加密的 xlsx 是 OLE 容器；也可能是改名的旧版 .xls
+            if b"EncryptedPackage" in raw or "EncryptedPackage".encode("utf-16le") in raw:
+                raise ValueError("该 Excel 文件已加密（设置了打开密码），请先在 Excel / WPS 中取消密码后再导入")
             sheets = _read_fallback(raw, stem)
+        elif raw[:2] != b"PK":
+            # 改名的 HTML 表格 / XML Spreadsheet / CSV 等
+            sheets = _read_fallback(raw, stem)
+        else:
+            try:
+                sheets = _read_xlsx(raw)
+            except ValueError as e_xlsx:
+                try:
+                    sheets = _read_fallback(raw, stem)
+                except Exception:
+                    raise e_xlsx
+            except Exception:
+                sheets = []
+            if not sheets:
+                sheets = _read_fallback(raw, stem)
     elif ext == ".xls":
         sheets = _read_fallback(raw, stem)
     elif ext in (".csv", ".txt"):

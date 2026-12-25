@@ -871,6 +871,47 @@ def run_selftest(outfile, app_cls=None):
         assert _sh_bs["name"] == "表头" and _sh_bs["merges"] == [(0, 0, 0, 1), (0, 2, 0, 3)], "biff8 sheet: %s" % _sh_bs["merges"]
         _sh_br = _sp.extract_fields(_sh_bs, 0, 1)
         assert [f["label"] for f in _sh_br["fields"]] == ["基本信息 / 检查日期", "基本信息 / 受检单位", "检查情况 / 存在问题", "检查情况 / 整改措施"], "biff8 fields: %s" % [f["label"] for f in _sh_br["fields"]]
+        # 改名的 HTML 表格（.xlsx 扩展）自动回退解析
+        _sh_mis = os.path.join(_sh_tmp, "改名的网页表格.xlsx")
+        with open(_sh_mis, "wb") as _fh_mis:
+            _fh_mis.write('<html><body><table><tr><td>单位名称</td><td>检查日期</td></tr><tr><td>A</td><td>2026-01-01</td></tr></table></body></html>'.encode("utf-8"))
+        _sh_mwb = _sp.read_sheets(_sh_mis)
+        assert [f["label"] for f in _sp.extract_fields(_sh_mwb["sheets"][0], 0, 0)["fields"]] == ["单位名称", "检查日期"], "html misnamed xlsx"
+        # 合成 BIFF5 .xls（Excel 5/95：GBK LABEL 字符串，无 SST）
+        def _sh_bof5(dt):
+            return _sh_rec(0x0809, struct.pack("<HHHHII", 0x0500, dt, 0x0DBB, 0x07CC, 0, 0))
+        def _sh_l5(r, c, text):
+            return _sh_rec(0x0204, struct.pack("<HHH", r, c, 0) + struct.pack("<H", len(text)) + text.encode("gb18030"))
+        _sh_s5 = "旧版表"
+        _sh_g5a = _sh_bof5(0x0005) + _sh_rec(0x0085, struct.pack("<IHBB", 0, 0, len(_sh_s5), 0) + _sh_s5.encode("gb18030")) + _sh_rec(0x000A)
+        _sh_g5 = _sh_bof5(0x0005) + _sh_rec(0x0085, struct.pack("<IHBB", len(_sh_g5a), 0, len(_sh_s5), 0) + _sh_s5.encode("gb18030")) + _sh_rec(0x000A)
+        _sh_st5 = _sh_bof5(0x0010) + _sh_l5(0, 0, "受检单位") + _sh_l5(0, 1, "检查日期") + _sh_l5(0, 2, "隐患数量") + _sh_l5(1, 0, "示例") + _sh_rec(0x000A)
+        _sh_stream5 = _sh_g5 + _sh_st5
+        _sh_stream5 += b"\x00" * (4096 - len(_sh_stream5))
+        _sh_nsec5 = len(_sh_stream5) // 512
+        _sh_fat5 = [0xFFFFFFFF] * 128
+        _sh_fat5[0] = 0xFFFFFFFD; _sh_fat5[1] = 0xFFFFFFFE
+        for _i5 in range(_sh_nsec5):
+            _sh_fat5[2 + _i5] = (3 + _i5) if _i5 < _sh_nsec5 - 1 else 0xFFFFFFFE
+        _sh_hdr5 = bytearray(512)
+        _sh_hdr5[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        struct.pack_into("<HHHHH", _sh_hdr5, 0x18, 0x003E, 0x0003, 0xFFFE, 0x0009, 0x0006)
+        struct.pack_into("<I", _sh_hdr5, 0x2C, 1); struct.pack_into("<I", _sh_hdr5, 0x30, 1); struct.pack_into("<I", _sh_hdr5, 0x38, 4096)
+        struct.pack_into("<I", _sh_hdr5, 0x3C, 0xFFFFFFFE); struct.pack_into("<I", _sh_hdr5, 0x40, 0); struct.pack_into("<I", _sh_hdr5, 0x44, 0xFFFFFFFE); struct.pack_into("<I", _sh_hdr5, 0x48, 0)
+        struct.pack_into("<109I", _sh_hdr5, 0x4C, *([0] + [0xFFFFFFFF] * 108))
+        _sh_root5 = bytearray(_sh_dirent("Root Entry", 5, 0xFFFFFFFE, 0))
+        struct.pack_into("<I", _sh_root5, 0x44, 1)
+        _sh_dsec5 = bytearray(512)
+        _sh_dsec5[0:128] = bytes(_sh_root5)
+        _sh_dsec5[128:256] = _sh_dirent("Workbook", 2, 2, len(_sh_stream5))
+        _sh_bf5 = os.path.join(_sh_tmp, "biff5.xls")
+        with open(_sh_bf5, "wb") as _fh_bf5:
+            _fh_bf5.write(bytes(_sh_hdr5) + struct.pack("<128I", *_sh_fat5) + bytes(_sh_dsec5) + _sh_stream5)
+        _sh_b5wb = _sp.read_sheets(_sh_bf5)
+        _sh_b5s = _sh_b5wb["sheets"][0]
+        assert _sh_b5s["name"] == "旧版表" and _sh_b5s["rows"][0] == ["受检单位", "检查日期", "隐患数量"], "biff5 sheet: %s" % _sh_b5s["rows"]
+        _sh_b5r = _sp.extract_fields(_sh_b5s, 0, 0)
+        assert [f["label"] for f in _sh_b5r["fields"]] == ["受检单位", "检查日期", "隐患数量"] and _sh_b5r["fields"][1]["type"] == "date" and _sh_b5r["fields"][2]["type"] == "number", "biff5 fields: %s" % _sh_b5r["fields"]
         # SST CONTINUE 跨记录拆分
         _sh_sst_c1 = struct.pack("<II", 2, 2) + _sh_xstr("甲乙丙丁") + struct.pack("<HB", 4, 1) + "戊己庚".encode("utf-16le")
         _sh_sst_c2 = bytes([1]) + "辛".encode("utf-16le")
