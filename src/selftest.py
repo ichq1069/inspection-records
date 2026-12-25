@@ -2468,6 +2468,26 @@ def run_selftest(outfile, app_cls=None):
             _qerrs = _qdlg._validate(_qdlg._collect())
             assert "f_tg_unit" in _qerrs and "已填报" in str(_qerrs.get("f_tg_unit")), "record dialog quota validate: %s" % _qerrs
             _qdlg._close()
+            # 待确认记录不占名额；主程序新增记录计入并联动 App 校验与配额进度；移入回收站释放名额
+            _qm_pending = db.create_record(_tg_tid, _qm_data(_tu5["name"]), pending=1)
+            created_ids.append(_qm_pending["id"])
+            assert db.unit_quota_usage_count(_tg_tid, "f_tg_unit", _tu5["name"]) == 0, "pending record should not count"
+            _qm_admin = db.create_record(_tg_tid, _qm_data(_tu5["name"]))
+            created_ids.append(_qm_admin["id"])
+            assert db.unit_quota_usage_count(_tg_tid, "f_tg_unit", _tu5["name"]) == 1, "admin record counts"
+            _qm_err8, _ = db.unit_quota_validate(_tg_tpl_live, _qm_data(_tu5["name"]))
+            assert "已填报" in _qm_err8, "admin record fills quota: %s" % _qm_err8
+            _tg_chk3 = _fs.check_forms({}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _tg_uq3 = (_tg_chk3.get("unit_quotas") or {}).get(_tg_fid) or {}
+            assert int((_tg_uq3.get("used") or {}).get(_tu5["name"]) or 0) == 1, "check_forms used includes admin record: %s" % (_tg_uq3.get("used") or {})
+            _tg_qp3 = _fs.quota_progress(_tg_tid)
+            assert _tg_qp3["units_filled"] == 3 and _tg_qp3["units_full"] == 3 and _tg_qp3["accepted_total"] == 3, "quota progress includes admin record: %s" % {k: _tg_qp3.get(k) for k in ("units_filled", "units_full", "accepted_total")}
+            _qmap3 = {u["name"]: u for u in _tg_qp3["units"]}
+            assert any(e.get("member_name") == "主程序" and e.get("record_id") == _qm_admin["id"] for e in _qmap3[_tu5["name"]]["entries"]), "quota progress lists admin entry: %s" % _qmap3.get(_tu5["name"])
+            db.soft_delete_records([_qm_admin["id"]])
+            assert db.unit_quota_usage_count(_tg_tid, "f_tg_unit", _tu5["name"]) == 0, "deleted record frees quota"
+            _tg_qp4 = _fs.quota_progress(_tg_tid)
+            assert _tg_qp4["units_filled"] == 2 and _tg_qp4["units_full"] == 2 and _tg_qp4["accepted_total"] == 2, "quota progress frees deleted record: %s" % {k: _tg_qp4.get(k) for k in ("units_filled", "units_full", "accepted_total")}
             result["checks"].append("quota_main_program")
 
             # 云端 bundle 导出

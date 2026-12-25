@@ -1264,24 +1264,68 @@ def quota_progress(template_id):
         fid = row["id"]
         uq = _unit_quota_public(row)
         db_units = db.list_units()
+        _qp_fid = _quota_field_id_for_form_row(row, uq)
         subs = c.execute(
             "SELECT record_uid, member_id, member_name, unit_name, record_id, filled_at, received_at, revised_at "
             "FROM fill_submissions WHERE form_id=? AND status='accepted' ORDER BY received_at DESC, rowid DESC",
             (fid,)).fetchall()
+        recs = c.execute(
+            "SELECT id, data, created_at, updated_at FROM records WHERE template_id=? AND deleted_at IS NULL AND pending=0 ORDER BY id DESC",
+            (template_id,)).fetchall()
     configured_names, qu_dynamic = _unit_quota_resolved(uq, db_units)
+    try:
+        _qp_usage = db.unit_quota_usage_map(template_id, _qp_fid, form_id=fid) if _qp_fid else {}
+    except Exception:
+        _qp_usage = {}
     stats = {}
     for nm in configured_names:
         if nm not in stats:
             stats[nm] = {"name": nm, "used": 0, "entries": []}
+    _qp_entry_ids = set()
+    with db.connect() as _qpc:
+        _qp_deleted = set()
+        for _dr in _qpc.execute("SELECT id FROM records WHERE template_id=? AND deleted_at IS NOT NULL", (template_id,)).fetchall():
+            try:
+                _qp_deleted.add(int(_dr["id"]))
+            except Exception:
+                pass
     for s in subs:
         un = str(s["unit_name"] or "").strip()
         if not un:
             continue
         if un not in stats:
             stats[un] = {"name": un, "used": 0, "entries": []}
-        stats[un]["used"] += 1
+        try:
+            _srid = int(s["record_id"]) if s["record_id"] is not None else 0
+        except Exception:
+            _srid = 0
+        if _srid and _srid in _qp_deleted:
+            continue  # 对应记录已移入回收站：不占名额，也不展示为已完成
         stats[un]["entries"].append({"record_id": s["record_id"], "member_name": s["member_name"] or "",
                                      "filled_at": s["filled_at"] or "", "record_uid": s["record_uid"]})
+        if _srid:
+            _qp_entry_ids.add(_srid)
+    for rr in recs:
+        try:
+            _rrid = int(rr["id"])
+        except Exception:
+            continue
+        try:
+            _rd = json.loads(rr["data"] or "{}")
+        except Exception:
+            _rd = {}
+        _run = db.quota_unit_name_from_data(_qp_fid, _rd)
+        if not _run:
+            continue
+        if _run not in stats:
+            stats[_run] = {"name": _run, "used": 0, "entries": []}
+        if _rrid not in _qp_entry_ids:
+            stats[_run]["entries"].append({"record_id": _rrid, "member_name": "主程序",
+                                            "filled_at": "", "record_uid": ""})
+            _qp_entry_ids.add(_rrid)
+    for _nm, _st in stats.items():
+        _st["used"] = int(_qp_usage.get(_nm, 0)) if _qp_usage else len(_st["entries"])
+    _qp_total = sum(int(v) for v in _qp_usage.values()) if _qp_usage else len(subs)
     per = int(uq["per_unit"] or 1) if uq["enabled"] else 0
     configured_set = set(configured_names)
     units = list(stats.values())
@@ -1323,7 +1367,7 @@ def quota_progress(template_id):
             "unit_quota": {"enabled": bool(uq["enabled"]), "per_unit": per, "field_id": uq["field_id"],
                            "configured_units": uq["units"], "tags": list(uq.get("tags") or []), "dynamic": qu_dynamic},
             "units": units, "units_total": len(configured_names), "units_filled": filled_configured,
-            "units_full": full_configured, "accepted_total": len(subs),
+            "units_full": full_configured, "accepted_total": _qp_total,
             "member_quota": {"assign_all": assign_all, "quota_per_member": qlim},
             "members": member_stats}
 

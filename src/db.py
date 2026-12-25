@@ -761,19 +761,18 @@ def unit_quota_usage_map(template_id, field_id, form_id=None, exclude_record_id=
     if not field_id:
         return out
     with connect() as c:
-        rows = c.execute("SELECT id, data FROM records WHERE template_id=? AND deleted_at IS NULL", (template_id,)).fetchall()
-        rec_ids = set()
+        rows = c.execute("SELECT id, data, pending, deleted_at FROM records WHERE template_id=?", (template_id,)).fetchall()
+        rec_state = {}
         for r in rows:
             try:
-                rec_ids.add(int(r["id"]))
+                rid = int(r["id"])
             except Exception:
-                pass
-            if exclude_record_id is not None:
-                try:
-                    if int(r["id"]) == int(exclude_record_id):
-                        continue
-                except Exception:
-                    pass
+                continue
+            rec_state[rid] = {"deleted": bool(r["deleted_at"]), "pending": bool(int(r["pending"] or 0))}
+            if r["deleted_at"] or int(r["pending"] or 0):
+                continue  # 回收站 / 已删除 / 待确认不入库记录不占名额
+            if exclude_record_id is not None and rid == int(exclude_record_id):
+                continue
             try:
                 d = json.loads(r["data"] or "{}")
             except Exception:
@@ -800,10 +799,14 @@ def unit_quota_usage_map(template_id, field_id, form_id=None, exclude_record_id=
                     rid_i = int(rid) if rid is not None else 0
                 except Exception:
                     rid_i = 0
-                if rid_i and rid_i in rec_ids:
-                    continue  # 记录已在 records 中统计过
                 if exclude_record_id is not None and rid_i and rid_i == int(exclude_record_id):
                     continue
+                if rid_i and rid_i in rec_state:
+                    st = rec_state[rid_i]
+                    if st["deleted"]:
+                        continue  # 记录已删除：名额释放，不再按已接收提交重复计入
+                    if not st["pending"]:
+                        continue  # 已入库记录已在 records 统计过
                 nm = str(s["unit_name"] or "").strip()
                 if nm:
                     out[nm] = out.get(nm, 0) + 1
