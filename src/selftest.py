@@ -1932,6 +1932,8 @@ def run_selftest(outfile, app_cls=None):
         _f_srv = None
         _f_orig_auto = _fs.get_auto_import()
         _f_orig_sync = _fs.get_fill_sync_enabled()
+        _f_orig_cloud = db.get_meta("fill_cloud")
+        _f_orig_cloud_last = db.get_meta("fill_cloud_last")
         try:
             _fs.set_fill_sync_enabled(True)
             _fts = int(time.time() * 1000)
@@ -2200,6 +2202,139 @@ def run_selftest(outfile, app_cls=None):
             created_ids.append(_frq2["record_id"])
             result["checks"].append("fill_assign_quota_autosync")
 
+            # 单位配额（按受检单位名单限填）/ bundle 导出 / 云端设置
+            _hu_a = "自检酒店甲_%d" % _fts
+            _hu_b = "自检酒店乙_%d" % _fts
+            _hu_c = "自检酒店丙_%d" % _fts
+            for _hun in (_hu_a, _hu_b, _hu_c):
+                _hu_obj = db.create_unit(_hun, contact="自检", phone="13800000000", address="自检路")
+                unit_ids_cleanup.append(_hu_obj["id"])
+            _reuse_att = _fnew_rec["data"]["f_fimg"][0]
+            def _uqd(_name, _tag):
+                return dict(_frec_q["data"], f_funit={"name": _name, "address": "自检路", "contact": "", "phone": ""}, f_fnew=_tag,
+                            f_fimg=[{"uid": _reuse_att, "name": "自检照片.jpg", "mime": "image/jpeg", "size": len(_fjpg)}])
+            _uqa = _uqd(_hu_a, "单位配额甲")
+            _uqb = _uqd(_hu_b, "单位配额乙")
+            _uq_x = _uqd(_hu_c, "不在名单")
+            _uq_none = _uqd("", "缺单位")
+            _fset_u = _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                               unit_quota_enabled=True, unit_quota_per_unit=1,
+                                               unit_quota_units=[_hu_a, _hu_b], unit_field_id="f_funit")
+            assert _fset_u.get("ok") and not _fset_u.get("version_bumped"), "fill unit quota settings save: %s" % _fset_u
+            _fchku = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _uqi = (_fchku.get("unit_quotas") or {}).get(_fpub["form_id"]) or {}
+            assert _uqi.get("enabled") is True and _uqi.get("field_id") == "f_funit" and int(_uqi.get("limit") or 0) == 1, "fill unit quota check info: %s" % _uqi
+            assert _uqi.get("units") == [_hu_a, _hu_b], "fill unit quota list: %s" % _uqi.get("units")
+
+            def _f_sub_unit(_u):
+                _r = {"record_uid": str(_fuuid.uuid4()), "form_id": _fpub["form_id"], "form_version": 4,
+                      "filled_at": "2026-12-25T11:00:00+08:00", "data": _u}
+                _fb, _fc = _f_multipart(dict(_fpayload, records=[_r]), {})
+                _st, _hs, _bd = _f_req("POST", "/api/fill/v1/submissions", _fb, dict(_fauth2, **{"Content-Type": _fc}))
+                assert _st == 200, "fill unit quota submit http: %s" % _bd[:160]
+                return _json.loads(_bd)["results"][0]
+
+            _ru1 = _f_sub_unit(_uqa)
+            assert _ru1["status"] == "accepted", "fill unit quota first accepted: %s" % _ru1
+            created_ids.append(_ru1["record_id"])
+            _sub_a = _fs.get_submission(_ru1["record_uid"])
+            assert _sub_a and _sub_a.get("unit_name") == _hu_a, "fill unit quota unit_name stored"
+            _ru2 = _f_sub_unit(_uqa)
+            assert _ru2["status"] == "rejected" and _ru2["code"] == "UNIT_QUOTA_EXCEEDED", "fill unit quota exceeded: %s" % _ru2
+            _rux = _f_sub_unit(_uq_x)
+            assert _rux["status"] == "rejected" and _rux["code"] == "UNIT_NOT_IN_LIST", "fill unit not in list: %s" % _rux
+            _run = _f_sub_unit(_uq_none)
+            assert _run["status"] == "rejected" and _run["code"] == "UNIT_REQUIRED", "fill unit required: %s" % _run
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=2,
+                                     unit_quota_units=[_hu_a, _hu_b], unit_field_id="f_funit")
+            _ru3 = _f_sub_unit(_uqb)
+            assert _ru3["status"] == "accepted", "fill unit quota B accepted: %s" % _ru3
+            created_ids.append(_ru3["record_id"])
+            _ru4 = _f_sub_unit(_uqa)
+            assert _ru4["status"] == "accepted", "fill unit quota per 2 second accepted: %s" % _ru4
+            created_ids.append(_ru4["record_id"])
+            _ru5 = _f_sub_unit(_uqa)
+            assert _ru5["status"] == "rejected" and _ru5["code"] == "UNIT_QUOTA_EXCEEDED", "fill unit quota per 2 third rejected: %s" % _ru5
+            _fchku2 = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _uqi2 = (_fchku2.get("unit_quotas") or {}).get(_fpub["form_id"]) or {}
+            assert int((_uqi2.get("used") or {}).get(_hu_a) or 0) == 2 and int((_uqi2.get("used") or {}).get(_hu_b) or 0) == 1, "fill unit quota used counts: %s" % (_uqi2.get("used") or {})
+            # 名单为空 → 动态使用整个单位库
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1,
+                                     unit_quota_units=[], unit_field_id="f_funit")
+            _fchku3 = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _uqi3 = (_fchku3.get("unit_quotas") or {}).get(_fpub["form_id"]) or {}
+            assert _hu_a in (_uqi3.get("units") or []) and _hu_c in (_uqi3.get("units") or []), "fill unit quota dynamic units"
+            _ruc = _f_sub_unit(_uq_x)
+            assert _ruc["status"] == "accepted", "fill unit quota dynamic C accepted: %s" % _ruc
+            created_ids.append(_ruc["record_id"])
+            _fchku4 = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            _uqi4 = (_fchku4.get("unit_quotas") or {}).get(_fpub["form_id"]) or {}
+            assert int((_uqi4.get("used") or {}).get(_hu_c) or 0) == 1, "fill unit quota used C"
+            result["checks"].append("fill_unit_quota")
+
+            # 云端 bundle 导出
+            _bundle = _fs.export_bundle()
+            assert _bundle.get("kind") == "xf-fill-bundle" and _bundle.get("schema") == 1, "fill bundle meta"
+            _bf = next((x for x in (_bundle.get("forms") or []) if x.get("id") == _fpub["form_id"]), None)
+            assert _bf is not None and "units" not in _bf, "fill bundle form without units"
+            _b_uq = _bf.get("unit_quota") or {}
+            assert _b_uq.get("enabled") is True and _b_uq.get("per_unit") == 1 and _b_uq.get("units") == [], "fill bundle unit_quota config: %s" % _b_uq
+            _bu_names = [x.get("name") for x in (_bundle.get("units") or [])]
+            assert _hu_a in _bu_names and _hu_b in _bu_names, "fill bundle units snapshot"
+            _pkg_u = _fs.export_package(_f_tpl_id)
+            assert (_pkg_u.get("form") or {}).get("unit_quota", {}).get("field_id") == "f_funit", "fill package unit_quota injected"
+            result["checks"].append("fill_bundle_export")
+
+            # 云端设置（脱敏 / 保留令牌 / 清除令牌 / 校验仓库格式）
+            _cloud_cs = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json", token="ghp_selftest_token")
+            assert _cloud_cs.get("configured") and _cloud_cs.get("has_token"), "fill cloud settings save"
+            assert "token" not in _cloud_cs and "ghp_selftest_token" not in _json.dumps(_cloud_cs), "fill cloud settings mask token"
+            assert _cloud_cs.get("raw_url") == "https://raw.githubusercontent.com/ichq1069/inspection-records/main/fill-forms/bundle.json", "fill cloud raw url: %s" % _cloud_cs.get("raw_url")
+            assert _cloud_cs.get("api_url") == "https://api.github.com/repos/ichq1069/inspection-records/contents/fill-forms/bundle.json?ref=main", "fill cloud api url: %s" % _cloud_cs.get("api_url")
+            _cloud_keep = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json", token=None)
+            assert _cloud_keep.get("has_token"), "fill cloud token kept when blank"
+            _cloud_cleared = _fs.set_cloud_settings("ichq1069/inspection-records", token=None, clear_token=True)
+            assert not _cloud_cleared.get("has_token"), "fill cloud token cleared"
+            try:
+                _fs.set_cloud_settings("not-a-repo")
+                raise AssertionError("fill cloud bad repo should fail")
+            except ValueError:
+                pass
+            result["checks"].append("fill_cloud_settings")
+
+            # APK 更新地址：云端绝对链接（.apk 直链 / 发布页）、本地缺失回退、局域网默认
+            import tempfile as _ftemp
+            import shutil as _fshutil
+            import fill_server as _fsrv
+            _orig_dd = db.DATA_DIR
+            _tmp_apk = _ftemp.mkdtemp(prefix="xf_apk_selftest_")
+            try:
+                os.makedirs(os.path.join(_tmp_apk, "fill"))
+                _ai_path = os.path.join(_tmp_apk, "fill", "apk_info.json")
+                with open(_ai_path, "w", encoding="utf-8") as _fh:
+                    _json.dump({"versionCode": 9, "versionName": "9.9.9", "notes": "自检",
+                                "url": "https://github.com/ichq1069/inspection-records/releases/download/v9.9.9/app.apk"}, _fh, ensure_ascii=False)
+                db.DATA_DIR = _tmp_apk
+                _au = _fsrv._apk_update_info()
+                assert _au and _au["versionCode"] == 9 and _au["url"].startswith("https://github.com/") and _au["size"] == 0, "fill apk update absolute url: %s" % _au
+                with open(_ai_path, "w", encoding="utf-8") as _fh:
+                    _json.dump({"versionCode": 10, "versionName": "10.0.0", "url": "https://github.com/ichq1069/inspection-records/releases/latest"}, _fh, ensure_ascii=False)
+                _au2 = _fsrv._apk_update_info()
+                assert _au2 and _au2["url"].endswith("/releases/latest"), "fill apk update page url: %s" % _au2
+                with open(_ai_path, "w", encoding="utf-8") as _fh:
+                    _json.dump({"versionCode": 11, "versionName": "11.0.0"}, _fh, ensure_ascii=False)
+                assert _fsrv._apk_update_info() is None, "fill apk update local missing"
+                with open(os.path.join(_tmp_apk, "fill", "队员填报.apk"), "wb") as _fh:
+                    _fh.write(b"PK" + b"0" * 1024)
+                _au3 = _fsrv._apk_update_info()
+                assert _au3 and _au3["url"] == "/fill/app.apk" and _au3["size"] > 1024, "fill apk update local default: %s" % _au3
+            finally:
+                db.DATA_DIR = _orig_dd
+                _fshutil.rmtree(_tmp_apk, ignore_errors=True)
+            result["checks"].append("fill_apk_update_url")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
@@ -2219,6 +2354,17 @@ def run_selftest(outfile, app_cls=None):
                 pass
             try:
                 _fs.set_fill_sync_enabled(_f_orig_sync)
+            except Exception:
+                pass
+            try:
+                if _f_orig_cloud is None:
+                    db.delete_meta("fill_cloud")
+                else:
+                    db.set_meta("fill_cloud", _f_orig_cloud)
+                if _f_orig_cloud_last is None:
+                    db.delete_meta("fill_cloud_last")
+                else:
+                    db.set_meta("fill_cloud_last", _f_orig_cloud_last)
             except Exception:
                 pass
             if _f_srv is not None:

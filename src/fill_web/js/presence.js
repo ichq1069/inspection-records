@@ -9,6 +9,33 @@
   function isApk() {
     try { return !!(window.XFNative && typeof window.XFNative.scanPair === 'function'); } catch (e) { return false; }
   }
+  function hasNativeInstall() {
+    try { return !!(window.XFNative && typeof window.XFNative.installUpdate === 'function'); } catch (e) { return false; }
+  }
+  function isApkFileUrl(u) {
+    return /\.apk(\?|#|$)/i.test(String(u || ''));
+  }
+  function absoluteUpdateUrl(serverUrl, raw) {
+    var s = String(raw || '/fill/app.apk');
+    if (/^https?:\/\//i.test(s)) return s;
+    var base = String(serverUrl || '').replace(/\/+$/, '');
+    if (s.charAt(0) !== '/') s = '/' + s;
+    return base + s;
+  }
+  /* APK 原生下载安装的进度 / 结果回调（由 MainActivity 通过 evaluateJavascript 调用） */
+  window.XFUpdateEvent = function (ev) {
+    try {
+      var phase = ev && ev.phase ? String(ev.phase) : '';
+      var msg = ev && ev.message ? String(ev.message) : '';
+      if (phase === 'start') ui.toast('开始下载更新…', 'info');
+      else if (phase === 'done') ui.toast('更新下载完成，正在打开安装…', 'ok');
+      else if (phase === 'permission') ui.toast(msg || '请在系统设置中允许「队员填报」安装未知应用，返回后自动安装', 'info');
+      else if (phase === 'error') {
+        ui.toast('更新失败：' + (msg || '未知错误'), 'err');
+        setTimeout(function () { updatePrompted = ''; }, 60000); /* 1 分钟后允许再次提示更新 */
+      }
+    } catch (e0) { /* 忽略 */ }
+  };
   function platform() { return isApk() ? 'apk' : 'web'; }
   function deviceName() {
     try { return String(navigator.userAgent || 'Web').slice(0, 60); } catch (e) { return 'Web'; }
@@ -33,6 +60,9 @@
         urls: Array.isArray(st.urls) ? st.urls.slice(0, 6).map(function (x) { return String(x); }) : [],
         port: Number(st.port) || 0,
         version: st.version ? String(st.version) : '',
+        cloud_url: st.cloud_url ? String(st.cloud_url) : '',
+        cloud_api_url: st.cloud_api_url ? String(st.cloud_api_url) : '',
+        cloud_has_token: !!st.cloud_has_token,
         updated_at: new Date().toISOString()
       };
       await store.kvSet('station', info);
@@ -48,11 +78,24 @@
     if (updatePrompted === String(vc)) return;
     updatePrompted = String(vc);
     try {
+      var url = absoluteUpdateUrl(ident.server_url, up.url || '/fill/app.apk');
+      var apkDirect = isApkFileUrl(url);
+      var nativeOk = apkDirect && hasNativeInstall();
+      var how = nativeOk
+        ? '将直接在应用内下载并打开安装（同签名覆盖安装，本地数据会保留）'
+        : (apkDirect ? '将下载安装包并打开安装（使用同一签名，本地数据会保留）' : '将打开浏览器前往下载页获取新版本');
       var msg = '发现「队员填报」新版本 ' + (up.versionName || ('v' + vc)) + '（当前版本 ' + (window.XFAppVersion || ('v' + cur)) + '）。\n\n' +
-        (up.notes ? up.notes + '\n\n' : '') + '是否下载安装新版本？（下载完成后在浏览器里安装；使用同一签名，本地数据会保留）';
+        (up.notes ? up.notes + '\n\n' : '') + how + '\n\n是否立即更新？';
       var ok = window.confirm(msg);
       if (!ok) return;
-      var url = String(ident.server_url || '').replace(/\/+$/, '') + (up.url || '/fill/app.apk');
+      if (nativeOk) {
+        try {
+          window.XFNative.installUpdate(url);
+          return;
+        } catch (eNative) {
+          /* 原生接口调用失败则回退到浏览器 */
+        }
+      }
       window.location.href = url;
     } catch (e2) { /* 忽略 */ }
   }

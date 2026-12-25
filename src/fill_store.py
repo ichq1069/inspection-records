@@ -1,11 +1,15 @@
 # -*- coding: utf-8 -*-
 """队员填报表单数据层：表单发布快照与版本、队员/配对码/设备令牌、离线提交收件与入库。"""
+import base64
 import hashlib
 import hmac
 import json
 import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 import applog
@@ -13,6 +17,10 @@ import db
 
 FILL_KIND = "xf-fill-form"
 FILL_SCHEMA = 1
+BUNDLE_KIND = "xf-fill-bundle"
+BUNDLE_SCHEMA = 1
+CLOUD_META_KEY = "fill_cloud"
+CLOUD_LAST_KEY = "fill_cloud_last"
 PAIR_CODE_TTL_SECONDS = 10 * 60
 MAX_SUBMISSION_RECORDS = 10
 MAX_BATCH_BYTES = 40 * 1024 * 1024
@@ -165,27 +173,91 @@ def withdraw_form(template_id):
         return True
 
 
+def _row_val(row, key, default=None):
+    try:
+        if hasattr(row, "keys"):
+            if key in row.keys():
+                return row[key]
+        elif isinstance(row, dict):
+            return row.get(key, default)
+    except Exception:
+        pass
+    return default
+
+
+def _clean_unit_list(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except Exception:
+            raw = []
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for x in raw:
+        s = str(x or "").strip()
+        if s and s not in out:
+            out.append(s[:60])
+    return out
+
+
+def _unit_quota_public(row):
+    """表单当前的单位配额设置（fill_forms 当前行，不依赖版本快照）。"""
+    try:
+        enabled = bool(int(_row_val(row, "unit_quota_enabled", 0) or 0))
+    except Exception:
+        enabled = False
+    try:
+        per_unit = int(_row_val(row, "unit_quota_per_unit", 1) or 1)
+    except Exception:
+        per_unit = 1
+    per_unit = max(1, min(9999, per_unit))
+    units = _clean_unit_list(_row_val(row, "unit_quota_units", "[]"))
+    field_id = str(_row_val(row, "unit_field_id", "") or "").strip()
+    return {"enabled": enabled, "per_unit": per_unit, "field_id": field_id, "units": units}
+
+
+def _form_public_from_row(row):
+    pkg = json.loads(row["package_json"])
+    form = pkg.get("form") or {}
+    form["auto_sync"] = bool(int(_row_val(row, "auto_sync", 1) or 0))
+    form["unit_quota"] = _unit_quota_public(row)
+    return form
+
+
 def list_forms_admin():
     with db.connect() as c:
         rows = c.execute(
             "SELECT f.id, f.template_id, f.name, f.version, f.hash, f.published, f.published_at, f.updated_at, "
             "f.assign_all, f.member_ids, f.quota_per_member, f.auto_sync, "
+            "f.unit_quota_enabled, f.unit_quota_per_unit, f.unit_quota_units, f.unit_field_id, "
             "t.name AS template_name FROM fill_forms f LEFT JOIN templates t ON t.id=f.template_id "
             "ORDER BY f.updated_at DESC").fetchall()
     return [dict(r) for r in rows]
 
 
 def export_package(template_id):
-    """导出给队员端导入的 JSON 表单包（含当前单位库快照）。"""
+    """导出给队员端导入的 JSON 表单包（含当前单位库快照、单位配额设置）。"""
     with db.connect() as c:
-        row = c.execute("SELECT package_json FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
+        row = c.execute("SELECT * FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
     if row is None:
         raise ValueError("该模板尚未发布，无法导出 JSON")
     pkg = json.loads(row["package_json"])
     pkg["exported_at"] = iso_now()
     pkg["station"] = db.get_app_title()
+    pkg["form"] = _form_public_from_row(row)
     pkg["units"] = units_snapshot()
     return pkg
+
+
+def export_bundle():
+    """导出云端 / 离线分发用的 bundle：所有已发布表单 + 当前单位库快照。"""
+    with db.connect() as c:
+        rows = c.execute("SELECT * FROM fill_forms WHERE published=1 ORDER BY updated_at DESC, id").fetchall()
+    forms = [_form_public_from_row(r) for r in rows]
+    return {"kind": BUNDLE_KIND, "schema": BUNDLE_SCHEMA, "exported_at": iso_now(),
+            "station": db.get_app_title(), "app_version": db.APP_VERSION,
+            "forms": forms, "units": units_snapshot()}
 
 
 def _member_can_fill(row, member_id):
@@ -207,17 +279,21 @@ def quota_used(member_id, form_id):
 
 def check_forms(have, client_units_hash, member=None):
     """队员端同步检查：按指定队员过滤表单；返回高于本地版本的表单、不可填表单 id、当前有效表单 id、
-    每人配额用量（quotas）、单位库（变更时）及 units_hash。"""
+    每人配额用量（quotas）、单位配额名单与用量（unit_quotas）、单位库（变更时）及 units_hash。"""
     if not isinstance(have, dict):
         have = {}
     member_id = int(member["id"]) if member else 0
-    forms, withdrawn, active, quotas = [], [], [], {}
+    forms, withdrawn, active, quotas, unit_quotas = [], [], [], {}, {}
+    db_unit_names = [u.get("name") or "" for u in units_snapshot() if (u.get("name") or "").strip()]
     with db.connect() as c:
-        rows = c.execute("SELECT id, version, published, package_json, assign_all, member_ids, quota_per_member, auto_sync FROM fill_forms").fetchall()
+        rows = c.execute("SELECT * FROM fill_forms").fetchall()
         used_map = {}
         if member_id:
             for ur in c.execute("SELECT form_id, COUNT(*) AS n FROM fill_submissions WHERE member_id=? AND status='accepted' GROUP BY form_id", (member_id,)).fetchall():
                 used_map[ur["form_id"]] = int(ur["n"])
+        unit_used = {}
+        for ur in c.execute("SELECT form_id, unit_name, COUNT(*) AS n FROM fill_submissions WHERE status='accepted' AND unit_name<>'' GROUP BY form_id, unit_name").fetchall():
+            unit_used.setdefault(ur["form_id"], {})[ur["unit_name"]] = int(ur["n"])
     for r in rows:
         fid = r["id"]
         published = int(r["published"]) == 1
@@ -229,6 +305,15 @@ def check_forms(have, client_units_hash, member=None):
         qlim = int(r["quota_per_member"] or 0)
         if qlim > 0 and member_id:
             quotas[fid] = {"limit": qlim, "used": int(used_map.get(fid, 0))}
+        uq = _unit_quota_public(r)
+        u_enabled = bool(uq["enabled"] and uq["per_unit"] > 0)
+        if u_enabled:
+            u_units = list(uq["units"]) if uq["units"] else list(db_unit_names)
+            u_used = dict(unit_used.get(fid, {}))
+            unit_quotas[fid] = {"enabled": True, "field_id": uq["field_id"], "limit": uq["per_unit"],
+                                "units": u_units, "used": u_used}
+        else:
+            unit_quotas[fid] = {"enabled": False}
         try:
             cv = int(have.get(fid, 0) or 0)
         except Exception:
@@ -240,15 +325,22 @@ def check_forms(have, client_units_hash, member=None):
                 continue
             form["auto_sync"] = bool(int(r["auto_sync"] or 0)) if "auto_sync" in r.keys() else True
             form["quota_limit"] = qlim
+            if u_enabled:
+                form["unit_quota"] = {"enabled": True, "field_id": uq["field_id"], "per_unit": uq["per_unit"],
+                                      "units": u_units, "used": u_used}
+            else:
+                form["unit_quota"] = {"enabled": False}
             forms.append(form)
     units, uh = _units_if_changed(client_units_hash)
     return {"ok": True, "forms": forms, "withdrawn": withdrawn, "active": active, "quotas": quotas,
-            "units": units, "units_hash": uh}
+            "unit_quotas": unit_quotas, "units": units, "units_hash": uh}
 
 
-def update_form_settings(template_id, assign_all=True, member_ids=None, quota_per_member=0, auto_sync=True):
-    """保存单个表单的填报设置：适用队员（全部 / 指定）、每人限填份数（0=不限）、是否自动同步。
-    自动同步开关变化时自动把表单版本 +1（重新下发快照），其他设置即时生效。"""
+def update_form_settings(template_id, assign_all=True, member_ids=None, quota_per_member=0, auto_sync=True,
+                         unit_quota_enabled=None, unit_quota_per_unit=None, unit_quota_units=None, unit_field_id=None):
+    """保存单个表单的填报设置：适用队员（全部 / 指定）、每人限填份数（0=不限）、是否自动同步、
+    单位配额（受检单位字段 / 每个单位限填份数 / 单位名单，名单为空=使用整个单位库动态名单）。
+    新增参数为 None 时保留原值（兼容旧调用）；自动同步开关变化时自动把表单版本 +1，其他设置即时生效。"""
     try:
         q = max(0, min(9999, int(quota_per_member or 0)))
     except Exception:
@@ -266,20 +358,51 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
         row = c.execute("SELECT * FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
         if row is None:
             raise ValueError("请先发布表单，再设置填报范围 / 配额 / 自动同步")
+        old_uq = _unit_quota_public(row)
+        u_enabled = old_uq["enabled"] if unit_quota_enabled is None else bool(unit_quota_enabled)
+        if unit_quota_per_unit is None:
+            u_per = old_uq["per_unit"]
+        else:
+            try:
+                u_per = int(unit_quota_per_unit or 1)
+            except Exception:
+                raise ValueError("每个单位限填份数应为 1–9999 的整数")
+        if u_per < 1 or u_per > 9999:
+            raise ValueError("每个单位限填份数应为 1–9999 的整数")
+        u_units = old_uq["units"] if unit_quota_units is None else _clean_unit_list(unit_quota_units)
+        if len(u_units) > 5000:
+            raise ValueError("单位名单最多 5000 个")
+        u_field = old_uq["field_id"] if unit_field_id is None else str(unit_field_id or "").strip()
+        if u_enabled:
+            tpl = db.get_template(template_id) or {}
+            unit_fields = [f for f in (tpl.get("fields") or []) if f.get("type") == "unit"]
+            allowed_ids = [str(f.get("id")) for f in unit_fields]
+            if not unit_fields:
+                raise ValueError("该表单没有「单位信息」字段，无法启用单位配额")
+            if not u_field or u_field not in allowed_ids:
+                if len(unit_fields) == 1:
+                    u_field = allowed_ids[0]
+                else:
+                    raise ValueError("请选择用于单位配额的「单位信息」字段")
         try:
             old_auto = bool(int(row["auto_sync"])) if "auto_sync" in row.keys() else True
         except Exception:
             old_auto = True
         new_auto = bool(auto_sync)
-        c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, updated_at=? WHERE id=?",
-                  (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0, now, row["id"]))
+        c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, "
+                  "unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
+                  (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0,
+                   1 if u_enabled else 0, u_per, json.dumps(u_units, ensure_ascii=False), u_field,
+                   now, row["id"]))
         ver = int(row["version"])
+        uq_public = {"enabled": u_enabled, "per_unit": u_per, "field_id": u_field, "units": u_units}
         if old_auto != new_auto:
             pkg = json.loads(row["package_json"])
             form = pkg.get("form") or {}
             ver += 1
             form["version"] = ver
             form["auto_sync"] = new_auto
+            form["unit_quota"] = uq_public
             form["published_at"] = now
             pkg["form"] = form
             pkg["exported_at"] = now
@@ -288,8 +411,8 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
                       (ver, pkg_text, now, now, row["id"]))
             c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                       (row["id"], ver, row["hash"], pkg_text, now))
-            return {"ok": True, "version_bumped": True, "version": ver}
-    return {"ok": True, "version_bumped": False, "version": ver}
+            return {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public}
+    return {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public}
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +715,195 @@ def set_fill_sync_enabled(enabled):
     db.set_meta("fill_sync_enabled", "1" if enabled else "0")
 
 
+# ---------------------------------------------------------------------------
+# 云端同步：主程序把全部已发布表单打包（bundle）推送到 GitHub 仓库，APK / 网页从仓库拉取
+# ---------------------------------------------------------------------------
+
+def _load_cloud_raw():
+    try:
+        cfg = json.loads(db.get_meta(CLOUD_META_KEY) or "{}")
+    except Exception:
+        cfg = {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _clean_cloud_cfg(repo, branch="main", directory="fill-forms", filename="bundle.json"):
+    repo = str(repo or "").strip().strip("/")
+    if repo.startswith("https://github.com/"):
+        repo = repo[len("https://github.com/"):]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    parts = repo.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError("请先设置云端仓库，格式为 owner/repo（例如 ichq1069/inspection-records）")
+    ok_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    for p in parts:
+        if p in (".", "..") or any(ch not in ok_chars for ch in p):
+            raise ValueError("云端仓库名格式不正确：%s" % repo[:80])
+    branch = str(branch or "main").strip() or "main"
+    directory = str(directory if directory is not None else "fill-forms").strip().strip("/")
+    filename = str(filename if filename is not None else "bundle.json").strip().strip("/")
+    if "\\" in directory or "\\" in filename or ".." in directory.split("/") or ".." in filename.split("/"):
+        raise ValueError("云端目录 / 文件名格式不正确")
+    if any(ch in (directory + filename) for ch in " \t\r\n"):
+        raise ValueError("云端目录 / 文件名不能包含空白字符")
+    if not filename:
+        raise ValueError("请填写云端文件名（例如 bundle.json）")
+    if len(repo) > 140 or len(branch) > 80 or len(directory) > 120 or len(filename) > 80:
+        raise ValueError("云端设置过长")
+    if any(ch in branch for ch in " \t\r\n"):
+        raise ValueError("分支名不能包含空白字符")
+    return repo, branch, directory, filename
+
+
+def _github_contents_url(repo, path, ref=None):
+    qpath = "/".join(urllib.parse.quote(seg, safe="") for seg in str(path).split("/") if seg)
+    url = "https://api.github.com/repos/%s/contents/%s" % (repo, qpath)
+    if ref:
+        url += "?ref=" + urllib.parse.quote(str(ref), safe="")
+    return url
+
+
+def _cloud_urls(cfg):
+    repo = str(cfg.get("repo") or "").strip().strip("/")
+    branch = str(cfg.get("branch") or "main").strip() or "main"
+    directory = str(cfg.get("dir") if cfg.get("dir") is not None else "fill-forms").strip().strip("/")
+    filename = str(cfg.get("file") or "bundle.json").strip().strip("/")
+    path = "/".join([x for x in (directory, filename) if x])
+    if not repo:
+        return {"repo": "", "branch": branch, "dir": directory, "file": filename, "path": path, "raw_url": "", "api_url": ""}
+    qpath = "/".join(urllib.parse.quote(seg, safe="") for seg in path.split("/") if seg)
+    raw_url = "https://raw.githubusercontent.com/%s/%s/%s" % (repo, urllib.parse.quote(branch, safe=""), qpath)
+    api_url = _github_contents_url(repo, path, ref=branch)
+    return {"repo": repo, "branch": branch, "dir": directory, "file": filename, "path": path,
+            "raw_url": raw_url, "api_url": api_url}
+
+
+def get_cloud_settings():
+    """云端设置（不返回令牌明文，只给 has_token）：用于主程序界面与下发给队员端的 station 信息。"""
+    raw = _load_cloud_raw()
+    repo = str(raw.get("repo") or "").strip()
+    branch = str(raw.get("branch") or "main").strip() or "main"
+    directory = str(raw.get("dir") if raw.get("dir") is not None else "fill-forms").strip().strip("/")
+    filename = str(raw.get("file") or "bundle.json").strip().strip("/")
+    token = str(raw.get("token") or "").strip()
+    urls = _cloud_urls({"repo": repo.strip("/"), "branch": branch, "dir": directory, "file": filename})
+    last = {}
+    try:
+        raw_last = db.get_meta(CLOUD_LAST_KEY)
+        last = json.loads(raw_last) if raw_last else {}
+    except Exception:
+        last = {}
+    if not isinstance(last, dict):
+        last = {}
+    return {"configured": bool(urls["repo"]), "repo": urls["repo"], "branch": urls["branch"],
+            "dir": urls["dir"], "file": urls["file"], "path": urls["path"],
+            "raw_url": urls["raw_url"], "api_url": urls["api_url"],
+            "has_token": bool(token), "last_push": last}
+
+
+def set_cloud_settings(repo, branch="main", dir="fill-forms", file="bundle.json", token=None, clear_token=False):
+    """保存云端仓库设置。token=None 或留空表示保持原令牌不变；clear_token=True 清除令牌。"""
+    repo, branch, directory, filename = _clean_cloud_cfg(repo, branch, dir, file)
+    raw = _load_cloud_raw()
+    tok = str(raw.get("token") or "").strip()
+    if clear_token:
+        tok = ""
+    elif token is not None and str(token).strip():
+        tok = str(token).strip()
+        if any(ch in tok for ch in " \t\r\n"):
+            raise ValueError("令牌不能包含空白字符")
+        if len(tok) > 300:
+            raise ValueError("令牌过长")
+    cfg = {"repo": repo, "branch": branch, "dir": directory, "file": filename, "token": tok}
+    db.set_meta(CLOUD_META_KEY, json.dumps(cfg, ensure_ascii=False))
+    return get_cloud_settings()
+
+
+def _gh_api(url, method="GET", body=None, token="", allow_404=False):
+    hdrs = {"Accept": "application/vnd.github+json",
+            "User-Agent": "inspection-records/%s" % db.APP_VERSION,
+            "X-GitHub-Api-Version": "2022-11-28"}
+    if token:
+        hdrs["Authorization"] = "Bearer " + token
+    data_bytes = None
+    if body is not None:
+        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data_bytes, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read()
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            return resp.status, data
+    except urllib.error.HTTPError as e:
+        if allow_404 and e.code == 404:
+            return 404, {}
+        detail = ""
+        try:
+            detail = json.loads(e.read().decode("utf-8") or "{}").get("message") or ""
+        except Exception:
+            detail = ""
+        if e.code == 401:
+            friendly = "GitHub 令牌无效或已过期，请重新填写令牌"
+        elif e.code == 403:
+            friendly = "GitHub 拒绝访问：令牌缺少仓库写入权限（细粒度 PAT 需 Contents: Read and write）或触发了限流"
+        elif e.code == 404:
+            friendly = "仓库 / 分支不存在，或令牌没有该仓库的访问权限"
+        elif e.code == 409:
+            friendly = "云端文件冲突，请稍后重试"
+        elif e.code == 422:
+            friendly = "GitHub 拒绝写入（请检查分支是否存在、文件路径是否合法）"
+        else:
+            friendly = "GitHub API 返回 %s" % e.code
+        raise ValueError(friendly + ("：" + detail[:160] if detail else ""))
+    except Exception as e:
+        raise ValueError("连接 GitHub 失败：%s" % e)
+
+
+def push_bundle_to_cloud():
+    """把当前全部已发布表单 + 单位库快照推送到 GitHub 仓库（Contents API 新建或更新文件）。"""
+    raw = _load_cloud_raw()
+    repo, branch, directory, filename = _clean_cloud_cfg(
+        raw.get("repo"), raw.get("branch"), raw.get("dir", "fill-forms"), raw.get("file", "bundle.json"))
+    token = str(raw.get("token") or "").strip()
+    urls = _cloud_urls({"repo": repo, "branch": branch, "dir": directory, "file": filename})
+    bundle = export_bundle()
+    if not bundle["forms"]:
+        raise ValueError("当前没有已发布的表单，请先发布至少一个表单再推送到云端")
+    text = json.dumps(bundle, ensure_ascii=False, indent=1)
+    raw_bytes = text.encode("utf-8")
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise ValueError("bundle 超过 5 MB，请精简单位库后再推送")
+    content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+    st, info = _gh_api(urls["api_url"], "GET", token=token, allow_404=True)
+    sha = info.get("sha") if st == 200 else None
+    put_url = _github_contents_url(repo, urls["path"])
+    payload = {
+        "message": "chore(fill): 更新队员填报表单 bundle（%s，%d 个表单）" % (time.strftime("%Y-%m-%d %H:%M"), len(bundle["forms"])),
+        "content": content_b64,
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    st2, resp = _gh_api(put_url, "PUT", body=payload, token=token)
+    if st2 not in (200, 201):
+        raise ValueError("GitHub 写入失败（HTTP %s）" % st2)
+    commit = str((resp.get("commit") or {}).get("sha") or "")
+    html_url = str((resp.get("content") or {}).get("html_url") or "")
+    last = {"time": iso_now(), "commit": commit[:40], "html_url": html_url,
+            "raw_url": urls["raw_url"], "api_url": urls["api_url"],
+            "forms": len(bundle["forms"]), "units": len(bundle["units"]), "size": len(raw_bytes)}
+    db.set_meta(CLOUD_LAST_KEY, json.dumps(last, ensure_ascii=False))
+    return {"ok": True, "repo": repo, "branch": branch, "path": urls["path"],
+            "raw_url": urls["raw_url"], "api_url": urls["api_url"], "html_url": html_url,
+            "commit": commit[:40], "forms": len(bundle["forms"]), "units": len(bundle["units"]),
+            "size": len(raw_bytes), "created": sha is None}
+
+
 def is_published(template_id):
     with db.connect() as c:
         return c.execute("SELECT 1 FROM fill_forms WHERE template_id=? AND published=1", (template_id,)).fetchone() is not None
@@ -741,20 +1053,21 @@ def _payload_hash(form_id, form_version, data, attachments_meta):
 
 
 def _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
-                   ph, platform, app_version, device_name, code, message, existing=False):
+                   ph, platform, app_version, device_name, code, message, unit_name="", existing=False):
     ts_now = iso_now()
     text = ("[%s] %s" % (code, message))[:300]
+    unit_name = str(unit_name or "").strip()[:60]
     with db.connect() as c:
         if existing and c.execute("SELECT 1 FROM fill_submissions WHERE record_uid=?", (record_uid,)).fetchone():
-            c.execute("UPDATE fill_submissions SET status='rejected', record_id=NULL, message=? WHERE record_uid=?",
-                      (text, record_uid))
+            c.execute("UPDATE fill_submissions SET status='rejected', record_id=NULL, message=?, unit_name=? WHERE record_uid=?",
+                      (text, unit_name, record_uid))
         else:
             c.execute(
-                "INSERT OR REPLACE INTO fill_submissions(record_uid, member_id, member_name, form_id, form_name, form_version, data_json, attachments_json, filled_at, received_at, platform, app_version, device_name, payload_hash, status, record_id, message) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO fill_submissions(record_uid, member_id, member_name, form_id, form_name, form_version, data_json, attachments_json, filled_at, received_at, platform, app_version, device_name, payload_hash, status, record_id, message, unit_name) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (record_uid, member.get("id"), member.get("name") or "", form_id, form_name, form_version,
                  json.dumps(data, ensure_ascii=False), json.dumps(attachments_meta, ensure_ascii=False),
-                 filled_at, ts_now, platform[:10], app_version[:20], device_name[:60], ph, "rejected", None, text))
+                 filled_at, ts_now, platform[:10], app_version[:20], device_name[:60], ph, "rejected", None, text, unit_name))
 
 
 def _guess_unit_name(fields, data):
@@ -770,6 +1083,26 @@ def _guess_unit_name(fields, data):
             if isinstance(v, str) and v.strip():
                 return v.strip()[:60]
     return ""
+
+
+def _unit_name_from_data(fields, data, field_id=""):
+    """按单位配额配置的单位字段取受检单位名称；配置字段不存在（模板被改）时回退到自动识别。"""
+    if not isinstance(data, dict):
+        return ""
+    if field_id:
+        target = None
+        for f in (fields or []):
+            if f.get("id") == field_id:
+                target = f
+                break
+        if target is not None:
+            v = data.get(target.get("id"))
+            if isinstance(v, dict):
+                return str(v.get("name") or "").strip()[:60]
+            if isinstance(v, str):
+                return v.strip()[:60]
+            return ""
+    return _guess_unit_name(fields, data)
 
 
 def create_fill_record(tid, clean, fields, member_name, form_version, filled_at, pending=0):
@@ -845,6 +1178,8 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     form = json.loads(vrow["package_json"]).get("form") or {}
     fields = form.get("fields") or []
     form_name = frow["name"] or form.get("name") or ""
+    unit_cfg = _unit_quota_public(frow)
+    unit_name_pre = _unit_name_from_data(fields, data, unit_cfg.get("field_id") or "")
 
     # 2.5) 每人限填份数（配额）：只统计 accepted 的提交（退回 / 拒收不占名额）
     try:
@@ -861,11 +1196,44 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                            ph, platform, app_version, device_name, "QUOTA_EXCEEDED", _qmsg)
             return {"record_uid": record_uid, "status": "rejected", "code": "QUOTA_EXCEEDED", "message": _qmsg}
 
+    # 2.6) 单位配额（如辖区酒店每家限填 1 份）：只统计 accepted 且按 unit_name 计数；退回 / 拒收不占名额
+    if unit_cfg.get("enabled"):
+        _uper = int(unit_cfg.get("per_unit") or 1)
+        _uname = unit_name_pre
+        if not _uname:
+            _umsg = "该表单按受检单位控制名额，请填写受检单位"
+            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
+                           ph, platform, app_version, device_name, "UNIT_REQUIRED", _umsg, unit_name="")
+            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_REQUIRED", "message": _umsg}
+        if unit_cfg.get("units"):
+            _allowed = list(unit_cfg["units"])
+        else:
+            try:
+                _allowed = [u.get("name") or "" for u in units_snapshot() if (u.get("name") or "").strip()]
+            except Exception:
+                _allowed = []
+        if _uname not in set(_allowed):
+            _umsg = "「%s」不在本次可填报的单位名单中" % _uname
+            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
+                           ph, platform, app_version, device_name, "UNIT_NOT_IN_LIST", _umsg, unit_name=_uname)
+            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_NOT_IN_LIST", "message": _umsg}
+        with db.connect() as c:
+            _uused = int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE form_id=? AND status='accepted' AND unit_name=? AND record_uid<>?",
+                                   (form_id, _uname, record_uid)).fetchone()[0])
+        if _uused >= _uper:
+            if _uper == 1:
+                _umsg = "「%s」已填报，每个单位最多填报 1 份" % _uname
+            else:
+                _umsg = "「%s」最多填报 %d 份，已提交 %d 份" % (_uname, _uper, _uused)
+            _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
+                           ph, platform, app_version, device_name, "UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
+            return {"record_uid": record_uid, "status": "rejected", "code": "UNIT_QUOTA_EXCEEDED", "message": _umsg}
+
     # 3) 附件落库 + 按快照字段清洗校验
     new_data = dict(data)
     created_uids = []
     try:
-        unit_name = _guess_unit_name(fields, data)
+        unit_name = unit_name_pre or _guess_unit_name(fields, data)
         for f in fields:
             ft = f.get("type")
             if ft not in ("image", "file"):
@@ -932,11 +1300,11 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     try:
         with db.connect() as c:
             c.execute(
-                "INSERT INTO fill_submissions(record_uid, member_id, member_name, form_id, form_name, form_version, data_json, attachments_json, filled_at, received_at, platform, app_version, device_name, payload_hash, status, record_id, message) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO fill_submissions(record_uid, member_id, member_name, form_id, form_name, form_version, data_json, attachments_json, filled_at, received_at, platform, app_version, device_name, payload_hash, status, record_id, message, unit_name) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (record_uid, member.get("id"), member.get("name") or "", form_id, form_name, form_version,
                  json.dumps(data, ensure_ascii=False), json.dumps(attachments_meta, ensure_ascii=False),
-                 filled_at, iso_now(), platform[:10], app_version[:20], device_name[:60], ph, "accepted", None, ""))
+                 filled_at, iso_now(), platform[:10], app_version[:20], device_name[:60], ph, "accepted", None, "", unit_name_pre))
     except sqlite3.IntegrityError:
         _cleanup_attachments(created_uids)
         with db.connect() as c:

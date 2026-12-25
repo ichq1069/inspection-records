@@ -2,7 +2,9 @@
 """「队员填报」页面：同步服务状态、表单发布 / JSON 导出、队员与配对码、同步收件。"""
 import json
 import os
+import threading
 import tkinter as tk
+from tkinter import messagebox as tk_messagebox
 
 import db
 import fill_store
@@ -33,6 +35,7 @@ class FillPage:
         self._alive = True
         self._auto_id = None
         self._qr_photos = []
+        self._cloud_pushing = False
         self._build()
         self.reload()
 
@@ -105,7 +108,7 @@ class FillPage:
         self.trees["forms"] = tree
         tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
         act = tk.Frame(fr, bg=panel)
-        act.pack(fill="x", padx=14, pady=(0, 12))
+        act.pack(fill="x", padx=14, pady=(0, 6))
         self.btn_publish = T.button(act, "发布 / 更新发布", self.on_publish, kind="primary", small=True)
         self.btn_publish.pack(side="left")
         self.btn_settings = T.button(act, "填报设置", self.on_form_settings, small=True)
@@ -118,6 +121,14 @@ class FillPage:
         self.btn_withdraw.pack(side="left", padx=(6, 0))
         self.forms_hint = tk.Label(act, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
         self.forms_hint.pack(side="right")
+        cloud_row = tk.Frame(fr, bg=panel)
+        cloud_row.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_cloud = T.button(cloud_row, "云端设置…", self.on_cloud_settings, small=True)
+        self.btn_cloud.pack(side="left")
+        self.btn_push_cloud = T.button(cloud_row, "推送到云端", self.on_push_cloud, small=True)
+        self.btn_push_cloud.pack(side="left", padx=(6, 0))
+        self.lbl_cloud = tk.Label(cloud_row, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left")
+        self.lbl_cloud.pack(side="left", padx=(10, 0))
 
     def _build_members_panel(self):
         panel = T.COLORS["panel"]
@@ -288,6 +299,7 @@ class FillPage:
             tree.selection_set(selected)
         published = sum(1 for r in rows.values() if int(r["published"]))
         self.forms_hint.configure(text="已发布 %d 个表单" % published if self.templates else "还没有表单模板，请先到「表单设计」创建")
+        self._refresh_cloud_hint()
 
     def reload_members(self):
         try:
@@ -452,6 +464,16 @@ class FillPage:
             T.set_enabled(self.btn_export, bool(row))
             T.set_enabled(self.btn_copy_json, bool(row))
             T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
+            try:
+                _cs = fill_store.get_cloud_settings()
+                _c_ok = bool(_cs.get("configured")) and not self._cloud_pushing
+            except Exception:
+                _c_ok = False
+            try:
+                T.set_enabled(self.btn_cloud, True)
+                T.set_enabled(self.btn_push_cloud, _c_ok)
+            except Exception:
+                pass
         elif self.tab == "members":
             m = self._current_member()
             for b in (self.btn_code, self.btn_qr, self.btn_revoke, self.btn_toggle_member, self.btn_rename):
@@ -688,14 +710,14 @@ class FillPage:
         wrap = tk.Frame(top, bg=panel)
         wrap.pack(padx=18, pady=14, fill="both", expand=True)
         tk.Label(wrap, text="表单：%s（v%s）" % (t["name"], row["version"]), bg=panel, fg=T.COLORS["ink"], font=T.f(11, True)).pack(anchor="w")
-        tk.Label(wrap, text="设置指定队员填报、每人限填份数与是否自动同步；保存后队员端下次同步 / 心跳生效。", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(2, 8))
+        tk.Label(wrap, text="设置指定队员填报、每人限填份数、单位配额与是否自动同步；保存后队员端下次同步 / 心跳生效。", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(2, 8))
         mode_var = tk.StringVar(value=("all" if int(row.get("assign_all", 1)) else "selected"))
         mrow = tk.Frame(wrap, bg=panel)
         mrow.pack(fill="x")
         tk.Label(mrow, text="适用队员", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
         tk.Radiobutton(mrow, text="全部队员", value="all", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(10, 0))
         tk.Radiobutton(mrow, text="仅指定队员", value="selected", variable=mode_var, command=lambda: on_mode_set(), bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(12, 0))
-        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(320,), height=6, selectmode="extended")
+        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(320,), height=4, selectmode="extended")
         mtf.pack(fill="x", pady=(6, 6))
         try:
             members = fill_store.list_members()
@@ -730,6 +752,82 @@ class FillPage:
         qe = T.entry(qrow, textvariable=qvar, width=8)
         qe.pack(side="left", padx=(8, 0), ipady=3)
         tk.Label(qrow, text="退回 / 拒收的记录不占名额", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(8, 0))
+
+        # ---- 单位配额（按受检单位控制名额） ----
+        try:
+            _uq_on = bool(int(row.get("unit_quota_enabled") or 0))
+        except Exception:
+            _uq_on = False
+        try:
+            _uq_per = max(1, int(row.get("unit_quota_per_unit") or 1))
+        except Exception:
+            _uq_per = 1
+        try:
+            _uq_units = [str(x).strip() for x in json.loads(row.get("unit_quota_units") or "[]") if str(x).strip()]
+        except Exception:
+            _uq_units = []
+        _uq_field = str(row.get("unit_field_id") or "")
+        try:
+            _tpl_full = db.get_template(t["id"])
+        except Exception:
+            _tpl_full = None
+        _tpl_fields = (_tpl_full or {}).get("fields") or t.get("fields") or []
+        _unit_fields = [f for f in _tpl_fields if f.get("type") == "unit"]
+        uvar = tk.BooleanVar(value=bool(_uq_on and _unit_fields))
+        tk.Checkbutton(wrap, text="启用单位配额（按受检单位控制名额，如辖区酒店每家限填 1 份；退回 / 拒收不占名额）",
+                       variable=uvar, bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9),
+                       anchor="w", justify="left", wraplength=460, highlightthickness=0, bd=0).pack(anchor="w", pady=(10, 0))
+        urow1 = tk.Frame(wrap, bg=panel)
+        urow1.pack(fill="x", pady=(4, 0))
+        tk.Label(urow1, text="受检单位字段", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        uf_labels, ufmap, ufvar = [], {}, tk.StringVar()
+        for _f in _unit_fields:
+            _key = "%s（%s）" % (_f.get("label") or _f.get("id"), _f.get("id"))
+            uf_labels.append(_key)
+            ufmap[_key] = str(_f.get("id"))
+            if str(_f.get("id")) == _uq_field:
+                ufvar.set(_key)
+        if not uf_labels:
+            uf_labels = ["（该表单没有「单位信息」字段）"]
+        elif not ufvar.get():
+            ufvar.set(uf_labels[0])
+        uf_combo = T.combo(urow1, values=uf_labels, textvariable=ufvar, width=24)
+        uf_combo.pack(side="left", padx=(8, 0))
+        tk.Label(urow1, text="每单位限填份数", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left", padx=(14, 0))
+        upervar = tk.StringVar(value=str(_uq_per))
+        upe = T.entry(urow1, textvariable=upervar, width=6)
+        upe.pack(side="left", padx=(6, 0), ipady=3)
+        tk.Label(wrap, text="单位名单（可按住 Ctrl 多选；不选 = 使用整个单位库（动态名单））", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w", pady=(6, 0))
+        utf, utree = T.make_tree(wrap, ("name", "extra"), ("单位名称", "地址 / 联系人"), widths=(190, 200), height=4, selectmode="extended")
+        utf.pack(fill="x", pady=(4, 0))
+        try:
+            _db_units = db.list_units()
+        except Exception:
+            _db_units = []
+        _unit_by_name = {}
+        for _u in _db_units:
+            _nm = str(_u.get("name") or "").strip()
+            if _nm and _nm not in _unit_by_name:
+                _unit_by_name[_nm] = _u
+        _unit_names_db = sorted(_unit_by_name.keys())
+        u_iid_name = {}
+        for _idx, _nm in enumerate(_unit_names_db):
+            _iid = "u%d" % _idx
+            u_iid_name[_iid] = _nm
+            _u = _unit_by_name.get(_nm) or {}
+            _extra = " / ".join([x for x in [str(_u.get("address") or "").strip(), str(_u.get("contact") or "").strip()] if x])
+            utree.insert("", "end", iid=_iid, values=(_nm, T.truncate(_extra, 32) if _extra else "-"))
+        _pre_u = [_iid for _iid, _nm in u_iid_name.items() if _nm in set(_uq_units)]
+        if _pre_u:
+            try:
+                utree.selection_set(_pre_u)
+            except Exception:
+                pass
+        _missing_u = [x for x in _uq_units if x not in _unit_by_name]
+        if _missing_u:
+            tk.Label(wrap, text="原名单中以下单位已不在单位库：" + "、".join(_missing_u[:6]) + ("…" if len(_missing_u) > 6 else "") + "（保存后会移除）",
+                     bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(2, 0))
+
         avar = tk.BooleanVar(value=bool(int(row.get("auto_sync", 1))))
         tk.Checkbutton(wrap, text="自动同步：打开队员端时自动上传该表单的记录（关闭后需队员手动点同步或主程序拉取）", variable=avar,
                        bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w", justify="left", wraplength=430,
@@ -752,7 +850,27 @@ class FillPage:
                 T.show_warning(top, "提示", "选择了「仅指定队员」时，请至少选择一名队员。")
                 return
             try:
-                res = fill_store.update_form_settings(t["id"], assign_all=sel_all, member_ids=ids, quota_per_member=q, auto_sync=bool(avar.get()))
+                uper = int(str(upervar.get() or "1").strip() or "1")
+            except Exception:
+                T.show_warning(top, "提示", "每个单位限填份数应为 1–9999 的整数")
+                return
+            if uper < 1 or uper > 9999:
+                T.show_warning(top, "提示", "每个单位限填份数应为 1–9999 的整数")
+                return
+            u_on = bool(uvar.get())
+            u_field_sel = ufmap.get(ufvar.get(), "")
+            if u_on and not _unit_fields:
+                T.show_warning(top, "提示", "该表单没有「单位信息」字段，无法启用单位配额。")
+                return
+            if u_on and not u_field_sel:
+                T.show_warning(top, "提示", "请选择用于单位配额的「受检单位」字段。")
+                return
+            u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            try:
+                res = fill_store.update_form_settings(
+                    t["id"], assign_all=sel_all, member_ids=ids, quota_per_member=q, auto_sync=bool(avar.get()),
+                    unit_quota_enabled=u_on, unit_quota_per_unit=uper, unit_quota_units=u_sel,
+                    unit_field_id=(u_field_sel or _uq_field))
             except Exception as e:
                 T.show_error(top, "保存失败", str(e))
                 return
@@ -775,6 +893,173 @@ class FillPage:
         except Exception:
             pass
         top.grab_set()
+
+    # ------------------------------------------------------------------ 云端推送（GitHub 仓库）
+    def _refresh_cloud_hint(self):
+        try:
+            cs = fill_store.get_cloud_settings()
+        except Exception:
+            cs = {}
+        try:
+            if not cs.get("configured"):
+                self.lbl_cloud.configure(text="云端：未设置（设置后可把表单 JSON 推送到 GitHub 仓库，队员端离线也可从仓库拉取）")
+            else:
+                last = cs.get("last_push") or {}
+                tail = " · 尚未推送"
+                if last.get("time"):
+                    tail = " · 上次推送 %s" % _fmt(last.get("time"))
+                    if last.get("commit"):
+                        tail += " (%s)" % str(last.get("commit"))[:7]
+                tok_note = " · 已存令牌" if cs.get("has_token") else " · 未存令牌"
+                self.lbl_cloud.configure(text="云端：%s · %s/%s%s%s" % (cs.get("repo"), cs.get("branch"), cs.get("path"), tok_note, tail))
+        except Exception:
+            pass
+        try:
+            self._update_actions()
+        except Exception:
+            pass
+
+    def on_cloud_settings(self):
+        panel = T.COLORS["panel"]
+        try:
+            cs = fill_store.get_cloud_settings()
+        except Exception as e:
+            T.show_error(self.app.root, "读取云端设置失败", str(e))
+            return
+        top = tk.Toplevel(self.app.root)
+        top.title("云端设置 — 推送到 GitHub 仓库")
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.resizable(False, False)
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=18, pady=14, fill="both", expand=True)
+        tk.Label(wrap, text="把已发布表单与单位库打包为 bundle.json 推送到 GitHub 仓库，队员端在「导入表单 → 从链接拉取」即可拉取（离线可用，无需同一局域网）。",
+                 bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w", justify="left", wraplength=470).pack(anchor="w")
+        tk.Label(wrap, text="公开仓库用 raw 链接免令牌拉取；私有仓库需要只读令牌。推送需要令牌具备该仓库 Contents 读写权限（fine-grained PAT: Contents Read and write）。令牌只保存在本机主程序数据库，不会下发给队员端。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(4, 10))
+
+        def add_field(label, val, hint="", secret=False):
+            row = tk.Frame(wrap, bg=panel)
+            row.pack(fill="x", pady=(4, 0))
+            tk.Label(row, text=label, bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), width=11, anchor="w").pack(side="left")
+            var = tk.StringVar(value=val)
+            kw = {"show": "*"} if secret else {}
+            e = T.entry(row, textvariable=var, width=42, **kw)
+            e.pack(side="left", ipady=3)
+            if hint:
+                tk.Label(wrap, text=hint, bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left").pack(anchor="w", padx=(78, 0), pady=(1, 0))
+            return var
+
+        repo_var = add_field("GitHub 仓库", cs.get("repo") or "", "owner/repo，例如 ichq1069/inspection-records")
+        branch_var = add_field("分支", cs.get("branch") or "main")
+        dir_var = add_field("目录", cs.get("dir") or "fill-forms", "可留空（表示仓库根目录）")
+        file_var = add_field("文件名", cs.get("file") or "bundle.json")
+        tok_var = add_field("访问令牌", "", ("已保存令牌（留空保持不变）" if cs.get("has_token") else "可选；私有仓库推送 / 拉取需要，公开仓库只推送也要写权限"), secret=True)
+        clear_var = tk.BooleanVar(value=False)
+        if cs.get("has_token"):
+            tk.Checkbutton(wrap, text="清除已保存的令牌", variable=clear_var, bg=panel, activebackground=panel,
+                           selectcolor="#ffffff", font=T.f(9), highlightthickness=0, bd=0).pack(anchor="w", pady=(6, 0))
+        if cs.get("raw_url"):
+            tk.Label(wrap, text="当前拉取地址（公开仓库）：%s" % cs.get("raw_url"), bg=panel, fg=T.COLORS["ink4"],
+                     font=T.f(8), anchor="w", justify="left", wraplength=470).pack(anchor="w", pady=(6, 0))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(12, 0))
+
+        def save(*a):
+            try:
+                res = fill_store.set_cloud_settings(
+                    repo_var.get(), branch=branch_var.get() or "main", dir=dir_var.get(), file=file_var.get() or "bundle.json",
+                    token=tok_var.get() if str(tok_var.get()).strip() else None, clear_token=bool(clear_var.get()))
+            except Exception as e:
+                T.show_warning(top, "无法保存", str(e))
+                return
+            top.destroy()
+            try:
+                self._refresh_cloud_hint()
+            except Exception:
+                pass
+            T.toast(self.app.root, "已保存云端设置：%s · %s" % (res.get("repo"), res.get("path")), "success")
+
+        T.button(btns, "取消", top.destroy, small=True).pack(side="right")
+        T.button(btns, "保存设置", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
+
+    def on_push_cloud(self):
+        if self._cloud_pushing:
+            return
+        try:
+            cs = fill_store.get_cloud_settings()
+        except Exception as e:
+            T.show_error(self.app.root, "读取云端设置失败", str(e))
+            return
+        if not cs.get("configured"):
+            T.show_warning(self.app.root, "提示", "请先点「云端设置…」填写 GitHub 仓库并保存。")
+            self.on_cloud_settings()
+            return
+        if not T.ask_confirm(self.app.root, "推送到云端",
+                             "把当前已发布表单与单位库快照推送到：\n%s · %s/%s\n\n将新建或覆盖云端 bundle.json（需要令牌具备 Contents 读写权限）。\n确定推送吗？" % (cs.get("repo"), cs.get("branch"), cs.get("path"))):
+            return
+        self._cloud_pushing = True
+        self._cloud_push_result = None
+        try:
+            self._refresh_cloud_hint()
+            self.lbl_cloud.configure(text="正在推送到云端 %s …" % cs.get("repo"))
+        except Exception:
+            pass
+
+        def worker():
+            try:
+                res = fill_store.push_bundle_to_cloud()
+                self._cloud_push_result = {"ok": True, "res": res}
+            except Exception as e:
+                self._cloud_push_result = {"ok": False, "error": str(e)}
+        threading.Thread(target=worker, daemon=True).start()
+        self.app.root.after(200, self._poll_cloud_push)
+
+    def _poll_cloud_push(self):
+        if not self._alive:
+            return
+        r = getattr(self, "_cloud_push_result", None)
+        if r is None:
+            self.app.root.after(200, self._poll_cloud_push)
+            return
+        self._cloud_push_result = None
+        self._cloud_pushing = False
+        try:
+            self._refresh_cloud_hint()
+        except Exception:
+            pass
+        if r.get("ok"):
+            res = r.get("res") or {}
+            try:
+                T.toast(self.app.root, "已推送到云端：%s/%s（%s 个表单，commit %s）" % (res.get("repo"), res.get("path"), res.get("forms"), str(res.get("commit") or "")[:7]), "success")
+            except Exception:
+                pass
+            try:
+                self.app.root.clipboard_clear()
+                self.app.root.clipboard_append(res.get("raw_url") or "")
+                self.app.root.update()
+            except Exception:
+                pass
+            try:
+                tk_messagebox.showinfo(
+                    "推送成功",
+                    "已推送到云端：%s · %s/%s\n\n表单：%s 个    单位：%s 个    大小：%.1f KB\ncommit：%s\n\n拉取地址（公开仓库，已复制到剪贴板）：\n%s\n\n私有仓库拉取需填写只读令牌；队员端在「导入表单 → 从链接拉取」粘贴即可。"
+                    % (res.get("repo"), res.get("branch"), res.get("path"), res.get("forms"), res.get("units"),
+                       float(res.get("size") or 0) / 1024.0, str(res.get("commit") or "")[:7], res.get("raw_url") or ""),
+                    parent=self.app.root)
+            except Exception:
+                pass
+        else:
+            T.show_error(self.app.root, "推送失败", r.get("error") or "未知错误")
 
     # ------------------------------------------------------------------ 表单发布
     def on_publish(self):

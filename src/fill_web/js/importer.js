@@ -82,6 +82,36 @@
     return out;
   }
 
+  function normalizeUnitQuota(uq) {
+    if (!uq || typeof uq !== 'object') {
+      return { enabled: false, per_unit: 1, field_id: '', units: [], used: {} };
+    }
+    var units = [];
+    if (Array.isArray(uq.units)) {
+      for (var i = 0; i < uq.units.length; i++) {
+        var nm = util.trim(str(uq.units[i]));
+        if (nm && units.indexOf(nm) < 0) units.push(nm);
+      }
+    }
+    var used = {};
+    if (uq.used && typeof uq.used === 'object' && !Array.isArray(uq.used)) {
+      Object.keys(uq.used).forEach(function (k) {
+        var n = Math.floor(Number(uq.used[k]) || 0);
+        if (k && n > 0) used[k] = n;
+      });
+    }
+    var per = Math.floor(Number(uq.per_unit) || 1);
+    if (!isFinite(per) || per < 1) per = 1;
+    if (per > 9999) per = 9999;
+    return {
+      enabled: truthy(uq.enabled),
+      per_unit: per,
+      field_id: util.trim(str(uq.field_id)),
+      units: units,
+      used: used
+    };
+  }
+
   function normalizeForm(f, seed) {
     var version = Math.floor(Number(f.version));
     if (!isFinite(version) || version < 1) version = 1;
@@ -94,6 +124,10 @@
       version: version,
       hash: str(f.hash),
       published_at: str(f.published_at),
+      auto_sync: (f.auto_sync === undefined || f.auto_sync === null) ? true : truthy(f.auto_sync),
+      quota_limit: Math.max(0, Math.floor(Number(f.quota_limit) || 0)),
+      quota_used: Math.max(0, Math.floor(Number(f.quota_used) || 0)),
+      unit_quota: normalizeUnitQuota(f.unit_quota),
       fields: normalizeFields(f.fields)
     };
   }
@@ -106,6 +140,10 @@
       version: 1,
       hash: '',
       published_at: '',
+      auto_sync: true,
+      quota_limit: 0,
+      quota_used: 0,
+      unit_quota: normalizeUnitQuota(null),
       fields: normalizeFields(fieldsArr)
     };
     return form;
@@ -141,6 +179,28 @@
     if (isFinite(sc) && sc > 1) {
       return fail('文件由更新版本生成，请升级队员填报');
     }
+    if (parsed.kind === 'xf-fill-bundle') {
+      if (!Array.isArray(parsed.forms)) return fail('云端 bundle 格式不正确：缺少 forms');
+      var bPlans = [];
+      for (var bi = 0; bi < parsed.forms.length; bi++) {
+        var pf = parsed.forms[bi];
+        if (pf && typeof pf === 'object' && pf.form && typeof pf.form === 'object' && !Array.isArray(pf.form)) pf = pf.form;
+        if (!pf || typeof pf !== 'object' || !Array.isArray(pf.fields)) continue;
+        var bf = normalizeForm(pf, raw + '#' + bi);
+        bPlans.push(makePlan(bf, [], source));
+      }
+      if (!bPlans.length) return fail('云端 bundle 中没有可导入的表单');
+      return {
+        ok: true,
+        bundle: {
+          kind: 'xf-fill-bundle',
+          station: str(parsed.station),
+          exported_at: str(parsed.exported_at),
+          plans: bPlans,
+          units: normalizeUnits(parsed.units)
+        }
+      };
+    }
     if (parsed.kind !== undefined && parsed.kind !== null && parsed.kind !== 'xf-fill-form') {
       return fail('不是队员填报的表单文件');
     }
@@ -163,6 +223,19 @@
   };
 
   importer.parseFormText = function (text, source) {
+    var raw = util.trim(text);
+    if (!raw) return fail('内容为空，请先选择表单文件或粘贴 JSON 文本');
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      return fail('JSON 解析失败：' + util.errMsg(e));
+    }
+    return importer.parseParsed(parsed, raw, source || 'code');
+  };
+
+  /* 解析单个表单包或云端 bundle（自动识别 kind） */
+  importer.parseAnyText = function (text, source) {
     var raw = util.trim(text);
     if (!raw) return fail('内容为空，请先选择表单文件或粘贴 JSON 文本');
     var parsed;

@@ -233,6 +233,48 @@
     return { data: data, extra: extra };
   }
 
+  function normalizeUnitQuota(uq) {
+    if (!uq || typeof uq !== 'object') {
+      return { enabled: false, per_unit: 1, field_id: '', units: [], used: {} };
+    }
+    var units = [];
+    if (Array.isArray(uq.units)) {
+      for (var i = 0; i < uq.units.length; i++) {
+        var nm = util.trim(uq.units[i] == null ? '' : String(uq.units[i]));
+        if (nm && units.indexOf(nm) < 0) units.push(nm);
+      }
+    }
+    var used = {};
+    if (uq.used && typeof uq.used === 'object' && !Array.isArray(uq.used)) {
+      Object.keys(uq.used).forEach(function (k) {
+        var n = Math.floor(Number(uq.used[k]) || 0);
+        if (k && n > 0) used[k] = n;
+      });
+    }
+    var per = Math.floor(Number(uq.per_unit) || 1);
+    if (!isFinite(per) || per < 1) per = 1;
+    if (per > 9999) per = 9999;
+    return { enabled: !!uq.enabled, per_unit: per, field_id: String(uq.field_id == null ? '' : uq.field_id), units: units, used: used };
+  }
+
+  function quotaUnitInfo(form, field, session) {
+    var uq = form && form.unit_quota;
+    if (!uq || !uq.enabled) return null;
+    var fldId = String(uq.field_id || '');
+    if (fldId) {
+      if (fldId !== String(field.id)) return null;
+    } else {
+      var unitFields = (form.fields || []).filter(function (x) { return x && x.type === 'unit'; });
+      if (!unitFields.length || unitFields[0].id !== field.id) return null;
+    }
+    var units = Array.isArray(uq.units) ? uq.units.slice() : [];
+    if (!units.length && session && Array.isArray(session.units)) {
+      units = session.units.map(function (u) { return util.trim(u && u.name != null ? String(u.name) : ''); }).filter(function (x) { return !!x; });
+    }
+    var used = (uq.used && typeof uq.used === 'object') ? uq.used : {};
+    return { per_unit: Math.max(1, Math.floor(Number(uq.per_unit) || 1)), units: units, used: used };
+  }
+
   function plainForm(f) {
     return {
       id: String(f.id),
@@ -241,6 +283,10 @@
       version: Number(f.version) || 1,
       hash: f.hash == null ? '' : String(f.hash),
       published_at: f.published_at == null ? '' : String(f.published_at),
+      auto_sync: f.auto_sync === false ? false : true,
+      quota_limit: Math.max(0, Math.floor(Number(f.quota_limit) || 0)),
+      quota_used: Math.max(0, Math.floor(Number(f.quota_used) || 0)),
+      unit_quota: normalizeUnitQuota(f.unit_quota),
       fields: Array.isArray(f.fields) ? f.fields : []
     };
   }
@@ -486,7 +532,19 @@
     }
     if (t === 'unit') {
       var u = (v && typeof v === 'object') ? v : {};
-      if (req && util.trim(u.name == null ? '' : u.name) === '') return '请填写「' + label + '」的单位名称';
+      var uname = util.trim(u.name == null ? '' : u.name);
+      var uqInfo = quotaUnitInfo(session.form, field, session);
+      if (uqInfo) {
+        if (uname === '') return '请填写「' + label + '」的单位名称（本表单按受检单位限填）';
+        if (uqInfo.units.length && uqInfo.units.indexOf(uname) < 0) return '「' + uname + '」不在本次可填报的单位名单中';
+        var nUsed = Math.floor(Number(uqInfo.used[uname]) || 0);
+        if (nUsed >= uqInfo.per_unit) {
+          if (uqInfo.per_unit === 1) return '「' + uname + '」已填报（每个单位限 1 份）';
+          return '「' + uname + '」已填报 ' + nUsed + '/' + uqInfo.per_unit + ' 份，名额已满';
+        }
+        return '';
+      }
+      if (req && uname === '') return '请填写「' + label + '」的单位名称';
       return '';
     }
     if (t === 'image' || t === 'file') {

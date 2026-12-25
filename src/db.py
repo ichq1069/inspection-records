@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -376,15 +376,18 @@ def init_db():
         # 指定队员填报 / 配额 / 单表单自动同步
         _fill_form_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_forms)").fetchall()]
         for _col, _ddl in (("assign_all", "INTEGER NOT NULL DEFAULT 1"), ("member_ids", "TEXT NOT NULL DEFAULT '[]'"),
-                           ("quota_per_member", "INTEGER NOT NULL DEFAULT 0"), ("auto_sync", "INTEGER NOT NULL DEFAULT 1")):
+                           ("quota_per_member", "INTEGER NOT NULL DEFAULT 0"), ("auto_sync", "INTEGER NOT NULL DEFAULT 1"),
+                           ("unit_quota_enabled", "INTEGER NOT NULL DEFAULT 0"), ("unit_quota_per_unit", "INTEGER NOT NULL DEFAULT 1"),
+                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"), ("unit_field_id", "TEXT NOT NULL DEFAULT ''")):
             if _col not in _fill_form_cols:
                 c.execute("ALTER TABLE fill_forms ADD COLUMN %s %s" % (_col, _ddl))
-        # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备
+        # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备；单位配额：记录提交的受检单位名
         _fill_sub_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_submissions)").fetchall()]
         for _col, _ddl in (("return_reason", "TEXT NOT NULL DEFAULT ''"), ("returned_at", "TEXT NOT NULL DEFAULT ''"),
-                           ("return_seen", "INTEGER NOT NULL DEFAULT 0")):
+                           ("return_seen", "INTEGER NOT NULL DEFAULT 0"), ("unit_name", "TEXT NOT NULL DEFAULT ''")):
             if _col not in _fill_sub_cols:
                 c.execute("ALTER TABLE fill_submissions ADD COLUMN %s %s" % (_col, _ddl))
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_unit ON fill_submissions(form_id, unit_name)")
 
 
 # ---------------------------------------------------------------------------

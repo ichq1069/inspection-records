@@ -155,6 +155,40 @@
         }
       }
     }
+    /* 单位配额名单与每家已填份数（服务端权威统计；未启用的表单也会返回 enabled:false 以清除旧配置） */
+    var unitQuotas = (res && res.unit_quotas) ? res.unit_quotas : null;
+    if (unitQuotas) {
+      var uqIds = Object.keys(unitQuotas);
+      for (var uqi = 0; uqi < uqIds.length; uqi++) {
+        var uqf = formsById[uqIds[uqi]];
+        if (!uqf) continue;
+        var uqiInfo = unitQuotas[uqIds[uqi]] || {};
+        var nextUq;
+        if (uqiInfo.enabled) {
+          var uqUnits = Array.isArray(uqiInfo.units) ? uqiInfo.units.map(function (x) { return String(x); }) : [];
+          var uqUsed = {};
+          if (uqiInfo.used && typeof uqiInfo.used === 'object') {
+            Object.keys(uqiInfo.used).forEach(function (k) {
+              var un = Math.floor(Number(uqiInfo.used[k]) || 0);
+              if (k && un > 0) uqUsed[k] = un;
+            });
+          }
+          nextUq = {
+            enabled: true,
+            field_id: uqiInfo.field_id == null ? '' : String(uqiInfo.field_id),
+            per_unit: Math.max(1, Math.floor(Number(uqiInfo.limit) || 1)),
+            units: uqUnits,
+            used: uqUsed
+          };
+        } else {
+          nextUq = { enabled: false, per_unit: 1, field_id: '', units: [], used: {} };
+        }
+        if (JSON.stringify(uqf.unit_quota || null) !== JSON.stringify(nextUq)) {
+          uqf.unit_quota = nextUq;
+          try { await store.put('forms', uqf); } catch (eU) { /* 忽略 */ }
+        }
+      }
+    }
     /* 服务端返回的队员姓名变了就更新身份 */
     if (res.member && res.member.id !== null && res.member.id !== undefined) {
       var changed = store.updateIdentityMember(ident.key, { id: res.member.id, name: res.member.name == null ? '' : String(res.member.name) });

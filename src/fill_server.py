@@ -85,14 +85,26 @@ def _station_info(handler):
             urls = get_lan_urls(port)
         except Exception:
             urls = []
-    return {"name": db.get_app_title(), "urls": urls, "port": port, "version": db.APP_VERSION}
+    cloud = {}
+    try:
+        cloud = fill_store.get_cloud_settings()
+    except Exception:
+        cloud = {}
+    return {"name": db.get_app_title(), "urls": urls, "port": port, "version": db.APP_VERSION,
+            "cloud_url": cloud.get("raw_url") or "", "cloud_api_url": cloud.get("api_url") or "",
+            "cloud_branch": cloud.get("branch") or "", "cloud_has_token": bool(cloud.get("has_token"))}
 
 
 def _apk_update_info():
-    """读取 data/fill/apk_info.json（由 APK 构建流水线生成）判断是否有可更新版本。"""
+    """读取 data/fill/apk_info.json 判断是否有可更新版本。
+
+    url 省略 → 使用局域网 /fill/app.apk（要求 data/fill/队员填报.apk 存在）；
+    url 为绝对 http(s) 链接 → 可直接指向云端 Release 的 .apk 直链（应用内下载安装）或发布页链接（浏览器打开），
+    此时不要求本地放 APK；size 可写在 apk_info.json 里作为显示值。
+    """
     info_path = os.path.join(db.DATA_DIR, "fill", "apk_info.json")
     apk_path = _apk_path()
-    if not os.path.isfile(info_path) or not os.path.isfile(apk_path):
+    if not os.path.isfile(info_path):
         return None
     try:
         with open(info_path, "r", encoding="utf-8") as fh:
@@ -101,8 +113,23 @@ def _apk_update_info():
         vn = str(meta.get("versionName") or "").strip()
         if vc <= 0:
             return None
-        return {"versionCode": vc, "versionName": vn, "size": os.path.getsize(apk_path),
-                "url": "/fill/app.apk", "notes": str(meta.get("notes") or "")[:200]}
+        local_exists = os.path.isfile(apk_path)
+        raw_url = str(meta.get("url") or "").strip()
+        if raw_url.startswith("http://") or raw_url.startswith("https://"):
+            url = raw_url
+            size = os.path.getsize(apk_path) if local_exists else int(meta.get("size") or 0)
+        elif raw_url.startswith("/"):
+            if not local_exists:
+                return None
+            url = raw_url
+            size = os.path.getsize(apk_path)
+        else:
+            if not local_exists:
+                return None
+            url = "/fill/app.apk"
+            size = os.path.getsize(apk_path)
+        return {"versionCode": vc, "versionName": vn, "size": size,
+                "url": url, "notes": str(meta.get("notes") or "")[:200]}
     except Exception:
         return None
 

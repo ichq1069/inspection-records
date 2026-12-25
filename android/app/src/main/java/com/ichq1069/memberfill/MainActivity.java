@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -15,13 +16,19 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,6 +48,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileCallback;
     private Uri cameraUri;
     private File cameraFile;
+    private volatile boolean downloadingUpdate = false;
+    private String pendingInstallPath = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,7 +113,17 @@ public class MainActivity extends Activity {
                         defUrl = getString(R.string.default_server_url);
                     } catch (Exception ignored2) {
                     }
-                    view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";window.XFDefaultServer=" + JSONObject.quote(defUrl) + ";", null);
+                    String defCloudUrl = "";
+                    String defCloudToken = "";
+                    try {
+                        defCloudUrl = getString(R.string.default_cloud_bundle_url);
+                    } catch (Exception ignored3) {
+                    }
+                    try {
+                        defCloudToken = getString(R.string.default_cloud_token);
+                    } catch (Exception ignored4) {
+                    }
+                    view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";window.XFDefaultServer=" + JSONObject.quote(defUrl) + ";window.XFDefaultCloudUrl=" + JSONObject.quote(defCloudUrl == null ? "" : defCloudUrl) + ";window.XFDefaultCloudToken=" + JSONObject.quote(defCloudToken == null ? "" : defCloudToken) + ";", null);
                 } catch (Exception ignored) {
                 }
             }
@@ -215,6 +234,224 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        /**
+         * 应用内下载 APK 并调起系统安装：支持局域网 /fill/app.apk 或云端 Release 的 .apk 直链。
+         * 下载在后台线程完成，结果通过 window.XFUpdateEvent({phase,message}) 回调页面提示。
+         */
+        @JavascriptInterface
+        public void installUpdate(final String rawUrl) {
+            final String urlStr = rawUrl == null ? "" : rawUrl.trim();
+            if (!(urlStr.startsWith("http://") || urlStr.startsWith("https://"))) {
+                emitUpdateEvent("error", "更新地址无效（需要 http 或 https 链接）");
+                return;
+            }
+            if (downloadingUpdate) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Toast.makeText(MainActivity.this, "正在下载更新，请稍候…", Toast.LENGTH_SHORT).show();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                });
+                return;
+            }
+            downloadingUpdate = true;
+            emitUpdateEvent("start", "开始下载更新…");
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    File tmpFile = null;
+                    HttpURLConnection conn = null;
+                    try {
+                        File dir = new File(getCacheDir(), "update");
+                        if (!dir.exists() && !dir.mkdirs()) {
+                            throw new Exception("无法创建更新目录");
+                        }
+                        File apkFile = new File(dir, "update.apk");
+                        tmpFile = new File(dir, "update.apk.part");
+                        if (tmpFile.exists()) {
+                            tmpFile.delete();
+                        }
+                        conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(60000);
+                        conn.setInstanceFollowRedirects(true);
+                        conn.setRequestProperty("User-Agent", "MemberFill-Android/" + getSelfVersionName());
+                        conn.setRequestProperty("Accept", "application/octet-stream, application/vnd.android.package-archive, */*");
+                        int code = conn.getResponseCode();
+                        if (code != HttpURLConnection.HTTP_OK) {
+                            throw new Exception("下载失败：HTTP " + code);
+                        }
+                        long total = -1;
+                        try {
+                            total = conn.getContentLengthLong();
+                        } catch (Exception ignored) {
+                            total = -1;
+                        }
+                        if (total > 100L * 1024 * 1024) {
+                            throw new Exception("安装包过大，已取消下载");
+                        }
+                        InputStream in = new BufferedInputStream(conn.getInputStream());
+                        FileOutputStream out = new FileOutputStream(tmpFile);
+                        byte[] buf = new byte[16384];
+                        long got = 0;
+                        int lastPct = -1;
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            got += n;
+                            if (got > 100L * 1024 * 1024) {
+                                throw new Exception("安装包过大，已取消下载");
+                            }
+                            if (total > 0) {
+                                int pct = (int) (got * 100 / total);
+                                if (pct >= lastPct + 20) {
+                                    lastPct = pct;
+                                    emitUpdateEvent("progress", "正在下载更新 " + pct + "%");
+                                }
+                            }
+                        }
+                        out.flush();
+                        out.close();
+                        in.close();
+                        conn.disconnect();
+                        conn = null;
+                        if (got < 1024) {
+                            throw new Exception("下载的文件不是有效的 APK（链接可能指向网页而不是安装包）");
+                        }
+                        if (apkFile.exists()) {
+                            apkFile.delete();
+                        }
+                        if (!tmpFile.renameTo(apkFile)) {
+                            throw new Exception("保存更新文件失败");
+                        }
+                        tmpFile = null;
+                        emitUpdateEvent("done", "更新下载完成，正在打开安装…");
+                        final File ready = apkFile;
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                startInstallApk(ready);
+                            }
+                        });
+                    } catch (Exception e) {
+                        if (conn != null) {
+                            try {
+                                conn.disconnect();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        if (tmpFile != null && tmpFile.exists()) {
+                            try {
+                                tmpFile.delete();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        String m = e.getMessage();
+                        emitUpdateEvent("error", m == null || m.length() == 0 ? "下载更新失败" : m);
+                    } finally {
+                        downloadingUpdate = false;
+                    }
+                }
+            }, "xf-update-download").start();
+        }
+    }
+
+    private String getSelfVersionName() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return pi.versionName == null ? "1.0" : pi.versionName;
+        } catch (Exception e) {
+            return "1.0";
+        }
+    }
+
+    private void emitUpdateEvent(final String phase, final String message) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (webView == null) {
+                    return;
+                }
+                try {
+                    String js = "window.XFUpdateEvent && window.XFUpdateEvent({phase:" + JSONObject.quote(phase) + ",message:" + JSONObject.quote(message == null ? "" : message) + "});";
+                    webView.evaluateJavascript(js, null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private void startInstallApk(File apkFile) {
+        if (apkFile == null || !apkFile.exists() || apkFile.length() <= 0) {
+            emitUpdateEvent("error", "更新文件不存在，请重新下载");
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            boolean canInstall;
+            try {
+                canInstall = getPackageManager().canRequestPackageInstalls();
+            } catch (Exception e) {
+                canInstall = false;
+            }
+            if (!canInstall) {
+                pendingInstallPath = apkFile.getAbsolutePath();
+                emitUpdateEvent("permission", "请在系统设置中允许「队员填报」安装未知应用，返回后自动安装");
+                try {
+                    Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception e) {
+                    pendingInstallPath = null;
+                    emitUpdateEvent("error", "无法打开「安装未知应用」权限设置，请手动授权后重试");
+                }
+                return;
+            }
+        }
+        launchInstallIntent(apkFile);
+    }
+
+    private void launchInstallIntent(File apkFile) {
+        try {
+            Uri apkUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile);
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            String m = e.getMessage();
+            emitUpdateEvent("error", "无法打开安装界面：" + (m == null || m.length() == 0 ? "未知错误" : m));
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (pendingInstallPath != null) {
+            final String path = pendingInstallPath;
+            pendingInstallPath = null;
+            File f = new File(path);
+            if (!f.exists()) {
+                emitUpdateEvent("error", "更新文件已不存在，请重新下载");
+                return;
+            }
+            boolean canInstall = true;
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                try {
+                    canInstall = getPackageManager().canRequestPackageInstalls();
+                } catch (Exception e) {
+                    canInstall = false;
+                }
+            }
+            if (canInstall) {
+                startInstallApk(f);
+            } else {
+                emitUpdateEvent("error", "未允许安装未知应用，已取消本次更新（授权后可稍后重试）");
+            }
         }
     }
 

@@ -72,7 +72,7 @@
     var app = MF.app;
     container.textContent = '';
     container.appendChild(ui.loading('加载中…'));
-    var forms = [], drafts = [], outbox = [], lastAt = '', lastSummary = '';
+    var forms = [], drafts = [], outbox = [], units = [], lastAt = '', lastSummary = '';
     if (store.hasDb()) {
       try {
         var res = await Promise.all([
@@ -80,13 +80,15 @@
           store.getAll('drafts'),
           store.getAll('outbox'),
           store.kvGet('last_sync_at', ''),
-          store.kvGet('last_sync_summary', '')
+          store.kvGet('last_sync_summary', ''),
+          store.getAll('units')
         ]);
         forms = res[0] || [];
         drafts = res[1] || [];
         outbox = res[2] || [];
         lastAt = res[3] || '';
         lastSummary = res[4] || '';
+        units = res[5] || [];
       } catch (e) {
         if (!app.isCurrent(seq)) return;
         container.textContent = '';
@@ -111,6 +113,11 @@
       var x = String(a.updated_at || ''), y = String(b.updated_at || '');
       return x < y ? 1 : (x > y ? -1 : 0);
     });
+    var localUnitNames = [];
+    for (var lui = 0; lui < units.length; lui++) {
+      var lun = util.trim(units[lui] && units[lui].name != null ? String(units[lui].name) : '');
+      if (lun && localUnitNames.indexOf(lun) < 0) localUnitNames.push(lun);
+    }
     var draftCountByForm = {};
     for (var dc = 0; dc < drafts.length; dc++) {
       var fid = drafts[dc].form_id || '';
@@ -200,6 +207,32 @@
           var qUsed = Number(f.quota_used) || 0;
           var quotaFull = qLimit > 0 && qUsed >= qLimit;
           if (qLimit > 0) tags.appendChild(h('span', 'chip' + (quotaFull ? ' chip-draft' : ''), '已填报 ' + qUsed + '/' + qLimit + (quotaFull ? '（已满）' : '')));
+          var uq = f.unit_quota || null;
+          var uqOn = !!(uq && uq.enabled);
+          var uqPer = Math.max(1, Math.floor(Number(uq && uq.per_unit) || 1));
+          var uqList = [];
+          if (uqOn) {
+            if (Array.isArray(uq.units) && uq.units.length) uqList = uq.units.map(function (x) { return String(x); });
+            else uqList = localUnitNames.slice();
+          }
+          var uqUsedMap = (uqOn && uq.used && typeof uq.used === 'object') ? uq.used : {};
+          var uqFilled = 0, uqFullCount = 0, uqAnyUsed = 0;
+          Object.keys(uqUsedMap).forEach(function (k) { if ((Number(uqUsedMap[k]) || 0) > 0) uqAnyUsed++; });
+          if (uqOn) {
+            for (var uqi = 0; uqi < uqList.length; uqi++) {
+              var nu = Number(uqUsedMap[uqList[uqi]]) || 0;
+              if (nu > 0) uqFilled++;
+              if (nu >= uqPer) uqFullCount++;
+            }
+            if (uqList.length) {
+              var uqAllFull = uqFullCount >= uqList.length;
+              tags.appendChild(h('span', 'chip' + (uqAllFull ? ' chip-draft' : ''), '单位 ' + uqFilled + '/' + uqList.length + (uqAllFull ? '（已填满）' : '')));
+            } else {
+              tags.appendChild(h('span', 'chip', '单位配额 · 已填 ' + uqAnyUsed + ' 家'));
+            }
+          }
+          var unitFull = uqOn && uqList.length > 0 && uqFullCount >= uqList.length;
+          var blocked = quotaFull || unitFull;
           if (draftCountByForm[f.id]) tags.appendChild(h('span', 'chip chip-draft', '有草稿 ' + draftCountByForm[f.id]));
           card.appendChild(tags);
           var foot = h('div', 'fc-foot-row');
@@ -207,12 +240,16 @@
             foot.appendChild(h('span', 'fc-foot-hint', '名额已满（每人限 ' + qLimit + ' 份）'));
             card.disabled = true;
             card.style.opacity = '0.62';
+          } else if (unitFull) {
+            foot.appendChild(h('span', 'fc-foot-hint', '所有单位均已填满（每单位限 ' + uqPer + ' 份）'));
+            card.disabled = true;
+            card.style.opacity = '0.62';
           } else {
             foot.appendChild(h('span', 'fc-foot-hint', '点击填写'));
           }
           foot.appendChild(h('span', 'fc-foot-arrow', '›'));
           card.appendChild(foot);
-          if (!quotaFull) {
+          if (!blocked) {
             card.addEventListener('click', function () {
               app.navigate('#/fill?form=' + encodeURIComponent(f.id));
             });
@@ -680,15 +717,28 @@
     textarea.placeholder = '把管理员发来的表单 JSON 粘贴到这里…';
     textarea.setAttribute('spellcheck', 'false');
     card2.appendChild(textarea);
-    /* 从链接拉取：GitHub 私库 raw / api.github.com contents 链接、对象存储等 */
+    /* 从链接拉取：支持单个表单 JSON 与云端 bundle（GitHub 公开 raw / 私库 API / 发布链接等） */
+    function toGithubApiUrl(u) {
+      try {
+        var m = /^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(.+)$/i.exec(u);
+        if (!m) return u;
+        var rest = m[3].split('/');
+        var branchEnc = rest.shift() || 'main';
+        var branch = branchEnc;
+        try { branch = decodeURIComponent(branchEnc); } catch (e0) { branch = branchEnc; }
+        return 'https://api.github.com/repos/' + m[1] + '/' + m[2] + '/contents/' + rest.join('/') + '?ref=' + encodeURIComponent(branch);
+      } catch (e1) { return u; }
+    }
     var urlInp = h('input', 'inp');
     urlInp.type = 'url';
-    urlInp.placeholder = '或粘贴表单 JSON 链接（GitHub 私库 raw / API 链接等）';
+    urlInp.placeholder = '或粘贴表单 JSON / 云端 bundle 链接（GitHub raw / API / 默认云端地址）';
     card2.appendChild(urlInp);
     var urlTok = h('input', 'inp');
     urlTok.type = 'password';
-    urlTok.placeholder = '访问令牌（可选；GitHub 私库填只读 PAT）';
+    urlTok.placeholder = '访问令牌（可选；私库填只读 PAT，仅保存在本机）';
     card2.appendChild(urlTok);
+    var urlHint = h('div', 'set-hint', '默认地址来自上次使用 / 队站主程序 / APK 内置；私有仓库需填只读令牌（填了令牌会自动改用 GitHub API 拉取）。');
+    card2.appendChild(urlHint);
     var urlBtn = h('button', 'btn btn-ghost btn-block', '从链接拉取');
     urlBtn.type = 'button';
     urlBtn.addEventListener('click', function () {
@@ -697,17 +747,26 @@
       if (!/^https?:\/\//i.test(u)) { MF.ui.toast('链接需以 http:// 或 https:// 开头', 'err'); return; }
       urlBtn.disabled = true;
       urlBtn.textContent = '拉取中…';
-      var headers = {};
       var tok = util.trim(urlTok.value);
-      if (tok) headers['Authorization'] = 'Bearer ' + tok;
-      if (u.indexOf('api.github.com') >= 0) headers['Accept'] = 'application/vnd.github.raw';
-      fetch(u, { headers: headers }).then(function (resp) {
+      try {
+        localStorage.setItem('fill_import_url', u);
+        localStorage.setItem('fill_import_token', tok);
+      } catch (e0) { /* 忽略本机存储失败 */ }
+      var headers = {};
+      var fetchUrl = u;
+      if (tok) {
+        headers['Authorization'] = 'Bearer ' + tok;
+        if (/raw\.githubusercontent\.com/i.test(u)) fetchUrl = toGithubApiUrl(u);
+      }
+      if (fetchUrl.indexOf('api.github.com') >= 0) headers['Accept'] = 'application/vnd.github.raw';
+      fetch(fetchUrl, { headers: headers }).then(function (resp) {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         return resp.text();
       }).then(function (txt) {
         textarea.value = txt;
-        try { textarea.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { /* 忽略 */ }
-        parseBtn.click();
+        hidePreview();
+        fileName = '';
+        return doPreview(txt, 'link');
       }).catch(function (e) {
         MF.ui.toast('拉取失败：' + util.errMsg(e), 'err');
       }).then(function () {
@@ -716,6 +775,31 @@
       });
     });
     card2.appendChild(urlBtn);
+    /* 默认云端地址 / 令牌预填：上次使用 → 队站主程序云端设置 → APK 内置（window.XFDefaultCloudUrl / Token） */
+    var savedImportUrl = '';
+    var savedImportTok = '';
+    try {
+      savedImportUrl = String(localStorage.getItem('fill_import_url') || '').trim();
+      savedImportTok = String(localStorage.getItem('fill_import_token') || '').trim();
+    } catch (e2) { savedImportUrl = ''; savedImportTok = ''; }
+    function applyImportDefaults(st) {
+      var defUrl = '';
+      var defTok = '';
+      try { defUrl = String(window.XFDefaultCloudUrl || '').trim(); } catch (e0) { defUrl = ''; }
+      try { defTok = String(window.XFDefaultCloudToken || '').trim(); } catch (e1) { defTok = ''; }
+      var stUrl = (st && st.cloud_url) ? String(st.cloud_url).trim() : '';
+      if (!urlInp.value) urlInp.value = savedImportUrl || stUrl || defUrl || '';
+      if (!urlTok.value) urlTok.value = savedImportTok || defTok || '';
+    }
+    if (store.hasDb()) {
+      applyImportDefaults(null);
+      try {
+        store.kvGet('station', null).then(function (st) {
+          if (!app.isCurrent(seq)) return;
+          if (!savedImportUrl && st && st.cloud_url) urlInp.value = String(st.cloud_url);
+        }, function () {});
+      } catch (eSt) { /* 忽略 */ }
+    }
     var parseBtn = h('button', 'btn btn-primary btn-block', '解析预览');
     parseBtn.type = 'button';
     card2.appendChild(parseBtn);
@@ -729,6 +813,12 @@
       current = null;
       previewBox.textContent = '';
       previewBox.className = 'imp-preview-box';
+    }
+
+    function sourceLabel(source) {
+      if (source === 'file') return '文件' + (fileName ? '（' + fileName + '）' : '');
+      if (source === 'link') return '链接拉取';
+      return '粘贴';
     }
 
     function paintPreview(plan, source, info) {
@@ -753,7 +843,7 @@
       if (plan.hasFile) atts.push('含附件');
       addRow('图片/附件', atts.length ? atts.join('、') : '无');
       addRow('单位数', plan.unitCount + ' 个');
-      addRow('来源', source === 'file' ? ('文件' + (fileName ? '（' + fileName + '）' : '')) : '粘贴');
+      addRow('来源', sourceLabel(source));
       addRow('表单 ID', plan.form.id);
       card.appendChild(grid);
 
@@ -771,8 +861,55 @@
       previewBox.appendChild(card);
     }
 
+    function paintBundlePreview(cur) {
+      previewBox.textContent = '';
+      previewBox.className = 'imp-preview-box has-content';
+      var b = cur.bundle;
+      var card = h('div', 'card imp-preview');
+      var head = h('div', 'imp-head');
+      head.appendChild(h('div', 'imp-name', '云端表单包' + (b.station ? '（' + b.station + '）' : '')));
+      var canN = 0;
+      for (var ci = 0; ci < cur.plans.length; ci++) {
+        if (cur.plans[ci].info.canImport) canN++;
+      }
+      head.appendChild(h('span', 'badge ' + (canN ? 'badge-ok' : 'badge-muted'), canN ? ('可导入 ' + canN + ' 个') : '已是最新'));
+      card.appendChild(head);
+
+      var grid = h('div', 'imp-grid');
+      function addRow(label, value) {
+        grid.appendChild(h('div', 'imp-grid-label', label));
+        grid.appendChild(h('div', 'imp-grid-val', value));
+      }
+      addRow('表单数', cur.plans.length + ' 个');
+      addRow('单位数', ((b.units || []).length) + ' 个');
+      if (b.exported_at) addRow('导出时间', util.formatTime ? util.formatTime(b.exported_at) : String(b.exported_at));
+      addRow('来源', sourceLabel(cur.source));
+      for (var i = 0; i < cur.plans.length; i++) {
+        var item = cur.plans[i];
+        var label = '表单 ' + (i + 1);
+        var val = (item.plan.form.name || '未命名表单') + ' v' + item.plan.form.version + ' · ' + item.info.text;
+        if (item.plan.form.unit_quota && item.plan.form.unit_quota.enabled) {
+          val += ' · 每单位限 ' + (Number(item.plan.form.unit_quota.per_unit) || 1) + ' 份';
+        }
+        addRow(label, val);
+      }
+      card.appendChild(grid);
+      card.appendChild(h('div', 'imp-note ' + (canN ? 'imp-note-ok' : 'imp-note-warn'),
+        canN ? '确认后按版本导入可更新的表单，并合并单位库快照（仅保存在本机）；旧版本快照仍保留。' : '本机已是最新版本，无需重复导入。'));
+
+      var doBtn = h('button', 'btn btn-primary btn-block', canN ? ('确认导入 ' + canN + ' 个表单') : '无需导入');
+      doBtn.type = 'button';
+      doBtn.disabled = !canN;
+      doBtn.addEventListener('click', function () {
+        if (!current) return;
+        doImportBundle(current, doBtn);
+      });
+      card.appendChild(doBtn);
+      previewBox.appendChild(card);
+    }
+
     async function doPreview(text, source) {
-      var res = MF.importer.parseFormText(text, source);
+      var res = MF.importer.parseAnyText(text, source);
       if (!res.ok) {
         hidePreview();
         var eb = h('div', 'card imp-err');
@@ -782,11 +919,24 @@
         ui.toast(res.message, 'err');
         return;
       }
+      if (res.bundle) {
+        var plans = [];
+        for (var bi = 0; bi < res.bundle.plans.length; bi++) {
+          var bplan = res.bundle.plans[bi];
+          var blocal = null;
+          try { blocal = await store.get('forms', bplan.form.id); } catch (eB) { blocal = null; }
+          plans.push({ plan: bplan, info: MF.importer.comparePlan(bplan, blocal) });
+        }
+        if (!app.isCurrent(seq)) return;
+        current = { kind: 'bundle', bundle: res.bundle, plans: plans, source: source };
+        paintBundlePreview(current);
+        return;
+      }
       var local = null;
       try { local = await store.get('forms', res.plan.form.id); } catch (e) { local = null; }
       if (!app.isCurrent(seq)) return;
       var info = MF.importer.comparePlan(res.plan, local);
-      current = { plan: res.plan, source: source };
+      current = { kind: 'single', plan: res.plan, source: source };
       paintPreview(res.plan, source, info);
     }
 
@@ -815,6 +965,48 @@
           await store.putMany('units', plan.units); /* 同名覆盖，其余保留 */
         }
         ui.toast('导入成功：' + plan.form.name + ' v' + plan.form.version, 'ok');
+        app.navigate('#/home');
+      } catch (e) {
+        ui.toast('导入失败：' + util.errMsg(e), 'err');
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
+
+    async function doImportBundle(cur, btn) {
+      btn.disabled = true;
+      var oldText = btn.textContent;
+      btn.textContent = '导入中…';
+      try {
+        var b = cur.bundle;
+        var now = util.isoWithOffset(new Date());
+        var n = 0;
+        var latestCount = 0;
+        for (var i = 0; i < cur.plans.length; i++) {
+          var item = cur.plans[i];
+          var local = null;
+          try { local = await store.get('forms', item.plan.form.id); } catch (e) { local = null; }
+          var info = MF.importer.comparePlan(item.plan, local);
+          if (!info.canImport) {
+            latestCount++;
+            continue;
+          }
+          var src = cur.source === 'file' ? 'file' : (cur.source === 'link' ? 'cloud' : 'code');
+          var rec = Object.assign({}, item.plan.form, { withdrawn: false, source: src, updated_at: now });
+          await store.put('forms', rec);
+          await store.put('form_versions', MF.importer.snapshotOf(item.plan.form));
+          n++;
+        }
+        if (b.units && b.units.length) {
+          await store.putMany('units', b.units); /* 同名覆盖，其余保留 */
+        }
+        if (!n) {
+          ui.toast('没有可导入的表单（本机已是最新）', 'info');
+          btn.disabled = false;
+          btn.textContent = oldText;
+          return;
+        }
+        ui.toast('已导入 ' + n + ' 个表单' + (b.units && b.units.length ? ('，单位库 ' + b.units.length + ' 家') : ''), 'ok');
         app.navigate('#/home');
       } catch (e) {
         ui.toast('导入失败：' + util.errMsg(e), 'err');

@@ -338,6 +338,10 @@
       version: Number(form.version) || 1,
       hash: form.hash == null ? '' : String(form.hash),
       published_at: form.published_at == null ? '' : String(form.published_at),
+      auto_sync: form.auto_sync === false ? false : true,
+      quota_limit: Math.max(0, Math.floor(Number(form.quota_limit) || 0)),
+      quota_used: Math.max(0, Math.floor(Number(form.quota_used) || 0)),
+      unit_quota: (form.unit_quota && typeof form.unit_quota === 'object') ? JSON.parse(JSON.stringify(form.unit_quota)) : null,
       fields: Array.isArray(form.fields) ? form.fields : []
     };
   };
