@@ -36,5 +36,6 @@ android {
 dependencies {
     implementation 'androidx.webkit:webkit:1.11.0'
     implementation 'androidx.core:core:1.13.1'
-    implementation 'com.google.zxing:core:3.5.3'
+    // ZXing core 3.5.3（Apache-2.0）内置为本地 jar，避免 CI 解析 Maven Central 时被 429 限流
+    implementation files('libs/zxing-core-3.5.3.jar')
 }
