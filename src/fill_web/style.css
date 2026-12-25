@@ -47,10 +47,10 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 
 /* ---------- 布局 ---------- */
 .view { max-width: 760px; margin: 0 auto; padding: 68px 12px 26px 12px; min-height: 100vh; }
-body.route-home .view, body.route-outbox .view, body.route-synced .view, body.route-import .view, body.route-settings .view { padding-bottom: 86px; }
+body.route-home .view, body.route-outbox .view, body.route-synced .view { padding-bottom: 86px; }
 body.route-fill .view { padding-bottom: 102px; }
-body.route-detail .view { padding-bottom: 30px; }
-body.route-fill #tabbar, body.route-detail #tabbar { display: none; }
+body.route-detail .view, body.route-import .view, body.route-settings .view, body.route-units .view { padding-bottom: 30px; }
+body.route-fill #tabbar, body.route-detail #tabbar, body.route-import #tabbar, body.route-settings #tabbar, body.route-units #tabbar { display: none; }
 .page { width: 100%; }
 
 /* ---------- 底部导航 ---------- */
@@ -549,4 +549,29 @@ body.route-messages .view { padding-bottom: 30px; }
 .badge-form { background: #fff4e0; color: #b45309; }
 .badge-announce { background: #ede9fe; color: #6d28d9; }
 .cloud-check-btn { display: flex; width: 100%; margin-top: 10px; min-height: 42px; font-size: 14px; }
+
+/* ---------- v2.2.12：记录状态配色（绿=已同步 / 黄=退回待编辑 / 蓝=待同步）、单位库、二级页面 ---------- */
+.badge-blue { background: #e3edff; color: #1a56db; }
+.badge-yellow { background: #fef3c7; color: #b45309; }
+.badge-green { background: #def7ec; color: #046c4e; }
+.card.ob-item, .card.sy-item { border-left-width: 4px; }
+.card.st-blue { border-left-color: #2563eb; }
+.card.st-yellow { border-left-color: #f59e0b; }
+.card.st-green { border-left-color: #10b981; }
+.sy-right { display: inline-flex; align-items: center; flex: none; }
+.sy-right .badge { margin-right: 6px; }
+.tb-gear { margin-right: 2px; }
+.home-actions .btn { padding: 0 10px; }
+.unit-item-card { padding: 12px 14px; }
+.u-head { display: flex; align-items: flex-start; justify-content: space-between; }
+.u-name { flex: 1; min-width: 0; font-size: 16px; font-weight: 700; color: #0f1e35; line-height: 1.4; word-break: break-word; margin-right: 8px; }
+.u-chips { flex: none; display: inline-flex; align-items: center; }
+.u-sub { font-size: 13.5px; color: #5b6b82; margin-top: 4px; line-height: 1.5; word-break: break-word; white-space: pre-wrap; }
+.u-acts { display: flex; margin-top: 10px; }
+.u-acts .btn { flex: 1; min-height: 38px; padding: 0 10px; font-size: 14px; }
+.u-acts .btn + .btn { margin-left: 10px; }
+.unit-form-field { margin-bottom: 10px; }
+.unit-form-field .set-label { display: block; margin-bottom: 5px; }
+.units-search { margin-bottom: 10px; }
+.todo-meta-pending { color: #b45309; font-weight: 600; }
 

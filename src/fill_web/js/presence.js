@@ -4,7 +4,7 @@
   var MF = window.MF = window.MF || {};
   var api = MF.api, store = MF.store, ui = MF.ui;
   var HEARTBEAT_MS = 10000;
-  var started = false, timer = null, beating = false, prompting = false, lastPromptId = 0;
+  var started = false, timer = null, beating = false, beatQueued = false, prompting = false, lastPromptId = 0;
 
   function isApk() {
     try { return !!(window.XFNative && typeof window.XFNative.scanPair === 'function'); } catch (e) { return false; }
@@ -40,6 +40,45 @@
   function deviceName() {
     try { return String(navigator.userAgent || 'Web').slice(0, 60); } catch (e) { return 'Web'; }
   }
+
+  /* 当前设备是否已无网络：Web 用 navigator.onLine，APK 再问一次原生 ConnectivityManager */
+  function isNetworkOffline() {
+    try { if (navigator.onLine === false) return true; } catch (e0) { /* 忽略 */ }
+    try {
+      if (window.XFNative && typeof window.XFNative.isNetworkOnline === 'function') {
+        if (window.XFNative.isNetworkOnline() === false) return true;
+      }
+    } catch (e1) { /* 忽略 */ }
+    return false;
+  }
+  function setConn(conn) {
+    try { if (MF.app && MF.app.setConn) MF.app.setConn(conn); } catch (e) { /* 忽略 */ }
+  }
+
+  /* 网络状态变化（浏览器 online/offline 事件、APK 原生 NetworkCallback 回调）：
+     - 断网：立即显示离线；
+     - 恢复联网：立即显示「检测中」并马上心跳检查；队站可达则在线并按需触发自动同步，不可达则回到离线。 */
+  function onNetworkChange(online) {
+    try {
+      var ident = store.pairedIdentity ? store.pairedIdentity() : null;
+      if (!ident) { setConn('unpaired'); return; }
+      if (!online) { setConn('offline'); return; }
+      setConn('checking');
+      setTimeout(function () {
+        beat(true);
+        try {
+          var settings = store.loadSettings();
+          if (settings.auto_sync && MF.sync && !MF.sync.isRunning()) {
+            MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ });
+          }
+        } catch (e1) { /* 忽略 */ }
+        try { if (MF.cloud && MF.cloud.onNetwork) MF.cloud.onNetwork(); } catch (e2) { /* 忽略 */ }
+      }, 30);
+    } catch (e) { /* 忽略 */ }
+  }
+  /* APK 原生网络回调：MainActivity 通过 evaluateJavascript 调用 window.XFNetEvent(true/false) */
+  window.XFNetEvent = function (online) { onNetworkChange(!!online); };
+
   async function pendingCount() {
     try {
       if (!store.hasDb || !store.hasDb()) return 0;
@@ -99,16 +138,32 @@
       window.location.href = url;
     } catch (e2) { /* 忽略 */ }
   }
-  async function beat() {
-    if (beating) return; /* 后台也继续心跳，便于及时收到退回 / 待办提醒与系统通知 */
+  async function beat(force) {
+    if (beating) {
+      if (force) beatQueued = true;
+      return; /* 后台也继续心跳，便于及时收到退回 / 待办提醒与系统通知 */
+    }
     var ident = null;
     try { ident = store.currentIdentity(); } catch (e) { ident = null; }
-    if (!ident || !ident.token) return;
+    if (!ident || !ident.token) {
+      if (ident === null) setConn('unpaired');
+      return;
+    }
     if (!store.hasDb || !store.hasDb()) return;
+    /* 已知无网络（WiFi 已关闭 / 飞行模式）：不再发请求，立即显示离线 */
+    if (isNetworkOffline()) {
+      setConn('offline');
+      return;
+    }
     beating = true;
     try {
       var pending = await pendingCount();
       var resp = await api.heartbeat(ident.server_url, ident.token, { pending: pending, platform: platform(), device_name: deviceName() });
+      setConn('online');
+      /* 本地已完成但尚未回执的待办：借心跳成功顺带发送回执 */
+      if (MF.sync && MF.sync.flushTodoReceipts) {
+        try { MF.sync.flushTodoReceipts(ident).catch(function () { /* 忽略 */ }); } catch (eFl) { /* 忽略 */ }
+      }
       if (resp && resp.station) await saveStation(resp.station);
       if (resp && resp.update) await maybePromptUpdate(resp.update, ident);
       if (resp && resp.pull_request) await handlePull(resp.pull_request, pending);
@@ -144,9 +199,17 @@
         }
       }
     } catch (e2) {
-      /* 离线 / 401 / 同步被关闭等静默，由同步流程处理错误提示 */
+      var st = e2 && e2.status ? e2.status : 0;
+      var code = e2 && e2.code ? String(e2.code) : '';
+      if (st === 0 || code === 'NETWORK' || code === 'TIMEOUT' || code === 'ABORTED') {
+        setConn('offline'); /* 请求失败 / 超时：立即显示离线，等待下次心跳或网络恢复 */
+      }
     } finally {
       beating = false;
+      if (beatQueued) {
+        beatQueued = false;
+        setTimeout(function () { beat(false); }, 30);
+      }
     }
   }
   async function handlePull(req, pendingNow) {
@@ -181,13 +244,30 @@
   function start() {
     if (started) return;
     started = true;
-    setTimeout(function () { beat(); }, 60);
-    timer = setInterval(function () { beat(); }, HEARTBEAT_MS);
-    document.addEventListener('visibilitychange', function () { if (!document.hidden) beat(); });
+    /* 浏览器 / WebView 网络状态事件 */
+    try {
+      window.addEventListener('online', function () { onNetworkChange(true); });
+      window.addEventListener('offline', function () { onNetworkChange(false); });
+    } catch (eNet) { /* 忽略 */ }
+    if (isNetworkOffline()) {
+      var ident0 = store.pairedIdentity ? store.pairedIdentity() : null;
+      setConn(ident0 ? 'offline' : 'unpaired');
+    }
+    setTimeout(function () { beat(false); }, 60);
+    timer = setInterval(function () { beat(false); }, HEARTBEAT_MS);
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) return;
+      if (isNetworkOffline()) {
+        var ident1 = store.pairedIdentity ? store.pairedIdentity() : null;
+        setConn(ident1 ? 'offline' : 'unpaired');
+        return;
+      }
+      beat(true);
+    });
     if (MF.bus) {
-      MF.bus.on('sync:end', function () { setTimeout(function () { beat(); }, 250); });
-      MF.bus.on('identity', function () { lastPromptId = 0; setTimeout(function () { beat(); }, 250); });
+      MF.bus.on('sync:end', function () { setTimeout(function () { beat(false); }, 250); });
+      MF.bus.on('identity', function () { lastPromptId = 0; setTimeout(function () { beat(false); }, 250); });
     }
   }
-  MF.presence = { start: start, beat: beat };
+  MF.presence = { start: start, beat: beat, isNetworkOffline: isNetworkOffline, onNetworkChange: onNetworkChange };
 })();

@@ -346,13 +346,37 @@
     cardSync.appendChild(lastLine);
     page.appendChild(cardSync);
 
+    /* ---------- 单位库入口 ---------- */
+    var cardUnits = h('div', 'card');
+    cardUnits.appendChild(h('div', 'card-title', '单位库'));
+    var unitCountTxt = h('div', 'set-desc', '正在读取单位库…');
+    cardUnits.appendChild(unitCountTxt);
+    cardUnits.appendChild(h('div', 'set-hint', '查看本机单位库（含手动新增的单位）并手动新增单位名录；手动新增的单位在同步时保留，填写单位字段时可直接选择。'));
+    var unitsBtn = h('button', 'btn btn-ghost btn-block', '查看 / 新增单位');
+    unitsBtn.type = 'button';
+    unitsBtn.style.marginTop = '10px';
+    unitsBtn.addEventListener('click', function () { app.navigate('#/units'); });
+    cardUnits.appendChild(unitsBtn);
+    page.appendChild(cardUnits);
+    (async function () {
+      try {
+        var us = store.hasDb() ? await store.getAll('units') : [];
+        var localN = 0;
+        for (var ui = 0; ui < (us || []).length; ui++) if (us[ui] && us[ui].local) localN++;
+        if (!app.isCurrent(seq)) return;
+        unitCountTxt.textContent = '本机共 ' + ((us || []).length) + ' 家单位' + (localN ? ('（其中手动新增 ' + localN + ' 家）') : '');
+      } catch (eU) {
+        if (app.isCurrent(seq)) unitCountTxt.textContent = '读取单位库失败：' + util.errMsg(eU);
+      }
+    })();
+
     /* ---------- 云端自动更新（外网 → GitHub JSON） ---------- */
     var cardCloud = h('div', 'card');
     cardCloud.appendChild(h('div', 'card-title', '云端自动更新（离开局域网时）'));
     var cRow = h('div', 'switch-row');
     var cInfo = h('div', 'switch-info');
     cInfo.appendChild(h('div', 'set-label', '自动检查云端表单与通知'));
-    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）；若 raw.githubusercontent.com 无法访问会自动改走 GitHub API（约 3 分钟/次）：有更新自动拉取新表单、待办通知与云端公告；新表单 / 待办 / 公告会弹窗、写入消息并发送系统通知。'));
+    cInfo.appendChild(h('div', 'set-desc', '约每 30 秒检查 GitHub 仓库中的表单 JSON（地址/令牌取自首页「导入表单」上次填写的链接与令牌，或使用默认仓库）；若 raw.githubusercontent.com 无法访问会自动改走 GitHub API（未配置只读令牌时匿名限流，约 3 分钟/次；配置了令牌仍约 30 秒/次）：有更新自动拉取新表单、待办通知与云端公告；新表单 / 待办 / 公告会弹窗、写入消息并发送系统通知。'));
     cRow.appendChild(cInfo);
     var cLabel = h('label', 'switch');
     var cInput = h('input');
@@ -387,10 +411,10 @@
         var st = await MF.cloud.getStatus();
         var parts = [];
         var url = (st.config && st.config.url) ? st.config.url : '';
-        parts.push(url ? ('云端地址：' + url) : '云端地址：未配置（可在「导入表单」填写链接，或使用 APK 内置默认仓库）');
+        parts.push(url ? ('云端地址：' + url) : '云端地址：未配置（可在首页「导入表单」填写链接，或使用 APK 内置默认仓库）');
         if (st.config && st.config.token) parts.push('已配置访问令牌');
-        if (st.meta && st.meta.transport === 'api') parts.push('拉取方式：GitHub API 回退（约 3 分钟/次）');
-        else if (st.meta && st.meta.transport === 'direct') parts.push('拉取方式：raw 直连');
+        if (st.meta && st.meta.transport === 'api') parts.push((st.config && st.config.token) ? '拉取方式：GitHub API（已配置令牌，约 30 秒/次）' : '拉取方式：GitHub API 回退（匿名，约 3 分钟/次）');
+        else if (st.meta && st.meta.transport === 'direct') parts.push('拉取方式：raw 直连（约 30 秒/次）');
         if (st.meta && st.meta.last_ok_at) parts.push('上次成功：' + util.formatTime(st.meta.last_ok_at));
         if (st.meta && st.meta.checked_at) parts.push('上次检查：' + util.formatTime(st.meta.checked_at));
         if (st.meta && st.meta.error) parts.push('最近错误：' + st.meta.error);

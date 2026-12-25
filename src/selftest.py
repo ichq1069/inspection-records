@@ -611,6 +611,53 @@ def run_selftest(outfile, app_cls=None):
             unit_ids_cleanup.append(u_del["id"])
         result["checks"].append("units_sync_button")
 
+        # 11.1) v2.2.12：单位名录导入 / 导出（携带编号 id，Excel / JSON / CSV）
+        import page_units as _pu
+        _uio_suf = str(int(time.time() * 1000))[-7:]
+        import tempfile as _tempfile_uio
+        _uio_a = db.create_unit("自检名录单位甲_%s" % _uio_suf, "张三", "13800000001", "自检路1号", "备注甲", tags=["宾馆", "重点"])
+        _uio_b = db.create_unit("自检名录单位乙_%s" % _uio_suf, "李四", "13800000002", "自检路2号", "", tags=["餐饮"])
+        unit_ids_cleanup.extend([_uio_a["id"], _uio_b["id"]])
+        _uio_exp = db.export_units()
+        _uio_ea = next(u for u in _uio_exp if u["id"] == _uio_a["id"])
+        assert _uio_ea["name"] == _uio_a["name"] and _uio_ea["tags"] == ["宾馆", "重点"] and _uio_ea["phone"] == "13800000001", "units export fields"
+        _uio_jpath = os.path.join(_tempfile_uio.gettempdir(), "selftest_units_%s.json" % _uio_suf)
+        _uio_xpath = os.path.join(_tempfile_uio.gettempdir(), "selftest_units_%s.xlsx" % _uio_suf)
+        _uio_cpath = os.path.join(_tempfile_uio.gettempdir(), "selftest_units_%s.csv" % _uio_suf)
+        cleanup_files.extend([_uio_jpath, _uio_xpath, _uio_cpath])
+        _pu.write_units_export_file(_uio_jpath, [_uio_ea, next(u for u in _uio_exp if u["id"] == _uio_b["id"])])
+        _uio_jitems = _pu.parse_units_import_file(_uio_jpath)
+        assert len(_uio_jitems) == 2 and _uio_jitems[0]["id"] == _uio_a["id"], "units json export/parse"
+        _uio_items = [
+            {"id": _uio_a["id"], "name": _uio_a["name"], "contact": "张三改", "phone": "13900000001", "address": "自检路1号改", "note": "备注甲改", "tags": ["宾馆", "复查"]},
+            {"name": "自检名录新增_%s" % _uio_suf, "contact": "王五", "phone": "13800000003", "address": "自检路3号", "tags": "餐饮、宾馆"},
+            {"id": _uio_b["id"], "name": _uio_a["name"], "contact": "冲突"},
+            {"name": _uio_b["name"], "phone": "13900000002"},
+            {"id": 99999999, "name": "自检名录不存在编号_%s" % _uio_suf, "contact": "赵六"},
+        ]
+        _uio_res = db.import_units(_uio_items)
+        assert _uio_res["updated"] == 2 and _uio_res["added"] == 2 and _uio_res["skipped"] == 1, "units import stats: %s" % _uio_res
+        assert _uio_res["errors"] and "同名单位" in _uio_res["errors"][0]["message"], "units import conflict error"
+        _uio_a2 = db.get_unit(_uio_a["id"])
+        assert _uio_a2["contact"] == "张三改" and _uio_a2["tags"] == ["宾馆", "复查"] and _uio_a2["phone"] == "13900000001", "units import update by id: %s" % _uio_a2
+        _uio_b2 = db.get_unit(_uio_b["id"])
+        assert _uio_b2["phone"] == "13900000002" and _uio_b2["contact"] == "李四", "units import update by name keeps other fields: %s" % _uio_b2
+        for _uio_nm in ("自检名录新增_%s" % _uio_suf, "自检名录不存在编号_%s" % _uio_suf):
+            _uio_hits = db.list_units(_uio_nm)
+            assert len(_uio_hits) == 1, "units import added by name: %s" % _uio_nm
+            unit_ids_cleanup.append(_uio_hits[0]["id"])
+        _pu.write_units_export_file(_uio_xpath, db.export_units())
+        _uio_xitems = _pu.parse_units_import_file(_uio_xpath)
+        _uio_xa = next(it for it in _uio_xitems if str(it.get("id")) == str(_uio_a["id"]))
+        assert _uio_xa["name"] == _uio_a["name"] and "宾馆" in _uio_xa["tags"], "units xlsx parse: %s" % _uio_xa
+        _pu.write_units_export_file(_uio_cpath, db.export_units())
+        _uio_citems = _pu.parse_units_import_file(_uio_cpath)
+        assert any(str(it.get("id")) == str(_uio_a["id"]) for it in _uio_citems), "units csv parse"
+        _uio_xres = db.import_units([{"id": _uio_xa["id"], "name": _uio_xa["name"], "tags": _uio_xa["tags"], "contact": _uio_xa["contact"], "phone": _uio_xa["phone"], "address": _uio_xa["address"], "note": _uio_xa["note"]}])
+        assert _uio_xres["updated"] == 1 and _uio_xres["added"] == 0, "units xlsx reimport update only"
+        assert getattr(up3, "btn_import", None) is not None and getattr(up3, "btn_export", None) is not None, "units page io buttons"
+        result["checks"].append("units_io_id")
+
         # 11) v1.4.1：登录框版本号与连续点击 10 次进入还原密码页面（输入 root 去除密码）
         import login_dialog as _ldlg
         db.set_password("1234")

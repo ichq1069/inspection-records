@@ -144,21 +144,46 @@
     }
     if (res.units !== null && res.units !== undefined) {
       var units = [];
+      var oldUnits = [];
+      try { oldUnits = (await store.getAll('units')) || []; } catch (eOldU0) { oldUnits = []; }
+      var oldUnitByName = {};
+      var localManualUnits = [];
+      for (var ou = 0; ou < oldUnits.length; ou++) {
+        var ouIt = oldUnits[ou];
+        if (!ouIt || !ouIt.name) continue;
+        oldUnitByName[ouIt.name] = ouIt;
+        if (ouIt.local) localManualUnits.push(ouIt);
+      }
       if (Array.isArray(res.units)) {
         for (var u = 0; u < res.units.length; u++) {
           var it = res.units[u];
           if (!it || typeof it !== 'object') continue;
           var nm = (it.name === null || it.name === undefined) ? '' : util.trim(it.name);
           if (!nm) continue;
-          units.push({
+          var srvUnit = {
             name: nm,
             address: it.address == null ? '' : String(it.address),
             contact: it.contact == null ? '' : String(it.contact),
             phone: it.phone == null ? '' : String(it.phone)
-          });
+          };
+          var prevUnit = oldUnitByName[nm];
+          if (prevUnit && prevUnit.id !== undefined && prevUnit.id !== null) srvUnit.id = prevUnit.id;
+          units.push(srvUnit);
         }
       }
       await store.replaceStore('units', units);
+      /* 保留本机手动新增（local:true）且不在主程序名单中的单位；同名单位以主程序详情为准 */
+      if (localManualUnits.length) {
+        var serverUnitNames = {};
+        for (var sn = 0; sn < units.length; sn++) serverUnitNames[units[sn].name] = true;
+        var keepUnits = [];
+        for (var lu = 0; lu < localManualUnits.length; lu++) {
+          if (!serverUnitNames[localManualUnits[lu].name]) keepUnits.push(localManualUnits[lu]);
+        }
+        if (keepUnits.length) {
+          try { await store.putMany('units', keepUnits); } catch (eKeepU) { /* 忽略 */ }
+        }
+      }
     }
     if (typeof res.units_hash === 'string') {
       await store.kvSet('units_hash', res.units_hash);
@@ -417,18 +442,37 @@
     }
   }
 
-  /* 待办事项同步：拉取待办、识别新待办 / 到期提醒并弹窗 + 系统通知 */
+  /* 待办事项同步：先补发本机尚未发送的完成回执，再拉取待办；保留尚未发出回执的本地完成 / 取消状态；
+     识别新待办 / 到期提醒并弹窗 + 系统通知 */
   async function syncTodos(ident, baseUrl, token, opts) {
     opts = opts || {};
+    try { await flushTodoReceipts(ident, baseUrl, token); } catch (eFl0) { /* 忽略 */ }
     var res = null;
     try {
       res = await api.todos(baseUrl, token);
     } catch (e) {
       return null;
     }
-    var items = Array.isArray(res.items) ? res.items : [];
+    var items = Array.isArray(res.items) ? res.items.map(function (x) { return Object.assign({}, x); }) : [];
     var prev = [];
     try { prev = await store.kvGet('todos', []); } catch (e0) { prev = []; }
+    if (!Array.isArray(prev)) prev = [];
+    /* 服务端仍为未完成但本机有尚未发出的回执（离线标记 / 回执发送失败）：保留本地完成状态，等待下次补发 */
+    for (var pi = 0; pi < prev.length; pi++) {
+      var pIt = prev[pi];
+      if (!pIt || !pIt.done_pending || pIt.id === null || pIt.id === undefined) continue;
+      var pFound = false;
+      for (var mi = 0; mi < items.length; mi++) {
+        if (items[mi] && String(items[mi].id) === String(pIt.id)) {
+          items[mi].done = !!pIt.done;
+          items[mi].done_at = pIt.done ? (pIt.done_at || items[mi].done_at || '') : '';
+          items[mi].done_pending = true;
+          pFound = true;
+          break;
+        }
+      }
+      if (!pFound) items.push(Object.assign({}, pIt));
+    }
     try {
       await store.kvSet('todos', items);
       await store.kvSet('todos_ver', String(res.ver || ''));
@@ -480,29 +524,128 @@
     return items;
   }
 
-  async function setTodoDone(todoId, done) {
-    var ident = store.pairedIdentity() || store.currentIdentity();
-    if (!ident || !ident.token) throw new Error('尚未配对，请先在设置中输入配对码');
-    var baseUrl = baseUrlFor(ident);
-    var res = await api.todoDone(baseUrl, ident.token, todoId, done);
+  /* 待办完成回执补发：把本机已标记完成 / 取消完成但尚未发送的记录逐条发到主程序。
+     离线时完成状态已保存在本机（done_pending），网络恢复 / 心跳 / 同步时自动补发。 */
+  async function flushTodoReceipts(ident, baseUrlOverride, token) {
+    if (!store.hasDb || !store.hasDb()) return { sent: 0, failed: 0, offline: false };
+    var who = ident || store.pairedIdentity() || store.currentIdentity();
+    if (!who || !who.token) return { sent: 0, failed: 0, offline: false };
+    var base = baseUrlOverride || baseUrlFor(who);
     var items = [];
-    try { items = await store.kvGet('todos', []); } catch (e) { items = []; }
-    if (!Array.isArray(items)) items = [];
-    var found = false;
-    for (var i = 0; i < items.length; i++) {
-      if (items[i] && String(items[i].id) === String(todoId)) {
-        items[i].done = !!(res.item ? res.item.done : done);
-        items[i].done_at = res.item && res.item.done_at ? res.item.done_at : (done ? util.isoWithOffset(new Date()) : '');
-        found = true;
+    try { items = await store.kvGet('todos', []); } catch (e0) { items = []; }
+    if (!Array.isArray(items) || !items.length) return { sent: 0, failed: 0, offline: false };
+    var pending = [];
+    for (var p = 0; p < items.length; p++) {
+      if (items[p] && items[p].done_pending && items[p].id !== null && items[p].id !== undefined) pending.push(items[p]);
+    }
+    if (!pending.length) return { sent: 0, failed: 0, offline: false };
+    var sent = 0, failed = 0, changed = false, netOffline = false;
+    for (var i = 0; i < pending.length; i++) {
+      var td = pending[i];
+      try {
+        var res = await api.todoDone(base, token || who.token, td.id, !!td.done);
+        td.done_pending = false;
+        td.done_sync_at = util.isoWithOffset(new Date());
+        td.done_sync_error = '';
+        if (res && res.item) {
+          td.done = !!res.item.done;
+          td.done_at = res.item.done_at || td.done_at || '';
+        }
+        if (res && typeof res.ver === 'string') {
+          try { await store.kvSet('todos_ver', String(res.ver)); } catch (eV) { /* 忽略 */ }
+        }
+        changed = true;
+        sent++;
+      } catch (e) {
+        var st = e && e.status ? e.status : 0;
+        var code = e && e.code ? String(e.code) : '';
+        if (st === 404 || code === 'TODO_NOT_FOUND') {
+          /* 待办已被管理员删除或不再分配给本人：不再重试，保留本地完成记录 */
+          td.done_pending = false;
+          td.done_sync_error = '待办已不存在';
+          changed = true;
+        } else if (st === 401) {
+          failed++;
+          break;
+        } else if (st === 0 || code === 'NETWORK' || code === 'TIMEOUT' || code === 'ABORTED') {
+          failed++;
+          netOffline = true;
+          break;
+        } else {
+          failed++;
+          td.done_sync_error = (e && e.message) ? String(e.message) : '回执发送失败';
+          changed = true;
+        }
       }
     }
-    if (!found && res.item) items.push(res.item);
+    if (changed) {
+      try {
+        await store.kvSet('todos', items);
+        MF.bus.emit('todos', items);
+      } catch (e2) { /* 忽略 */ }
+    }
+    return { sent: sent, failed: failed, offline: netOffline };
+  }
+
+  /* 标记待办完成 / 取消完成：先写入本机（done_pending=true）并立即刷新界面，再尝试马上发送回执；
+     离线或发送失败时不报错，等心跳 / 同步 / 网络恢复时由 flushTodoReceipts 自动补发。 */
+  async function setTodoDone(todoId, done) {
+    var items = [];
+    try { items = await store.kvGet('todos', []); } catch (e0) { items = []; }
+    if (!Array.isArray(items)) items = [];
+    var now = util.isoWithOffset(new Date());
+    var localItem = null;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && String(items[i].id) === String(todoId)) {
+        items[i].done = !!done;
+        items[i].done_at = done ? now : '';
+        items[i].done_pending = true;
+        items[i].done_sync_error = '';
+        localItem = items[i];
+      }
+    }
+    if (!localItem) {
+      localItem = { id: todoId, title: '', content: '', due_at: '', done: !!done, done_at: done ? now : '', done_pending: true, updated_at: now };
+      items.push(localItem);
+    }
+    try { await store.kvSet('todos', items); } catch (e1) { /* 忽略 */ }
+    try { MF.bus.emit('todos', items); } catch (e2) { /* 忽略 */ }
+    var ident = null;
+    try { ident = store.pairedIdentity() || store.currentIdentity(); } catch (e3) { ident = null; }
+    if (!ident || !ident.token) {
+      return { item: localItem, synced: false, local: true, offline: true };
+    }
     try {
-      await store.kvSet('todos', items);
-      await store.kvSet('todos_ver', String(res.ver || ''));
-    } catch (e2) { /* 忽略 */ }
-    try { MF.bus.emit('todos', items); } catch (e3) { /* 忽略 */ }
-    return res.item || null;
+      var res = await api.todoDone(baseUrlFor(ident), ident.token, todoId, done);
+      var latest = [];
+      try { latest = await store.kvGet('todos', items); } catch (e4) { latest = items; }
+      if (!Array.isArray(latest)) latest = items;
+      var hit = false;
+      for (var k = 0; k < latest.length; k++) {
+        if (latest[k] && String(latest[k].id) === String(todoId)) {
+          latest[k].done = res.item ? !!res.item.done : !!done;
+          latest[k].done_at = (res.item && res.item.done_at) ? res.item.done_at : (done ? now : '');
+          latest[k].done_pending = false;
+          latest[k].done_sync_error = '';
+          localItem = latest[k];
+          hit = true;
+        }
+      }
+      if (!hit && res && res.item) {
+        res.item.done_pending = false;
+        latest.push(res.item);
+        localItem = res.item;
+      }
+      try {
+        await store.kvSet('todos', latest);
+        await store.kvSet('todos_ver', String(res.ver || ''));
+      } catch (e5) { /* 忽略 */ }
+      try { MF.bus.emit('todos', latest); } catch (e6) { /* 忽略 */ }
+      return { item: localItem, synced: true, local: false };
+    } catch (e) {
+      /* 离线或服务端暂时失败：本地已完成状态已保留，等待同步 / 心跳补发回执 */
+      return { item: localItem, synced: false, local: true, error: e };
+    }
   }
 
   /* 上传待同步 / 被管理员退回 / 被拒绝的记录 */
@@ -801,6 +944,9 @@
     }
     MF.app.setConn('online');
 
+    /* 2.5 先补发本机待发送的待办完成回执（离线时标记的完成 / 取消完成） */
+    try { await flushTodoReceipts(ident, baseUrl, ident.token); } catch (eTdFl) { /* 忽略 */ }
+
     /* 3. forms/check */
     var localForms = [];
     try { localForms = await store.getAll('forms'); } catch (e) { localForms = []; }
@@ -933,6 +1079,7 @@
     pullMine: pullMine,
     syncTodos: syncTodos,
     setTodoDone: setTodoDone,
+    flushTodoReceipts: flushTodoReceipts,
     isRunning: function () { return !!running; }
   };
 })();

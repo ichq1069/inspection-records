@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.11"
+APP_VERSION = "2.2.12"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -3873,6 +3873,143 @@ def bulk_add_units(lines):
             if len(errors) < 40:
                 errors.append("第 %d 行：%s" % (i + 1, str(e)))
     return {"added": added, "skipped": skipped, "errors": errors}
+
+
+UNITS_EXPORT_FORMAT = "xf-units"
+UNITS_EXPORT_VERSION = 1
+
+
+def export_units():
+    """导出全部单位名录（含数据库 id 与标签），用于 JSON / Excel 批量编辑后再导入。"""
+    out = []
+    for u in list_units():
+        out.append({
+            "id": int(u["id"]),
+            "name": u.get("name") or "",
+            "tags": list(u.get("tags") or []),
+            "contact": u.get("contact") or "",
+            "phone": u.get("phone") or "",
+            "address": u.get("address") or "",
+            "note": u.get("note") or "",
+            "updated_at": u.get("updated_at") or "",
+        })
+    return out
+
+
+def _pick_unit_field(raw, aliases, default):
+    for k in aliases:
+        if k in raw:
+            v = raw.get(k)
+            return "" if v is None else str(v).strip()
+    return default
+
+
+def _pick_unit_tags(raw, default):
+    for k in ("tags", "标签", "单位标签", "tag"):
+        if k in raw:
+            v = raw.get(k)
+            if v is None:
+                return []
+            if isinstance(v, (list, tuple)):
+                return normalize_unit_tags([str(x) for x in v if str(x).strip()])
+            return normalize_unit_tags(str(v))
+    return normalize_unit_tags(list(default or []))
+
+
+def import_units(items):
+    """按编号（id）优先、其次按单位名称匹配导入单位名录。
+
+    items 为字典列表，支持键：id / name / contact / phone / address / note / tags（也兼容中文表头）。
+    规则：
+    - 带 id 且数据库中存在：更新该单位（可改名，但不能与其它单位重名）；
+    - 带 id 但数据库不存在：按名称新增（id 由数据库重新分配）；
+    - 不带 id：按名称匹配已有单位则更新，否则新增；
+    - 字典中未出现的字段保留原值（新单位则为空）。
+    返回 {total, added, updated, skipped, errors: [{row, name, message}], added_names, updated_names}。
+    """
+    added = updated = skipped = total = 0
+    errors = []
+    added_names = []
+    updated_names = []
+    if not isinstance(items, (list, tuple)):
+        items = []
+    with connect() as c:
+        by_id = {}
+        by_name = {}
+        for row in c.execute("SELECT id, name FROM units ORDER BY id").fetchall():
+            by_id[int(row["id"])] = str(row["name"] or "")
+            by_name[str(row["name"] or "")] = int(row["id"])
+
+    def _has_any(raw):
+        for k in ("name", "单位名称", "名称", "id", "编号", "编号(id)", "unit_id", "单位id", "单位ID",
+                  "contact", "联系人", "phone", "联系电话", "电话", "address", "地址", "note", "备注",
+                  "tags", "标签", "单位标签"):
+            v = raw.get(k)
+            if v is not None and str(v).strip() != "":
+                return True
+        return False
+
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            continue
+        if not _has_any(raw):
+            continue
+        total += 1
+        row_no = idx + 1
+        try:
+            name = _pick_unit_field(raw, ("name", "单位名称", "名称"), "").strip()
+            uid_raw = _pick_unit_field(raw, ("id", "编号", "编号(id)", "unit_id", "单位id", "单位ID", "ID"), "")
+            uid = None
+            if uid_raw != "":
+                try:
+                    uid = int(float(str(uid_raw).strip()))
+                except Exception:
+                    uid = None
+            existing = get_unit(uid) if (uid is not None and uid in by_id) else None
+            if existing is None and name:
+                hit_id = by_name.get(name)
+                if hit_id is not None:
+                    existing = get_unit(hit_id)
+            if existing is None:
+                if not name:
+                    raise ValueError("缺少单位名称")
+                tags = _pick_unit_tags(raw, [])
+                contact = _pick_unit_field(raw, ("contact", "联系人"), "")
+                phone = _pick_unit_field(raw, ("phone", "联系电话", "电话"), "")
+                address = _pick_unit_field(raw, ("address", "地址"), "")
+                note = _pick_unit_field(raw, ("note", "备注"), "")
+                created = create_unit(name, contact, phone, address, note, tags=tags)
+                by_id[int(created["id"])] = created["name"]
+                by_name[created["name"]] = int(created["id"])
+                added += 1
+                added_names.append(created["name"])
+            else:
+                new_name = name or existing.get("name") or ""
+                if not new_name:
+                    raise ValueError("缺少单位名称")
+                other_id = by_name.get(new_name)
+                if other_id is not None and int(other_id) != int(existing["id"]):
+                    raise ValueError("已存在同名单位：%s" % new_name)
+                tags = _pick_unit_tags(raw, existing.get("tags") or [])
+                contact = _pick_unit_field(raw, ("contact", "联系人"), existing.get("contact") or "")
+                phone = _pick_unit_field(raw, ("phone", "联系电话", "电话"), existing.get("phone") or "")
+                address = _pick_unit_field(raw, ("address", "地址"), existing.get("address") or "")
+                note = _pick_unit_field(raw, ("note", "备注"), existing.get("note") or "")
+                saved = update_unit(int(existing["id"]), new_name, contact, phone, address, note, tags=tags)
+                if new_name != str(existing.get("name") or ""):
+                    by_name.pop(str(existing.get("name") or ""), None)
+                by_id[int(saved["id"])] = saved["name"]
+                by_name[saved["name"]] = int(saved["id"])
+                updated += 1
+                updated_names.append(saved["name"])
+        except Exception as e:
+            skipped += 1
+            if len(errors) < 60:
+                errors.append({"row": row_no,
+                               "name": str(raw.get("name") or raw.get("单位名称") or raw.get("名称") or ""),
+                               "message": str(e)})
+    return {"total": total, "added": added, "updated": updated, "skipped": skipped,
+            "errors": errors, "added_names": added_names, "updated_names": updated_names}
 
 
 # ---------------------------------------------------------------------------

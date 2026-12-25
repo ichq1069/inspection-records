@@ -3,7 +3,7 @@
   'use strict';
   var MF = window.MF = window.MF || {};
   var util = MF.util, store = MF.store, api = MF.api;
-  var POLL_MS = 60000;
+  var POLL_MS = 30000; /* raw 直连 / 已配置令牌的 GitHub API：约 30 秒检查一次 */
   var API_POLL_MS = 180000; /* 回退到 api.github.com 匿名拉取时降低频率，避免触发每小时 60 次限流 */
   var started = false, timer = null, checking = false, lastTickTs = 0;
 
@@ -219,7 +219,8 @@
           created_at: (prev && prev.created_at) || bt.updated_at || now,
           updated_at: bt.updated_at || '',
           done: !!(prev && prev.done),
-          done_at: (prev && prev.done_at) || ''
+          done_at: (prev && prev.done_at) || '',
+          done_pending: !!(prev && prev.done_pending)
         };
         mergedTodos.push(rec);
         var same = prev && String(prev.updated_at || '') === String(bt.updated_at || '') && String(prev.title || '') === String(rec.title) && String(prev.content || '') === String(rec.content) && String(prev.due_at || '') === String(rec.due_at);
@@ -236,8 +237,8 @@
         }
       }
       try {
-        var beforeSig = localTodos.map(function (t) { return String(t && t.id) + '@' + String((t && t.updated_at) || '') + '@' + (t && t.done ? 1 : 0); }).sort().join('|');
-        var afterSig = mergedTodos.map(function (t) { return String(t.id) + '@' + String(t.updated_at || '') + '@' + (t.done ? 1 : 0); }).sort().join('|');
+        var beforeSig = localTodos.map(function (t) { return String(t && t.id) + '@' + String((t && t.updated_at) || '') + '@' + (t && t.done ? 1 : 0) + '@' + (t && t.done_pending ? 1 : 0); }).sort().join('|');
+        var afterSig = mergedTodos.map(function (t) { return String(t.id) + '@' + String(t.updated_at || '') + '@' + (t.done ? 1 : 0) + '@' + (t.done_pending ? 1 : 0); }).sort().join('|');
         if (beforeSig !== afterSig) {
           await store.kvSet('todos', mergedTodos);
           try { MF.bus.emit('todos', mergedTodos); } catch (eTb) { /* 忽略 */ }
@@ -287,6 +288,7 @@
     try {
       var fetched = await fetchCloudText(cfg.url, cfg.token, !!(meta && meta.transport === 'api'));
       meta.transport = fetched.transport;
+      meta.auth = !!cfg.token;
       var res = MF.importer.parseAnyText(fetched.text, 'link');
       if (!res.ok || !res.bundle) {
         throw new Error('云端 JSON 不是有效的表单包（' + ((res && res.message) || '缺少 xf-fill-bundle 结构') + '）');
@@ -317,6 +319,7 @@
       meta.checked_at = now;
       meta.error = util.errMsg(e);
       meta.url = cfg.url;
+      meta.auth = !!cfg.token;
       try { await store.kvSet('cloud_meta', meta); } catch (eM4) { /* 忽略 */ }
       return { ok: false, error: util.errMsg(e), meta: meta };
     } finally {
@@ -334,7 +337,9 @@
       if (!ident) return;
       var meta = {};
       try { meta = (await store.kvGet('cloud_meta', {})) || {}; } catch (eM) { meta = {}; }
-      var interval = (meta && meta.transport === 'api') ? API_POLL_MS : POLL_MS;
+      var cfg = await getConfig();
+      /* 匿名 GitHub API 仍有每小时 60 次限制，保留较长间隔；raw 直连或带令牌 API 按 30 秒 */
+      var interval = (meta && meta.transport === 'api' && !cfg.token) ? API_POLL_MS : POLL_MS;
       if (!force && lastTickTs && (Date.now() - lastTickTs) < interval - 2000) return;
       await check(false);
     } catch (e) { /* 静默：状态记录在 cloud_meta */ }
@@ -348,13 +353,18 @@
     try {
       document.addEventListener('visibilitychange', function () {
         if (document.hidden) return;
-        if (Date.now() - lastTickTs < 30000) return;
+        if (Date.now() - lastTickTs < 15000) return;
         tick(true);
       });
     } catch (e) { /* 忽略 */ }
     if (MF.bus) {
       MF.bus.on('identity', function () { setTimeout(function () { tick(true); }, 1800); });
     }
+  }
+
+  /* 网络恢复（连上 WiFi）时由 presence 调用：立即检查一次云端更新 */
+  function onNetwork() {
+    try { tick(true); } catch (e) { /* 忽略 */ }
   }
 
   async function getStatus() {
@@ -370,6 +380,7 @@
     getConfig: getConfig,
     getStatus: getStatus,
     mergeUnitsPreserve: mergeUnitsPreserve,
+    onNetwork: onNetwork,
     isChecking: function () { return checking; }
   };
 })();

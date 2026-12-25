@@ -8,6 +8,11 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkInfo;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
@@ -63,6 +68,8 @@ public class MainActivity extends Activity {
     private String pendingNotifTag = "";
     private boolean notifPermissionAsked = false;
     private int notifSeq = 0;
+    private ConnectivityManager connMgr;
+    private ConnectivityManager.NetworkCallback netCallback;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -88,6 +95,7 @@ public class MainActivity extends Activity {
 
         // 仅暴露一个「扫码配对」方法给页面（APK 设置页的「扫码配对」按钮调用）
         webView.addJavascriptInterface(new ScanBridge(), "XFNative");
+        registerNetworkMonitor();
 
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                 .setDomain(ASSET_DOMAIN)
@@ -195,6 +203,82 @@ public class MainActivity extends Activity {
         webView.loadUrl(START_URL);
     }
 
+    /** 当前是否有可用网络（WiFi / 移动数据）；查询失败时按有网处理，避免误报离线 */
+    private boolean isNetworkOnlineNative() {
+        try {
+            if (connMgr == null) {
+                connMgr = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            }
+            if (connMgr == null) {
+                return true;
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                Network n = connMgr.getActiveNetwork();
+                if (n == null) {
+                    return false;
+                }
+                NetworkCapabilities c = connMgr.getNetworkCapabilities(n);
+                return c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            } else {
+                NetworkInfo ni = connMgr.getActiveNetworkInfo();
+                return ni != null && ni.isConnected();
+            }
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /** 通过 evaluateJavascript 通知页面网络变化：window.XFNetEvent(true/false) */
+    private void emitNetEvent(final boolean online) {
+        try {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (webView == null) {
+                            return;
+                        }
+                        webView.evaluateJavascript("window.XFNetEvent && window.XFNetEvent(" + (online ? "true" : "false") + ");", null);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** 监听系统网络变化：连上 WiFi / 断开 WiFi 时立即通知页面更新在线状态并自动检查 */
+    private void registerNetworkMonitor() {
+        try {
+            connMgr = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (connMgr == null) {
+                return;
+            }
+            netCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    emitNetEvent(isNetworkOnlineNative());
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    emitNetEvent(isNetworkOnlineNative());
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    boolean ok = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    emitNetEvent(ok && isNetworkOnlineNative());
+                }
+            };
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            connMgr.registerNetworkCallback(req, netCallback);
+        } catch (Exception ignored) {
+        }
+    }
+
     private boolean acceptsImage(WebChromeClient.FileChooserParams params) {
         try {
             String[] types = params.getAcceptTypes();
@@ -247,6 +331,12 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        /** 页面查询当前是否有可用网络（WiFi / 移动数据） */
+        @JavascriptInterface
+        public boolean isNetworkOnline() {
+            return isNetworkOnlineNative();
         }
 
         /** 发送 Android 系统通知（待办事项 / 记录退回 / 到期提醒）；Android 13+ 首次会请求通知权限 */
@@ -655,10 +745,21 @@ public class MainActivity extends Activity {
             webView.onResume();
         }
         resumePendingInstall();
+        try {
+            emitNetEvent(isNetworkOnlineNative());
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
     protected void onDestroy() {
+        try {
+            if (connMgr != null && netCallback != null) {
+                connMgr.unregisterNetworkCallback(netCallback);
+            }
+        } catch (Exception ignored) {
+        }
+        netCallback = null;
         if (webView != null) {
             try {
                 webView.stopLoading();

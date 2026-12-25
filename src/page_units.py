@@ -1,9 +1,126 @@
 # -*- coding: utf-8 -*-
 """单位库页面：维护常用单位，供表单下拉单选 / 下拉多选字段引用。"""
+import json
+import os
+import time
 import tkinter as tk
 
 import db
 import tkutil as T
+
+UNIT_XLSX_HEADERS = ("编号(id)", "单位名称", "标签", "联系人", "联系电话", "地址", "备注")
+
+
+def build_units_export_json(units=None):
+    units = db.export_units() if units is None else units
+    return {
+        "format": "xf-units",
+        "version": 1,
+        "exported_at": db.now_str(),
+        "count": len(units),
+        "units": units,
+    }
+
+
+def write_units_export_file(path, units=None):
+    """按扩展名导出单位名录（.json / .xlsx / .csv），携带数据库编号 id，便于批量编辑后导回。"""
+    units = db.export_units() if units is None else units
+    ext = os.path.splitext(path or "")[1].lower()
+    if ext == ".json":
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(build_units_export_json(units), fh, ensure_ascii=False, indent=1)
+    elif ext in (".xlsx", ".xlsm"):
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "单位名录"
+        ws.append(list(UNIT_XLSX_HEADERS))
+        for ci in range(1, len(UNIT_XLSX_HEADERS) + 1):
+            cell = ws.cell(row=1, column=ci)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="1A56DB")
+            cell.alignment = Alignment(horizontal="center")
+        for u in units:
+            ws.append([u.get("id"), u.get("name") or "", "、".join(u.get("tags") or []),
+                       u.get("contact") or "", u.get("phone") or "", u.get("address") or "", u.get("note") or ""])
+        for i, w in enumerate((10, 30, 24, 12, 16, 34, 24), start=1):
+            ws.column_dimensions[chr(64 + i)].width = w
+        ws.freeze_panes = "A2"
+        wb.save(path)
+    elif ext == ".csv":
+        import csv
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(list(UNIT_XLSX_HEADERS))
+            for u in units:
+                w.writerow([u.get("id"), u.get("name") or "", "、".join(u.get("tags") or []),
+                            u.get("contact") or "", u.get("phone") or "", u.get("address") or "", u.get("note") or ""])
+    else:
+        raise ValueError("仅支持导出 .json / .xlsx / .csv 文件")
+    return {"ok": True, "path": path, "count": len(units)}
+
+
+def parse_units_import_file(path):
+    """解析单位名录导入文件（.json / .xlsx / .xlsm / .csv / .txt），返回字典列表。"""
+    ext = os.path.splitext(path or "")[1].lower()
+    if ext == ".json":
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        try:
+            data = json.loads(raw.decode("utf-8-sig"))
+        except Exception as e:
+            raise ValueError("JSON 文件解析失败：%s" % str(e)[:80])
+        if isinstance(data, dict):
+            units = data.get("units")
+            if units is None:
+                units = data.get("单位名录")
+            if units is None:
+                raise ValueError("JSON 文件中未找到单位名录（应为 {\"units\": [...]} 或单位数组）")
+        elif isinstance(data, list):
+            units = data
+        else:
+            raise ValueError("JSON 文件内容不是有效的单位名录")
+        if not isinstance(units, list):
+            raise ValueError("单位名录格式不正确（应为数组）")
+        return [u for u in units if isinstance(u, dict)]
+    with open(path, "rb") as fh:
+        content = fh.read()
+    import excel_io
+    table = excel_io.parse_table(path, content)
+    headers = table.get("headers") or []
+    rows = table.get("rows") or []
+
+    def map_header(h):
+        s = str(h or "").strip().lower().replace(" ", "").replace("（", "(").replace("）", ")")
+        if s in ("id", "编号", "编号(id)", "unit_id", "单位id", "单位编号"):
+            return "id"
+        if s in ("name", "单位名称", "名称", "单位"):
+            return "name"
+        if s in ("tags", "标签", "单位标签", "tag"):
+            return "tags"
+        if s in ("contact", "联系人"):
+            return "contact"
+        if s in ("phone", "联系电话", "电话", "手机"):
+            return "phone"
+        if s in ("address", "地址"):
+            return "address"
+        if s in ("note", "备注"):
+            return "note"
+        return s
+
+    keys = [map_header(h) for h in headers]
+    if "name" not in keys and "id" not in keys:
+        raise ValueError("未识别到「编号(id)」或「单位名称」列，请使用主程序导出的单位名录模板（表头：编号(id)、单位名称、标签、联系人、联系电话、地址、备注）")
+    out = []
+    for r in rows:
+        item = {}
+        for i, k in enumerate(keys):
+            if not k:
+                continue
+            item[k] = r[i] if i < len(r) else ""
+        out.append(item)
+    return out
 
 
 class UnitDialog:
@@ -475,6 +592,15 @@ class UnitsPage:
         self.btn_sync = T.button(head, "从记录同步", self.on_sync_from_records)
         self.btn_sync.pack(side="right", anchor="n", padx=(0, 8))
 
+        io_bar = tk.Frame(self.frame, bg=bg)
+        io_bar.pack(fill="x", pady=(0, 10))
+        tk.Label(io_bar, text="导入 / 导出单位名录：携带编号 id（Excel / JSON / CSV），按编号匹配更新，无编号按名称匹配新增",
+                 bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(side="left")
+        self.btn_export = T.button(io_bar, "导出名录", self.on_export, small=True)
+        self.btn_export.pack(side="right")
+        self.btn_import = T.button(io_bar, "导入名录", self.on_import, small=True)
+        self.btn_import.pack(side="right", padx=(0, 8))
+
         card = T.card(self.frame)
         card.pack(fill="both", expand=True)
         bar = tk.Frame(card, bg=panel)
@@ -583,6 +709,55 @@ class UnitsPage:
             T.toast(self.app.root, "已从记录同步 %d 个新单位" % n, "success")
         else:
             T.toast(self.app.root, "记录中的单位都已在单位库中", "info")
+        self.reload()
+        return res
+
+    def on_export(self):
+        units = db.export_units()
+        if not units:
+            T.show_warning(self.app.root, "导出单位名录", "单位库为空，暂无可导出的单位。")
+            return None
+        path = T.ask_save_path(self.app.root, "导出单位名录（携带编号 id）",
+                               "单位名录_%s.xlsx" % time.strftime("%Y%m%d"), "xlsx")
+        if not path:
+            return None
+        try:
+            res = write_units_export_file(path, units)
+        except Exception as e:
+            T.show_error(self.app.root, "导出失败", "导出单位名录时发生错误：%s" % e)
+            return None
+        T.toast(self.app.root, "已导出 %d 个单位到：%s" % (len(units), path), "success")
+        return res
+
+    def on_import(self):
+        path = T.ask_open_path(self.app.root, "导入单位名录（Excel / JSON / CSV）", ["xlsx", "json"])
+        if not path:
+            return None
+        try:
+            items = parse_units_import_file(path)
+        except Exception as e:
+            T.show_error(self.app.root, "导入失败", "读取单位名录文件失败：%s" % e)
+            return None
+        if not items:
+            T.toast(self.app.root, "文件中没有可导入的单位", "info")
+            return {"total": 0, "added": 0, "updated": 0, "skipped": 0, "errors": []}
+        try:
+            res = db.import_units(items)
+        except Exception as e:
+            T.show_error(self.app.root, "导入失败", "导入单位名录时发生错误：%s" % e)
+            return None
+        msg = "导入完成：新增 %d 个，更新 %d 个" % (res.get("added", 0), res.get("updated", 0))
+        if res.get("skipped"):
+            msg += "，跳过 %d 个" % res.get("skipped")
+        if res.get("errors"):
+            lines = []
+            for e in (res.get("errors") or [])[:12]:
+                lines.append("第 %s 行%s：%s" % (e.get("row"), ("（%s）" % e.get("name")) if e.get("name") else "", e.get("message")))
+            if res.get("skipped", 0) > len(res.get("errors") or []):
+                lines.append("…其余错误已省略")
+            T.show_warning(self.app.root, "部分单位未导入", msg + "\n\n" + "\n".join(lines))
+        else:
+            T.toast(self.app.root, msg, "success")
         self.reload()
         return res
 

@@ -225,8 +225,12 @@
     var impBtn = h('button', 'btn btn-ghost', '导入表单');
     impBtn.type = 'button';
     impBtn.addEventListener('click', function () { app.navigate('#/import'); });
+    var unitsBtn = h('button', 'btn btn-ghost', '单位库');
+    unitsBtn.type = 'button';
+    unitsBtn.addEventListener('click', function () { app.navigate('#/units'); });
     actions.appendChild(syncBtn);
     actions.appendChild(impBtn);
+    actions.appendChild(unitsBtn);
     page.appendChild(actions);
 
     /* 草稿列表（含已撤回表单的草稿，仍可进入） */
@@ -610,11 +614,14 @@
             tt.appendChild(h('span', 'ob-name', name));
             tt.appendChild(h('span', 'ver', 'v' + (Number(rec.form_version) || 1)));
             top.appendChild(tt);
-            var bText = rec.revise ? '修改已同步' : '待同步';
-            var bCls = rec.revise ? 'badge-info' : 'badge-pending';
-            if (rec.status === 'uploading') { bText = '同步中'; bCls = 'badge-uploading'; }
-            else if (rec.status === 'returned') { bText = '管理员退回'; bCls = 'badge-rejected'; }
-            else if (rec.status === 'rejected') { bText = '被拒绝'; bCls = 'badge-rejected'; }
+            /* 状态配色：蓝=待同步（含同步中 / 修改待同步），黄=管理员退回或拒收后待编辑 */
+            var bText = rec.revise ? '修改待同步' : '待同步';
+            var bCls = 'badge-blue';
+            var stCls = 'st-blue';
+            if (rec.status === 'uploading') { bText = '同步中'; bCls = 'badge-blue'; stCls = 'st-blue'; }
+            else if (rec.status === 'returned') { bText = '已退回 · 待编辑'; bCls = 'badge-yellow'; stCls = 'st-yellow'; }
+            else if (rec.status === 'rejected') { bText = '被拒绝 · 待修改'; bCls = 'badge-yellow'; stCls = 'st-yellow'; }
+            card.className = 'card ob-item ' + stCls;
             top.appendChild(h('span', 'badge ' + bCls, bText));
             card.appendChild(top);
             var oRecTitle = recTitles['o:' + rec.record_uid] || '';
@@ -704,14 +711,17 @@
           page.appendChild(sWrap);
           for (var si = 0; si < sGroup.items.length; si++) {
             (function (rec) {
-            var card = h('button', 'card sy-item');
+            var card = h('button', 'card sy-item st-green');
             card.type = 'button';
             var top = h('div', 'sy-top');
             var tt = h('div', 'ob-title');
             tt.appendChild(h('span', 'ob-name', rec.form_name || '未知表单'));
             tt.appendChild(h('span', 'ver', 'v' + (Number(rec.form_version) || 1)));
             top.appendChild(tt);
-            top.appendChild(h('span', 'sy-no', rec.record_id !== null && rec.record_id !== undefined ? ('#' + rec.record_id) : '#—'));
+            var sRight = h('span', 'sy-right');
+            sRight.appendChild(h('span', 'badge badge-green', '已同步'));
+            sRight.appendChild(h('span', 'sy-no', rec.record_id !== null && rec.record_id !== undefined ? ('#' + rec.record_id) : '#—'));
+            top.appendChild(sRight);
             card.appendChild(top);
             var sRecTitle = recTitles['s:' + rec.record_uid] || '';
             if (sRecTitle) {
@@ -1022,13 +1032,16 @@
 
     function toggleTodo(td, btn) {
       if (!td || btn.disabled) return;
-      if (!store.pairedIdentity()) { ui.toast('尚未配对，无法提交完成状态', 'info'); return; }
       var target = !td.done;
       btn.disabled = true;
-      btn.textContent = target ? '保存中…' : '保存中…';
-      MF.sync.setTodoDone(td.id, target).then(function () {
+      btn.textContent = '保存中…';
+      MF.sync.setTodoDone(td.id, target).then(function (r) {
         try { if (MF.notices && MF.notices.markTodoRead) MF.notices.markTodoRead(td.id); } catch (eTm) { /* 忽略 */ }
-        ui.toast(target ? '已完成待办：' + (td.title || '') : '已取消完成，待办恢复为未完成', 'ok');
+        if (r && r.synced) {
+          ui.toast(target ? '已完成待办：' + (td.title || '') : '已取消完成，待办恢复为未完成', 'ok');
+        } else {
+          ui.toast((target ? '已完成待办：' : '已取消完成：') + (td.title || '') + '，已保存在本地，将在同步时自动发送', 'ok', 3200);
+        }
         app.rerender();
       }).catch(function (e) {
         ui.toast('更新待办失败：' + util.errMsg(e), 'err');
@@ -1071,8 +1084,8 @@
           });
           var top = h('div', 'todo-top');
           top.appendChild(h('div', 'todo-title', td.title || '待办事项'));
-          var badgeTxt = td.done ? '已完成' : (td.due_at && td.due_at < today ? '已逾期' : (td.due_at === today ? '今天截止' : '待办'));
-          var badgeCls = td.done ? 'badge-ok' : (td.due_at && td.due_at <= today ? 'badge-rejected' : 'badge-pending');
+          var badgeTxt = td.done ? (td.done_pending ? '已完成 · 待同步' : '已完成') : (td.due_at && td.due_at < today ? '已逾期' : (td.due_at === today ? '今天截止' : '待办'));
+          var badgeCls = td.done ? (td.done_pending ? 'badge-yellow' : 'badge-ok') : (td.due_at && td.due_at <= today ? 'badge-rejected' : 'badge-pending');
           top.appendChild(h('span', 'badge ' + badgeCls, badgeTxt));
           card.appendChild(top);
           if (td.content) card.appendChild(h('div', 'todo-content', String(td.content)));
@@ -1081,9 +1094,12 @@
           if (td.done && td.done_at) metas.push('完成时间：' + (util.formatTime(td.done_at) || '—'));
           if (!metas.length) metas.push(td.done ? '已完成' : '未设置截止日期');
           card.appendChild(h('div', 'todo-meta', metas.join(' · ')));
+          if (td.done && td.done_pending) {
+            card.appendChild(h('div', 'todo-meta todo-meta-pending', '完成状态已保存在本机，回到队站网络同步时自动发送回执'));
+          }
           var btn = h('button', 'btn ' + (td.done ? 'btn-ghost' : 'btn-primary') + ' todo-btn', td.done ? '取消完成' : '标记完成');
           btn.type = 'button';
-          btn.disabled = !paired;
+          btn.disabled = false;
           btn.addEventListener('click', function () { toggleTodo(td, btn); });
           card.appendChild(btn);
           secT.appendChild(card);
@@ -1256,7 +1272,7 @@
       var odata = flattenSearchData(or.data || {});
       var ost = or.status === 'returned' ? '管理员退回' : (or.status === 'rejected' ? '被拒绝' : (or.revise ? '修改已同步（待同步）' : '待同步'));
       entries.push({
-        group: 'outbox', groupLabel: '待同步', badgeCls: 'badge-pending',
+        group: 'outbox', groupLabel: '待同步', badgeCls: 'badge-blue',
         title: oname || '未知表单',
         meta: 'v' + (Number(or.form_version) || 1) + ' · ' + ost + ' · 填报 ' + (util.formatTime(or.filled_at) || '—'),
         dataText: odata,
@@ -1423,6 +1439,199 @@
       try { inp.focus(); } catch (e) {}
     });
     runSearch();
+  };
+
+  /* ================= 单位库（查看 / 搜索 / 手动新增本机单位） ================= */
+
+  var unitFilter = '';
+
+  function unitMatches(u, q) {
+    if (!q) return true;
+    var s = [u.name, u.address, u.contact, u.phone, u.note].map(function (x) { return String(x == null ? '' : x); }).join('\n').toLowerCase();
+    return s.indexOf(q) >= 0;
+  }
+
+  MF.views.units = async function (container, params, seq) {
+    var app = MF.app;
+    container.textContent = '';
+    container.appendChild(ui.loading('加载中…'));
+    if (!store.hasDb()) {
+      if (!app.isCurrent(seq)) return;
+      container.textContent = '';
+      var np = h('div', 'page');
+      np.appendChild(emptyCard('!', '本机数据未打开', '请先在「设置」中配对，打开本机数据空间后再查看与维护单位库。', [
+        { text: '去设置', cls: 'btn-primary', onClick: function () { app.navigate('#/settings'); } }
+      ]));
+      container.appendChild(np);
+      return;
+    }
+    var units = [];
+    try {
+      units = (await store.getAll('units')) || [];
+    } catch (e) {
+      if (!app.isCurrent(seq)) return;
+      container.textContent = '';
+      var ep = h('div', 'page');
+      ep.appendChild(ui.errorBox('读取单位库失败：' + util.errMsg(e), '重试', function () { app.rerender(); }));
+      container.appendChild(ep);
+      return;
+    }
+    if (!app.isCurrent(seq)) return;
+    units = units.filter(function (u) { return !!(u && u.name); });
+    units.sort(function (a, b) {
+      var x = String(a.name || ''), y = String(b.name || '');
+      try { return x.localeCompare(y, 'zh-Hans-CN'); } catch (e0) { return x < y ? -1 : (x > y ? 1 : 0); }
+    });
+    var localCount = 0;
+    for (var i = 0; i < units.length; i++) if (units[i].local) localCount++;
+
+    container.textContent = '';
+    var page = h('div', 'page');
+    var head = h('div', 'page-head');
+    var hl = h('div', 'ph-left');
+    hl.appendChild(h('div', 'ph-title', '单位库'));
+    hl.appendChild(h('div', 'ph-sub', '共 ' + units.length + ' 家' + (localCount ? (' · 手动新增 ' + localCount + ' 家') : '') + ' · 手动新增的单位同步时会保留'));
+    head.appendChild(hl);
+    var addBtn = h('button', 'btn btn-primary ph-btn', '新增单位');
+    addBtn.type = 'button';
+    addBtn.addEventListener('click', function () { openUnitForm(null); });
+    head.appendChild(addBtn);
+    page.appendChild(head);
+
+    var searchWrap = h('div', 'units-search');
+    var searchInp = h('input', 'inp');
+    searchInp.type = 'search';
+    searchInp.placeholder = '搜索单位名称 / 地址 / 联系人 / 电话';
+    searchInp.value = unitFilter;
+    searchWrap.appendChild(searchInp);
+    page.appendChild(searchWrap);
+
+    var listBox = h('div', 'unit-list-box');
+    page.appendChild(listBox);
+
+    function openUnitForm(existing) {
+      var sheet = ui.openSheet(existing ? '编辑单位' : '新增单位');
+      var body = sheet.body;
+      body.appendChild(h('div', 'set-hint', '手动新增的单位只保存在本机（标记「手动」），填写表单时可直接选择；同步和云端更新不会覆盖它，提交包含该单位的记录后主程序会自动收录。'));
+      function field(label, id, value, placeholder, required) {
+        var wrap = h('div', 'unit-form-field set-field');
+        var lb = h('label', 'set-label', label + (required ? ' *' : ''));
+        lb.setAttribute('for', id);
+        wrap.appendChild(lb);
+        var inp = h('input', 'inp');
+        inp.id = id;
+        inp.type = 'text';
+        inp.placeholder = placeholder || '';
+        inp.value = value || '';
+        wrap.appendChild(inp);
+        body.appendChild(wrap);
+        return inp;
+      }
+      var nameInp = field('单位名称', 'unitName', existing ? existing.name : '', '请输入单位名称（必填）', true);
+      var contactInp = field('联系人', 'unitContact', existing ? (existing.contact || '') : '', '选填');
+      var phoneInp = field('联系电话', 'unitPhone', existing ? (existing.phone || '') : '', '选填');
+      var addrInp = field('地址', 'unitAddress', existing ? (existing.address || '') : '', '选填');
+      var errBox = h('div', 'set-result err');
+      body.appendChild(errBox);
+      var saveBtn = h('button', 'btn btn-primary btn-block', existing ? '保存修改' : '保存单位');
+      saveBtn.type = 'button';
+      body.appendChild(saveBtn);
+      saveBtn.addEventListener('click', async function () {
+        if (saveBtn.disabled) return;
+        var name = util.trim(nameInp.value);
+        if (!name) { errBox.textContent = '请输入单位名称'; try { nameInp.focus(); } catch (e0) { /* 忽略 */ } return; }
+        if (name.length > 60) { errBox.textContent = '单位名称不能超过 60 个字'; return; }
+        var oldName = existing ? String(existing.name || '') : '';
+        for (var x = 0; x < units.length; x++) {
+          var other = units[x];
+          if (!other || !other.name) continue;
+          if (other.name === name && other.name !== oldName) {
+            errBox.textContent = '单位库中已存在同名单位：' + name;
+            return;
+          }
+        }
+        var rec = {
+          name: name,
+          id: existing && existing.id !== undefined ? existing.id : null,
+          address: util.trim(addrInp.value),
+          contact: util.trim(contactInp.value),
+          phone: util.trim(phoneInp.value),
+          note: existing && existing.note ? String(existing.note) : '',
+          local: true,
+          updated_at: util.isoWithOffset(new Date())
+        };
+        saveBtn.disabled = true;
+        try {
+          if (existing && oldName && oldName !== name) await store.del('units', oldName);
+          await store.put('units', rec);
+          sheet.close();
+          ui.toast(existing ? '已保存单位「' + name + '」' : '已新增单位「' + name + '」', 'ok');
+          app.rerender();
+        } catch (e) {
+          saveBtn.disabled = false;
+          errBox.textContent = '保存失败：' + util.errMsg(e);
+        }
+      });
+    }
+
+    function paintList() {
+      listBox.textContent = '';
+      var q = util.trim(unitFilter).toLowerCase();
+      var shown = [];
+      for (var k = 0; k < units.length; k++) {
+        if (unitMatches(units[k], q)) shown.push(units[k]);
+      }
+      if (!shown.length) {
+        listBox.appendChild(h('div', 'card empty-search', q ? ('没有找到与「' + util.trim(unitFilter) + '」匹配的单位') : '单位库为空：可点「新增单位」手动添加，或回到队站网络同步主程序单位库。'));
+        return;
+      }
+      for (var j = 0; j < shown.length; j++) {
+        (function (u) {
+          var card = h('div', 'card unit-item-card');
+          var hd = h('div', 'u-head');
+          hd.appendChild(h('div', 'u-name', u.name));
+          var chips = h('span', 'u-chips');
+          if (u.local) chips.appendChild(h('span', 'badge badge-blue', '手动'));
+          hd.appendChild(chips);
+          card.appendChild(hd);
+          var subs = [];
+          if (u.address) subs.push('地址：' + u.address);
+          var l2 = [];
+          if (u.contact) l2.push('联系人：' + u.contact);
+          if (u.phone) l2.push('电话：' + u.phone);
+          if (l2.length) subs.push(l2.join(' · '));
+          if (u.note) subs.push('备注：' + u.note);
+          if (subs.length) card.appendChild(h('div', 'u-sub', subs.join('\n')));
+          if (u.local) {
+            var acts = h('div', 'u-acts');
+            var editBtn = h('button', 'btn btn-ghost', '编辑');
+            editBtn.type = 'button';
+            editBtn.addEventListener('click', function () { openUnitForm(u); });
+            acts.appendChild(editBtn);
+            var delBtn = h('button', 'btn btn-danger-ghost', '删除');
+            delBtn.type = 'button';
+            delBtn.addEventListener('click', function () {
+              if (!window.confirm('确定删除手动新增的单位「' + u.name + '」吗？\n已填写保存的记录不受影响。')) return;
+              store.del('units', u.name).then(function () {
+                ui.toast('已删除单位「' + u.name + '」', 'ok');
+                app.rerender();
+              }).catch(function (e) {
+                ui.toast('删除失败：' + util.errMsg(e), 'err');
+              });
+            });
+            acts.appendChild(delBtn);
+            card.appendChild(acts);
+          }
+          listBox.appendChild(card);
+        })(shown[j]);
+      }
+    }
+    searchInp.addEventListener('input', function () {
+      unitFilter = searchInp.value || '';
+      paintList();
+    });
+    paintList();
+    container.appendChild(page);
   };
 
   /* ================= 导入表单 ================= */

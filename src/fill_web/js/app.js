@@ -42,7 +42,7 @@
       }
     }
     var name = path || 'home';
-    if (['home', 'fill', 'outbox', 'synced', 'records', 'search', 'detail', 'import', 'settings', 'messages'].indexOf(name) < 0) name = 'home';
+    if (['home', 'fill', 'outbox', 'synced', 'records', 'search', 'detail', 'import', 'settings', 'messages', 'units'].indexOf(name) < 0) name = 'home';
     return { name: name, params: params };
   }
 
@@ -69,7 +69,7 @@
 
   var ROUTE_TITLES = {
     home: '队员填报', records: '我的记录', outbox: '我的记录', synced: '我的记录', search: '搜索',
-    import: '导入表单', settings: '设置', detail: '记录详情', fill: '填写表单', messages: '待办与消息'
+    import: '导入表单', settings: '设置', units: '单位库', detail: '记录详情', fill: '填写表单', messages: '待办与消息'
   };
 
   function paintTitle(name) {
@@ -82,7 +82,7 @@
   function paintNav(name) {
     var active = name;
     if (name === 'detail' || name === 'outbox' || name === 'synced') active = 'records';
-    else if (name === 'fill' || name === 'messages') active = 'home';
+    else if (name === 'fill' || name === 'messages' || name === 'import' || name === 'settings' || name === 'units') active = 'home';
     var tabs = document.querySelectorAll('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       var n = tabs[i].getAttribute('data-nav');
@@ -141,8 +141,13 @@
     document.body.className = 'route-' + r.name;
     var back = $('btnBack');
     if (back) {
-      if (r.name === 'fill' || r.name === 'detail' || r.name === 'messages') back.classList.remove('hidden');
+      if (r.name === 'fill' || r.name === 'detail' || r.name === 'messages' || r.name === 'import' || r.name === 'settings' || r.name === 'units') back.classList.remove('hidden');
       else back.classList.add('hidden');
+    }
+    var gear = $('btnSettings');
+    if (gear) {
+      if (r.name === 'settings' || r.name === 'fill' || r.name === 'detail') gear.classList.add('hidden');
+      else gear.classList.remove('hidden');
     }
     paintTopbar();
     paintNav(r.name);
@@ -209,7 +214,7 @@
       navigate('#/records?tab=synced');
       return;
     }
-    if (r.name === 'messages') {
+    if (r.name === 'messages' || r.name === 'import' || r.name === 'settings' || r.name === 'units') {
       navigate('#/home');
       return;
     }
@@ -264,6 +269,8 @@
     if (back) back.addEventListener('click', onBack);
     var msgBtn = $('btnMsg');
     if (msgBtn) msgBtn.addEventListener('click', function () { navigate('#/messages'); });
+    var gearBtn = $('btnSettings');
+    if (gearBtn) gearBtn.addEventListener('click', function () { navigate('#/settings'); });
     var tabs = document.querySelectorAll('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       (function (tab) {
@@ -289,7 +296,7 @@
     MF.bus.on('sync:end', function () {
       state.syncing = false;
       state.syncProgress = null;
-      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced' || state.route.name === 'records' || state.route.name === 'search') {
+      if (state.route.name === 'home' || state.route.name === 'outbox' || state.route.name === 'synced' || state.route.name === 'records' || state.route.name === 'search' || state.route.name === 'units') {
         renderRoute();
       }
       refreshBadge();
@@ -299,7 +306,7 @@
     MF.bus.on('todos', function () { refreshMsgBadge(); });
     MF.bus.on('cloud:update', function () {
       try { refreshBadge(); refreshMsgBadge(); } catch (eCb) { /* 忽略 */ }
-      if (['home', 'records', 'messages', 'import', 'search'].indexOf(state.route.name) >= 0) renderRoute();
+      if (['home', 'records', 'messages', 'import', 'search', 'units'].indexOf(state.route.name) >= 0) renderRoute();
     });
     MF.bus.on('identity', function () { paintTopbar(); refreshMsgBadge(); });
   }
