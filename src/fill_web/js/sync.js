@@ -480,6 +480,7 @@
       await store.kvSet('todos', items);
       await store.kvSet('todos_ver', String(res.ver || ''));
     } catch (e1) { /* 忽略 */ }
+    try { if (MF.notices && MF.notices.markDoneTodoRead) await MF.notices.markDoneTodoRead(); } catch (eDm) { /* 忽略 */ }
     var seenMap = {};
     try { seenMap = (await store.kvGet('todo_seen', {})) || {}; } catch (e2) { seenMap = {}; }
     if (!seenMap || typeof seenMap !== 'object') seenMap = {};
@@ -613,6 +614,9 @@
     }
     try { await store.kvSet('todos', items); } catch (e1) { /* 忽略 */ }
     try { MF.bus.emit('todos', items); } catch (e2) { /* 忽略 */ }
+    if (done) {
+      try { if (MF.notices && MF.notices.markTodoRead) await MF.notices.markTodoRead(todoId); } catch (eMk) { /* 忽略 */ }
+    }
     var ident = null;
     try { ident = store.pairedIdentity() || store.currentIdentity(); } catch (e3) { ident = null; }
     if (!ident || !ident.token) {
@@ -644,6 +648,9 @@
         await store.kvSet('todos_ver', String(res.ver || ''));
       } catch (e5) { /* 忽略 */ }
       try { MF.bus.emit('todos', latest); } catch (e6) { /* 忽略 */ }
+      if (done) {
+        try { if (MF.notices && MF.notices.markTodoRead) await MF.notices.markTodoRead(todoId); } catch (eMk2) { /* 忽略 */ }
+      }
       return { item: localItem, synced: true, local: false };
     } catch (e) {
       /* 离线或服务端暂时失败：本地已完成状态已保留，等待同步 / 心跳补发回执 */

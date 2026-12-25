@@ -1055,6 +1055,7 @@
       container.appendChild(np);
       return;
     }
+    try { if (MF.notices && MF.notices.markDoneTodoRead) await MF.notices.markDoneTodoRead(); } catch (eMdr) { /* 忽略 */ }
     var todos = [], notices = [];
     try {
       var res = await Promise.all([store.kvGet('todos', []), MF.notices.load()]);
@@ -1081,6 +1082,12 @@
     for (var ni = 0; ni < notices.length; ni++) if (!notices[ni].read) unread++;
     var today = util.todayStr();
     var paired = !!store.pairedIdentity();
+    var doneCount = todos.length - undone;
+    var savedTab = (MF.state && (MF.state.messagesTodoTab === 'done' || MF.state.messagesTodoTab === 'undone')) ? MF.state.messagesTodoTab : '';
+    var todoTab = savedTab || ((undone > 0 || doneCount === 0) ? 'undone' : 'done');
+    if (todoTab === 'undone' && undone === 0 && doneCount > 0) todoTab = 'done';
+    else if (todoTab === 'done' && doneCount === 0 && undone > 0) todoTab = 'undone';
+    if (MF.state) MF.state.messagesTodoTab = todoTab;
 
     function syncTodosNow(btn) {
       if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
@@ -1136,11 +1143,33 @@
     }
 
     var secT = h('div', 'sec');
-    secT.appendChild(h('div', 'sec-title', '待办事项（未完成 ' + undone + ' / 共 ' + todos.length + '）'));
+    secT.appendChild(h('div', 'sec-title', '待办事项（未完成 ' + undone + ' / 已完成 ' + doneCount + ' / 共 ' + todos.length + '）'));
     if (!todos.length) {
       secT.appendChild(h('div', 'card empty-search', '暂无待办事项。管理员在主程序「队员填报 → 待办事项」发布后会同步到这里，并弹窗 / 系统通知提醒。'));
     } else {
-      for (var i = 0; i < todos.length; i++) {
+      var tabBar = h('div', 'seg-tabs todo-tabs');
+      var tabDefs = [['undone', '未完成（' + undone + '）'], ['done', '已完成（' + doneCount + '）']];
+      for (var tbi = 0; tbi < tabDefs.length; tbi++) {
+        (function (def) {
+          var tb = h('button', 'seg-tab' + (todoTab === def[0] ? ' on' : ''), def[1]);
+          tb.type = 'button';
+          tb.setAttribute('data-todo-tab', def[0]);
+          tb.addEventListener('click', function () {
+            if (MF.state) MF.state.messagesTodoTab = def[0];
+            app.rerender();
+          });
+          tabBar.appendChild(tb);
+        })(tabDefs[tbi]);
+      }
+      secT.appendChild(tabBar);
+      var shownTodos = [];
+      for (var ti2 = 0; ti2 < todos.length; ti2++) {
+        if (todoTab === 'done' ? !!todos[ti2].done : !todos[ti2].done) shownTodos.push(todos[ti2]);
+      }
+      if (!shownTodos.length) {
+        secT.appendChild(h('div', 'card empty-search', todoTab === 'done' ? '还没有已完成的待办事项。' : '没有未完成的待办事项。'));
+      }
+      for (var i = 0; i < shownTodos.length; i++) {
         (function (td) {
           var card = h('div', 'card todo-item' + (td.done ? ' is-done' : ''));
           card.addEventListener('click', function (ev) {
@@ -1171,7 +1200,7 @@
           btn.addEventListener('click', function () { toggleTodo(td, btn); });
           card.appendChild(btn);
           secT.appendChild(card);
-        })(todos[i]);
+        })(shownTodos[i]);
       }
     }
     page.appendChild(secT);
@@ -1885,7 +1914,7 @@
     urlTok.type = 'password';
     urlTok.placeholder = '访问令牌（可选；私库填只读 PAT，仅保存在本机）';
     card2.appendChild(urlTok);
-    var urlHint = h('div', 'set-hint', '默认地址来自上次使用 / 队站主程序 / APK 内置；私有仓库需填只读令牌（填了令牌会自动改用 GitHub API 拉取）。');
+    var urlHint = h('div', 'set-hint', '默认地址来自上次使用 / 队站主程序 / APK 内置；团队默认仓库优先使用 APK 内置访问令牌，自定义私库可填只读令牌（令牌加密保存在本机，填了令牌会自动改用 GitHub API 拉取）。');
     card2.appendChild(urlHint);
     var urlBtn = h('button', 'btn btn-ghost btn-block', '从链接拉取');
     urlBtn.type = 'button';
@@ -1898,7 +1927,7 @@
       var tok = util.trim(urlTok.value);
       try {
         localStorage.setItem('fill_import_url', u);
-        localStorage.setItem('fill_import_token', tok);
+        localStorage.setItem('fill_import_token', util.encodeCloudToken(tok));
       } catch (e0) { /* 忽略本机存储失败 */ }
       var headers = {};
       var fetchUrl = u;
@@ -1928,7 +1957,7 @@
     var savedImportTok = '';
     try {
       savedImportUrl = String(localStorage.getItem('fill_import_url') || '').trim();
-      savedImportTok = String(localStorage.getItem('fill_import_token') || '').trim();
+      savedImportTok = util.decodeCloudToken(localStorage.getItem('fill_import_token') || '');
     } catch (e2) { savedImportUrl = ''; savedImportTok = ''; }
     function applyImportDefaults(st) {
       var defUrl = '';
@@ -1936,8 +1965,12 @@
       try { defUrl = String(window.XFDefaultCloudUrl || '').trim(); } catch (e0) { defUrl = ''; }
       try { defTok = String(window.XFDefaultCloudToken || '').trim(); } catch (e1) { defTok = ''; }
       var stUrl = (st && st.cloud_url) ? String(st.cloud_url).trim() : '';
-      if (!urlInp.value) urlInp.value = savedImportUrl || stUrl || defUrl || '';
-      if (!urlTok.value) urlTok.value = savedImportTok || defTok || '';
+      var curUrl = urlInp.value || savedImportUrl || stUrl || defUrl || '';
+      if (!urlInp.value) urlInp.value = curUrl;
+      if (!urlTok.value) {
+        var useDef = defTok && (!curUrl || (!!defUrl && util.sameCloudTarget(curUrl, defUrl)) || (!!stUrl && util.sameCloudTarget(curUrl, stUrl)));
+        urlTok.value = useDef ? defTok : (savedImportTok || defTok || '');
+      }
     }
     if (store.hasDb()) {
       applyImportDefaults(null);

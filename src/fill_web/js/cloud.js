@@ -27,7 +27,7 @@
     var savedUrl = '', savedTok = '';
     try {
       savedUrl = String(localStorage.getItem('fill_import_url') || '').trim();
-      savedTok = String(localStorage.getItem('fill_import_token') || '').trim();
+      savedTok = util.decodeCloudToken(localStorage.getItem('fill_import_token') || '');
     } catch (e) { savedUrl = ''; savedTok = ''; }
     var station = null;
     try { if (store.hasDb()) station = await store.kvGet('station', null); } catch (e2) { station = null; }
@@ -35,7 +35,14 @@
     var defUrl = '', defTok = '';
     try { defUrl = String(window.XFDefaultCloudUrl || '').trim(); } catch (e3) { defUrl = ''; }
     try { defTok = String(window.XFDefaultCloudToken || '').trim(); } catch (e4) { defTok = ''; }
-    return { url: savedUrl || stUrl || defUrl || '', token: savedTok || defTok || '' };
+    var targetUrl = savedUrl || stUrl || defUrl || '';
+    var useTok = savedTok || defTok || '';
+    if (defTok) {
+      /* APK 内置默认令牌：团队默认仓库（含本机旧令牌保存的同一地址）优先使用内置令牌，避免误填的旧令牌继续生效 */
+      var isTeamUrl = !targetUrl || (!!defUrl && util.sameCloudTarget(targetUrl, defUrl)) || (!!stUrl && util.sameCloudTarget(targetUrl, stUrl));
+      if (isTeamUrl) useTok = defTok;
+    }
+    return { url: targetUrl, token: useTok };
   }
 
   async function fetchOnce(url, headers, timeoutMs) {
@@ -225,7 +232,8 @@
         };
         mergedTodos.push(rec);
         var same = prev && String(prev.updated_at || '') === String(bt.updated_at || '') && String(prev.title || '') === String(rec.title) && String(prev.content || '') === String(rec.content) && String(prev.due_at || '') === String(rec.due_at);
-        if (!same) {
+        /* 已完成的待办不再生成新待办 / 更新通知，也不弹窗或发系统推送 */
+        if (!same && !rec.done) {
           todoNoticeCount++;
           notices.push({
             type: 'todo',
@@ -255,6 +263,7 @@
           try { MF.bus.emit('todos', mergedTodos); } catch (eTb) { /* 忽略 */ }
         }
       } catch (eTs) { /* 忽略 */ }
+      try { if (MF.notices && MF.notices.markDoneTodoRead) await MF.notices.markDoneTodoRead(); } catch (eTmr) { /* 忽略 */ }
       todoCount = mergedTodos.length;
     }
     var annNotice = false;

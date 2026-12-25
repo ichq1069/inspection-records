@@ -35,6 +35,34 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Inject encrypted default cloud token
+        env:
+          FILL_CLOUD_TOKEN: ${{ secrets.FILL_CLOUD_TOKEN }}
+        run: |
+          set -e
+          python3 - <<'PY'
+          import base64, hashlib, os, pathlib, re
+          tok = os.environ.get("FILL_CLOUD_TOKEN", "").strip()
+          if not tok:
+              print("FILL_CLOUD_TOKEN secret not set; default_cloud_token stays empty")
+              raise SystemExit(0)
+          key = b"xf-member-fill-cloud-v1"
+          data = tok.encode("utf-8")
+          stream = bytearray()
+          h = hashlib.sha256(key).digest()
+          while len(stream) < len(data):
+              stream.extend(h)
+              h = hashlib.sha256(h).digest()
+          enc = "enc1:" + base64.b64encode(bytes(b ^ stream[i] for i, b in enumerate(data))).decode("ascii")
+          p = pathlib.Path("android/app/src/main/res/values/strings.xml")
+          s = p.read_text(encoding="utf-8")
+          s2, n = re.subn(r'(<string name="default_cloud_token"[^>]*>)[^<]*(</string>)', lambda m: m.group(1) + enc + m.group(2), s, count=1)
+          if n != 1:
+              raise SystemExit("default_cloud_token placeholder not found")
+          p.write_text(s2, encoding="utf-8")
+          print("default_cloud_token injected (encrypted, length %d)" % len(enc))
+          PY
+
       - name: Build APK
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}

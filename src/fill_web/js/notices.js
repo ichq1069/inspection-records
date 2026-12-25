@@ -11,6 +11,21 @@
     return [item.type || 'info', item.record_uid || '', item.todo_id || '', item.title || '', item.created_at || ''].join(':');
   }
 
+  /* 已完成待办 id 集合：已完成待办不再生成 / 下发通知，未读红点也不计入 */
+  async function doneTodoIdMap() {
+    var map = {};
+    try {
+      var todos = await store.kvGet('todos', []);
+      if (Array.isArray(todos)) {
+        for (var i = 0; i < todos.length; i++) {
+          var td = todos[i];
+          if (td && td.id !== null && td.id !== undefined && td.done) map[String(td.id)] = true;
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+    return map;
+  }
+
   notices.load = async function () {
     try {
       var l = await store.kvGet('notices', []);
@@ -29,9 +44,13 @@
 
   notices.unreadCount = async function () {
     var l = await notices.load();
+    var doneMap = await doneTodoIdMap();
     var n = 0;
     for (var i = 0; i < l.length; i++) {
-      if (l[i] && !l[i].read) n++;
+      var it = l[i];
+      if (!it || it.read) continue;
+      if (it.type === 'todo' && it.todo_id !== null && it.todo_id !== undefined && doneMap[String(it.todo_id)]) continue;
+      n++;
     }
     return n;
   };
@@ -84,6 +103,15 @@
     if (todoId === null || todoId === undefined || todoId === '') return Promise.resolve(0);
     var k = String(todoId);
     return notices.markReadWhere(function (n) { return n.type === 'todo' && n.todo_id !== null && n.todo_id !== undefined && String(n.todo_id) === k; });
+  };
+
+  /* 已完成待办对应的未读通知自动标记已读（清除红点） */
+  notices.markDoneTodoRead = async function () {
+    var doneMap = await doneTodoIdMap();
+    if (!Object.keys(doneMap).length) return 0;
+    return notices.markReadWhere(function (n) {
+      return n.type === 'todo' && n.todo_id !== null && n.todo_id !== undefined && !!doneMap[String(n.todo_id)];
+    });
   };
 
   notices.markAnnounceRead = function () {
@@ -191,9 +219,12 @@
     }
     var added = [];
     var now = util.isoWithOffset(new Date());
+    var doneMap = await doneTodoIdMap();
     for (var j = 0; j < incoming.length; j++) {
       var it = incoming[j];
       if (!it || typeof it !== 'object') continue;
+      /* 已完成的待办不再生成新通知，也不弹窗 / 发系统推送 */
+      if (it.type === 'todo' && it.todo_id !== null && it.todo_id !== undefined && doneMap[String(it.todo_id)]) continue;
       var key = safeKey(it);
       if (existing[key]) continue;
       existing[key] = true;

@@ -3,7 +3,7 @@
   'use strict';
   var MF = window.MF = window.MF || {};
   var util = {};
-  var FALLBACK_APP_VERSION = '1.14.0';
+  var FALLBACK_APP_VERSION = '1.14.1';
   /* APK 壳会在页面加载完成后注入 window.XFAppVersion（真实安装包版本号）；动态读取避免页面里写死 1.0.0 */
   try {
     Object.defineProperty(util, 'APP_VERSION', {
@@ -190,6 +190,58 @@
         }
       }
     }
+  };
+
+  /* 云端访问令牌本机存储加密（e1: + XOR + Base64，避免 localStorage 中直接出现明文令牌） */
+  var CLOUD_TOK_KEY = 'xf-member-fill-cloud-token-v1';
+  util.encodeCloudToken = function (raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    try {
+      var bytes = [];
+      for (var i = 0; i < s.length; i++) {
+        bytes.push((s.charCodeAt(i) & 0xff) ^ (CLOUD_TOK_KEY.charCodeAt(i % CLOUD_TOK_KEY.length) & 0xff));
+      }
+      var bin = '';
+      for (var j = 0; j < bytes.length; j++) bin += String.fromCharCode(bytes[j]);
+      return 'e1:' + btoa(bin);
+    } catch (e) { return s; }
+  };
+  util.decodeCloudToken = function (v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    if (s.indexOf('e1:') !== 0) return s; /* 兼容旧版本直接保存的明文令牌 */
+    try {
+      var bin = atob(s.slice(3));
+      var out = '';
+      for (var i = 0; i < bin.length; i++) {
+        out += String.fromCharCode(bin.charCodeAt(i) ^ (CLOUD_TOK_KEY.charCodeAt(i % CLOUD_TOK_KEY.length) & 0xff));
+      }
+      return out;
+    } catch (e) { return ''; }
+  };
+  /* 云端地址归一化：把 raw.githubusercontent.com 与 api.github.com contents 链接归一为 owner/repo/ref/path */
+  util.cloudTargetKey = function (u) {
+    var s = String(u == null ? '' : u).trim();
+    if (!s) return '';
+    var m = /^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(.+)$/i.exec(s);
+    if (m) {
+      var parts = m[3].split('/');
+      var br = parts.shift() || '';
+      try { br = decodeURIComponent(br); } catch (e0) { /* 忽略 */ }
+      return (m[1] + '/' + m[2] + '/' + br + '/' + parts.join('/')).toLowerCase();
+    }
+    m = /^https?:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)\/contents\/([^?]+)\?ref=([^&#]+)/i.exec(s);
+    if (m) {
+      var br2 = m[4];
+      try { br2 = decodeURIComponent(br2); } catch (e1) { /* 忽略 */ }
+      return (m[1] + '/' + m[2] + '/' + br2 + '/' + m[3]).toLowerCase();
+    }
+    return s.replace(/\/+$/, '').toLowerCase();
+  };
+  util.sameCloudTarget = function (a, b) {
+    var ka = util.cloudTargetKey(a), kb = util.cloudTargetKey(b);
+    return !!ka && !!kb && ka === kb;
   };
 
   MF.util = util;

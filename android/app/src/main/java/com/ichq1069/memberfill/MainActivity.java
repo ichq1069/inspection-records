@@ -168,7 +168,7 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored3) {
                     }
                     try {
-                        defCloudToken = getString(R.string.default_cloud_token);
+                        defCloudToken = decodeDefaultCloudToken(getString(R.string.default_cloud_token));
                     } catch (Exception ignored4) {
                     }
                     view.evaluateJavascript("window.XFAppVersion=" + JSONObject.quote(vn) + ";window.XFNativeVersionCode=" + vc + ";window.XFDefaultServer=" + JSONObject.quote(defUrl) + ";window.XFDefaultCloudUrl=" + JSONObject.quote(defCloudUrl == null ? "" : defCloudUrl) + ";window.XFDefaultCloudToken=" + JSONObject.quote(defCloudToken == null ? "" : defCloudToken) + ";", null);
@@ -526,6 +526,31 @@ public class MainActivity extends Activity {
                 }
             });
         } catch (Exception ignored) {
+        }
+    }
+
+    /** 解码构建时加密注入的默认云端访问令牌（enc1: + XOR + Base64）；兼容直接填写明文 */
+    private String decodeDefaultCloudToken(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) {
+            return "";
+        }
+        if (!s.startsWith("enc1:")) {
+            return s;
+        }
+        try {
+            byte[] data = Base64.decode(s.substring(5), Base64.DEFAULT);
+            byte[] key = "xf-member-fill-cloud-v1".getBytes(StandardCharsets.UTF_8);
+            if (key.length == 0) {
+                return "";
+            }
+            byte[] out = new byte[data.length];
+            for (int i = 0; i < data.length; i++) {
+                out[i] = (byte) (data[i] ^ key[i % key.length]);
+            }
+            return new String(out, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return "";
         }
     }
 

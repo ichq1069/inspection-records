@@ -574,6 +574,7 @@ body.route-messages .view { padding-bottom: 30px; }
 .unit-form-field .set-label { display: block; margin-bottom: 5px; }
 .units-search { margin-bottom: 10px; }
 .todo-meta-pending { color: #b45309; font-weight: 600; }
+.todo-tabs { margin-top: 8px; }
 .st-gray { border-left-color: #94a3b8; }
 .ob-ignored { font-size: 13.5px; color: #64748b; margin-top: 6px; line-height: 1.5; word-break: break-word; background: #f1f5f9; border-radius: 8px; padding: 6px 9px; }
 .unit-quota-force { color: #92400e; background: #fef3c7; border-radius: 8px; padding: 6px 9px; line-height: 1.5; margin-top: 6px; }
