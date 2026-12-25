@@ -126,6 +126,7 @@
       hash: str(f.hash),
       published_at: str(f.published_at),
       auto_sync: (f.auto_sync === undefined || f.auto_sync === null) ? true : truthy(f.auto_sync),
+      notify_members: (f.notify_members === undefined || f.notify_members === null) ? true : truthy(f.notify_members),
       quota_limit: Math.max(0, Math.floor(Number(f.quota_limit) || 0)),
       quota_used: Math.max(0, Math.floor(Number(f.quota_used) || 0)),
       unit_quota: normalizeUnitQuota(f.unit_quota),
@@ -197,6 +198,10 @@
           kind: 'xf-fill-bundle',
           station: str(parsed.station),
           exported_at: str(parsed.exported_at),
+          announcement: (parsed.announcement && typeof parsed.announcement === 'object') ? {
+            text: str(parsed.announcement.text),
+            updated_at: str(parsed.announcement.updated_at)
+          } : null,
           plans: bPlans,
           units: normalizeUnits(parsed.units)
         }

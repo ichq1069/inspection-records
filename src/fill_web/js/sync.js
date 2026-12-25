@@ -80,6 +80,19 @@
   /* 应用 forms/check 响应；返回本地最新表单的 id → form 映射 */
   async function applyCheckResult(res, ident, summary, formsById) {
     var now = util.isoWithOffset(new Date());
+    var hadForms = Object.keys(formsById).length > 0;
+    var notifyMap = (res && res.notify_members && typeof res.notify_members === 'object') ? res.notify_members : {};
+    var formNotices = [];
+    var notifiedIds = {};
+    var pushedMap = {};
+    try { pushedMap = (await store.kvGet('pushed_forms', {})) || {}; } catch (ePM0) { pushedMap = {}; }
+    if (!pushedMap || typeof pushedMap !== 'object') pushedMap = {};
+    var pushedChanged = false;
+    function notifyAllowed(fid, rf) {
+      if (Object.prototype.hasOwnProperty.call(notifyMap, fid)) return notifyMap[fid] !== false;
+      if (rf && rf.notify_members === false) return false;
+      return true;
+    }
     var incoming = Array.isArray(res.forms) ? res.forms : [];
     for (var i = 0; i < incoming.length; i++) {
       var rf = incoming[i];
@@ -89,11 +102,29 @@
       var lf = formsById[rf.id];
       var lv = lf ? (Number(lf.version) || 0) : 0;
       if (!lf || rv > lv) {
-        var rec = Object.assign({}, rf, { id: String(rf.id), version: rv, fields: Array.isArray(rf.fields) ? rf.fields : [], withdrawn: false, source: 'sync', updated_at: now });
+        var isUpdateForm = !!lf;
+        var notifyFlag = notifyAllowed(rf.id, rf);
+        var rec = Object.assign({}, rf, {
+          id: String(rf.id), version: rv, fields: Array.isArray(rf.fields) ? rf.fields : [],
+          withdrawn: false, source: 'sync', updated_at: now, notify_members: notifyFlag
+        });
         await store.put('forms', rec);
         await store.put('form_versions', store.snapshotOf(rf));
         formsById[rf.id] = rec;
         summary.forms_updated++;
+        if (hadForms && notifyFlag) {
+          notifiedIds[rf.id] = true;
+          pushedMap[rf.id] = { version: rv, at: now, kind: isUpdateForm ? 'update' : 'new' };
+          pushedChanged = true;
+          formNotices.push({
+            type: 'form',
+            key: 'form:' + rf.id + ':' + rv,
+            title: (isUpdateForm ? '管理员更新了表单：' : '管理员推送了新表单：') + (rec.name || rf.name || '未命名表单'),
+            body: '版本 v' + rv + (isUpdateForm && lf ? ('（原 v' + lv + '）') : '') + '，点击「首页」查看并填写',
+            form_id: rf.id,
+            created_at: now
+          });
+        }
       }
     }
     var withdrawn = Array.isArray(res.withdrawn) ? res.withdrawn : [];
@@ -137,6 +168,20 @@
         af.withdrawn = false;
         af.updated_at = now;
         await store.put('forms', af);
+        if (hadForms && !notifiedIds[af.id] && notifyAllowed(af.id, af)) {
+          notifiedIds[af.id] = true;
+          var afv = Math.floor(Number(af.version) || 1);
+          pushedMap[af.id] = { version: afv, at: now, kind: 'push' };
+          pushedChanged = true;
+          formNotices.push({
+            type: 'form',
+            key: 'formpush:' + af.id + ':' + afv,
+            title: '管理员向你推送了表单：' + (af.name || '未命名表单'),
+            body: '版本 v' + afv + '，点击「首页」查看并填写',
+            form_id: af.id,
+            created_at: now
+          });
+        }
       }
     }
     /* 每人配额用量（服务端权威统计） */
@@ -189,6 +234,15 @@
           try { await store.put('forms', uqf); } catch (eU) { /* 忽略 */ }
         }
       }
+    }
+    if (pushedChanged) {
+      try { await store.kvSet('pushed_forms', pushedMap); } catch (ePM) { /* 忽略 */ }
+    }
+    if (res && typeof res.forms_ver === 'string' && res.forms_ver) {
+      try { await store.kvSet('forms_ver', res.forms_ver); } catch (eFv) { /* 忽略 */ }
+    }
+    if (formNotices.length && MF.notices) {
+      try { await MF.notices.notify(formNotices, { popup: true, system: true }); } catch (eFN) { /* 忽略 */ }
     }
     /* 服务端返回的队员姓名变了就更新身份 */
     if (res.member && res.member.id !== null && res.member.id !== undefined) {

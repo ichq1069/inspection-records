@@ -1148,6 +1148,14 @@ class FillPage:
         tk.Checkbutton(wrap, text="自动同步：打开队员端时自动上传该表单的记录（关闭后需队员手动点同步或主程序拉取）", variable=avar,
                        bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w", justify="left", wraplength=430,
                        highlightthickness=0, bd=0).pack(anchor="w", pady=(10, 0))
+        try:
+            _notify_old = bool(int(row.get("notify_members", 1)))
+        except Exception:
+            _notify_old = True
+        nvar = tk.BooleanVar(value=_notify_old)
+        tk.Checkbutton(wrap, text="推送提醒：新发布 / 更新 / 指定给队员时提醒队员（队员端弹窗 + 系统通知 + 消息历史）", variable=nvar,
+                       bg=panel, activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w", justify="left", wraplength=430,
+                       highlightthickness=0, bd=0).pack(anchor="w", pady=(6, 0))
         btns = tk.Frame(wrap, bg=panel)
         btns.pack(fill="x", pady=(12, 0))
 
@@ -1186,7 +1194,7 @@ class FillPage:
                 res = fill_store.update_form_settings(
                     t["id"], assign_all=sel_all, member_ids=ids, quota_per_member=q, auto_sync=bool(avar.get()),
                     unit_quota_enabled=u_on, unit_quota_per_unit=uper, unit_quota_units=u_sel,
-                    unit_field_id=(u_field_sel or _uq_field))
+                    unit_field_id=(u_field_sel or _uq_field), notify_members=bool(nvar.get()))
             except Exception as e:
                 T.show_error(top, "保存失败", str(e))
                 return
@@ -1271,6 +1279,14 @@ class FillPage:
         dir_var = add_field("目录", cs.get("dir") or "fill-forms", "可留空（表示仓库根目录）")
         file_var = add_field("文件名", cs.get("file") or "bundle.json")
         tok_var = add_field("访问令牌", "", ("已保存令牌（留空保持不变）" if cs.get("has_token") else "可选；私有仓库推送 / 拉取需要，公开仓库只推送也要写权限"), secret=True)
+        tk.Label(wrap, text="云端公告（可选；随 bundle 推送，App 在外网自动检查云端更新时会弹窗 + 系统通知）",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(anchor="w", pady=(8, 0))
+        notice_txt = T.text_area(wrap, height=3)
+        notice_txt.pack(fill="x", pady=(3, 0))
+        try:
+            notice_txt.insert("1.0", cs.get("notice_text") or "")
+        except Exception:
+            pass
         clear_var = tk.BooleanVar(value=False)
         if cs.get("has_token"):
             tk.Checkbutton(wrap, text="清除已保存的令牌", variable=clear_var, bg=panel, activebackground=panel,
@@ -1285,7 +1301,8 @@ class FillPage:
             try:
                 res = fill_store.set_cloud_settings(
                     repo_var.get(), branch=branch_var.get() or "main", dir=dir_var.get(), file=file_var.get() or "bundle.json",
-                    token=tok_var.get() if str(tok_var.get()).strip() else None, clear_token=bool(clear_var.get()))
+                    token=tok_var.get() if str(tok_var.get()).strip() else None, clear_token=bool(clear_var.get()),
+                    notice_text=str(notice_txt.get("1.0", "end") or "").strip())
             except Exception as e:
                 T.show_warning(top, "无法保存", str(e))
                 return

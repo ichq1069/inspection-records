@@ -259,6 +259,10 @@ def _form_public_from_row(row):
     pkg = json.loads(row["package_json"])
     form = pkg.get("form") or {}
     form["auto_sync"] = bool(int(_row_val(row, "auto_sync", 1) or 0))
+    try:
+        form["notify_members"] = bool(int(_row_val(row, "notify_members", 1) or 0))
+    except Exception:
+        form["notify_members"] = True
     form["unit_quota"] = _unit_quota_public(row)
     return form
 
@@ -267,7 +271,7 @@ def list_forms_admin():
     with db.connect() as c:
         rows = c.execute(
             "SELECT f.id, f.template_id, f.name, f.version, f.hash, f.published, f.published_at, f.updated_at, "
-            "f.assign_all, f.member_ids, f.quota_per_member, f.auto_sync, "
+            "f.assign_all, f.member_ids, f.quota_per_member, f.auto_sync, f.notify_members, "
             "f.unit_quota_enabled, f.unit_quota_per_unit, f.unit_quota_units, f.unit_field_id, "
             "t.name AS template_name FROM fill_forms f LEFT JOIN templates t ON t.id=f.template_id "
             "ORDER BY f.updated_at DESC").fetchall()
@@ -321,7 +325,7 @@ def check_forms(have, client_units_hash, member=None):
     if not isinstance(have, dict):
         have = {}
     member_id = int(member["id"]) if member else 0
-    forms, withdrawn, active, quotas, unit_quotas = [], [], [], {}, {}
+    forms, withdrawn, active, quotas, unit_quotas, notify_map = [], [], [], {}, {}, {}
     db_unit_names = [u.get("name") or "" for u in units_snapshot() if (u.get("name") or "").strip()]
     with db.connect() as c:
         rows = c.execute("SELECT * FROM fill_forms").fetchall()
@@ -340,6 +344,11 @@ def check_forms(have, client_units_hash, member=None):
             withdrawn.append(fid)
             continue
         active.append(fid)
+        try:
+            _notify_ok = bool(int(r["notify_members"] or 0)) if "notify_members" in r.keys() else True
+        except Exception:
+            _notify_ok = True
+        notify_map[fid] = _notify_ok
         qlim = int(r["quota_per_member"] or 0)
         if qlim > 0 and member_id:
             quotas[fid] = {"limit": qlim, "used": int(used_map.get(fid, 0))}
@@ -362,6 +371,7 @@ def check_forms(have, client_units_hash, member=None):
             except Exception:
                 continue
             form["auto_sync"] = bool(int(r["auto_sync"] or 0)) if "auto_sync" in r.keys() else True
+            form["notify_members"] = _notify_ok
             form["quota_limit"] = qlim
             if u_enabled:
                 form["unit_quota"] = {"enabled": True, "field_id": uq["field_id"], "per_unit": uq["per_unit"],
@@ -371,11 +381,38 @@ def check_forms(have, client_units_hash, member=None):
             forms.append(form)
     units, uh = _units_if_changed(client_units_hash)
     return {"ok": True, "forms": forms, "withdrawn": withdrawn, "active": active, "quotas": quotas,
-            "unit_quotas": unit_quotas, "units": units, "units_hash": uh}
+            "unit_quotas": unit_quotas, "notify_members": notify_map, "forms_ver": forms_signature(member_id),
+            "units": units, "units_hash": uh}
+
+
+def forms_signature(member_id):
+    """表单下发状态签名（版本 / 是否可填 / 推送提醒开关 / 更新时间）：心跳与 forms/check 下发，
+    队员端发现签名变化即自动同步，管理员推送或更新表单后能及时弹窗 / 系统通知提醒。"""
+    parts = []
+    with db.connect() as c:
+        rows = c.execute("SELECT id, version, published, assign_all, member_ids, notify_members, updated_at "
+                         "FROM fill_forms ORDER BY id").fetchall()
+    for r in rows:
+        try:
+            published = 1 if int(r["published"] or 0) == 1 else 0
+        except Exception:
+            published = 0
+        try:
+            assigned = 1 if _member_can_fill(r, member_id) else 0
+        except Exception:
+            assigned = 1
+        try:
+            nf = 1 if int(r["notify_members"] if r["notify_members"] is not None else 1) else 0
+        except Exception:
+            nf = 1
+        active = 1 if (published and assigned) else 0
+        parts.append("%s:%s:%s:%s:%s" % (r["id"], r["version"], active, nf, r["updated_at"] or ""))
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def update_form_settings(template_id, assign_all=True, member_ids=None, quota_per_member=0, auto_sync=True,
-                         unit_quota_enabled=None, unit_quota_per_unit=None, unit_quota_units=None, unit_field_id=None):
+                         unit_quota_enabled=None, unit_quota_per_unit=None, unit_quota_units=None, unit_field_id=None,
+                         notify_members=None):
     """保存单个表单的填报设置：适用队员（全部 / 指定）、每人限填份数（0=不限）、是否自动同步、
     单位配额（受检单位字段 / 每个单位限填份数 / 单位名单，名单为空=使用整个单位库动态名单）。
     新增参数为 None 时保留原值（兼容旧调用）；自动同步开关变化时自动把表单版本 +1，其他设置即时生效。"""
@@ -426,10 +463,15 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
             old_auto = bool(int(row["auto_sync"])) if "auto_sync" in row.keys() else True
         except Exception:
             old_auto = True
+        try:
+            old_notify = bool(int(row["notify_members"])) if "notify_members" in row.keys() else True
+        except Exception:
+            old_notify = True
+        new_notify = old_notify if notify_members is None else bool(notify_members)
         new_auto = bool(auto_sync)
-        c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, "
+        c.execute("UPDATE fill_forms SET assign_all=?, member_ids=?, quota_per_member=?, auto_sync=?, notify_members=?, "
                   "unit_quota_enabled=?, unit_quota_per_unit=?, unit_quota_units=?, unit_field_id=?, updated_at=? WHERE id=?",
-                  (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0,
+                  (1 if assign_all else 0, json.dumps(ids), q, 1 if new_auto else 0, 1 if new_notify else 0,
                    1 if u_enabled else 0, u_per, json.dumps(u_units, ensure_ascii=False), u_field,
                    now, row["id"]))
         ver = int(row["version"])
@@ -449,9 +491,9 @@ def update_form_settings(template_id, assign_all=True, member_ids=None, quota_pe
                       (ver, pkg_text, now, now, row["id"]))
             c.execute("INSERT OR REPLACE INTO fill_form_versions(form_id, version, hash, package_json, created_at) VALUES (?,?,?,?,?)",
                       (row["id"], ver, row["hash"], pkg_text, now))
-            res_out = {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public}
+            res_out = {"ok": True, "version_bumped": True, "version": ver, "unit_quota": uq_public, "notify_members": new_notify}
         else:
-            res_out = {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public}
+            res_out = {"ok": True, "version_bumped": False, "version": ver, "unit_quota": uq_public, "notify_members": new_notify}
     if any(x is not None for x in (unit_quota_enabled, unit_quota_per_unit, unit_quota_units, unit_field_id)):
         try:
             db.update_template_unit_quota(template_id, uq_public)
@@ -844,11 +886,15 @@ def get_cloud_settings():
     return {"configured": bool(urls["repo"]), "repo": urls["repo"], "branch": urls["branch"],
             "dir": urls["dir"], "file": urls["file"], "path": urls["path"],
             "raw_url": urls["raw_url"], "api_url": urls["api_url"],
-            "has_token": bool(token), "last_push": last}
+            "has_token": bool(token), "last_push": last,
+            "notice_text": str(raw.get("notice_text") or ""),
+            "notice_updated_at": str(raw.get("notice_updated_at") or "")}
 
 
-def set_cloud_settings(repo, branch="main", dir="fill-forms", file="bundle.json", token=None, clear_token=False):
-    """保存云端仓库设置。token=None 或留空表示保持原令牌不变；clear_token=True 清除令牌。"""
+def set_cloud_settings(repo, branch="main", dir="fill-forms", file="bundle.json", token=None, clear_token=False,
+                       notice_text=None):
+    """保存云端仓库设置。token=None 或留空表示保持原令牌不变；clear_token=True 清除令牌；
+    notice_text 非 None 时保存云端公告（内容有变化才更新 notice_updated_at，随 bundle 推送给 App 弹窗提醒）。"""
     repo, branch, directory, filename = _clean_cloud_cfg(repo, branch, dir, file)
     raw = _load_cloud_raw()
     tok = str(raw.get("token") or "").strip()
@@ -860,7 +906,17 @@ def set_cloud_settings(repo, branch="main", dir="fill-forms", file="bundle.json"
             raise ValueError("令牌不能包含空白字符")
         if len(tok) > 300:
             raise ValueError("令牌过长")
-    cfg = {"repo": repo, "branch": branch, "dir": directory, "file": filename, "token": tok}
+    old_notice = str(raw.get("notice_text") or "")
+    old_notice_at = str(raw.get("notice_updated_at") or "")
+    if notice_text is None:
+        ntext, ntime = old_notice, old_notice_at
+    else:
+        ntext = str(notice_text or "").strip()[:2000]
+        ntime = iso_now() if ntext != old_notice else old_notice_at
+        if not ntext:
+            ntime = "" if not old_notice else old_notice_at
+    cfg = {"repo": repo, "branch": branch, "dir": directory, "file": filename, "token": tok,
+           "notice_text": ntext, "notice_updated_at": ntime}
     db.set_meta(CLOUD_META_KEY, json.dumps(cfg, ensure_ascii=False))
     return get_cloud_settings()
 
@@ -919,6 +975,8 @@ def push_bundle_to_cloud():
     bundle = export_bundle()
     if not bundle["forms"]:
         raise ValueError("当前没有已发布的表单，请先发布至少一个表单再推送到云端")
+    bundle["announcement"] = {"text": str(raw.get("notice_text") or "").strip(),
+                              "updated_at": str(raw.get("notice_updated_at") or "")}
     text = json.dumps(bundle, ensure_ascii=False, indent=1)
     raw_bytes = text.encode("utf-8")
     if len(raw_bytes) > 5 * 1024 * 1024:

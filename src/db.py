@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.6"
+APP_VERSION = "2.2.7"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -406,7 +406,8 @@ def init_db():
         for _col, _ddl in (("assign_all", "INTEGER NOT NULL DEFAULT 1"), ("member_ids", "TEXT NOT NULL DEFAULT '[]'"),
                            ("quota_per_member", "INTEGER NOT NULL DEFAULT 0"), ("auto_sync", "INTEGER NOT NULL DEFAULT 1"),
                            ("unit_quota_enabled", "INTEGER NOT NULL DEFAULT 0"), ("unit_quota_per_unit", "INTEGER NOT NULL DEFAULT 1"),
-                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"), ("unit_field_id", "TEXT NOT NULL DEFAULT ''")):
+                           ("unit_quota_units", "TEXT NOT NULL DEFAULT '[]'"), ("unit_field_id", "TEXT NOT NULL DEFAULT ''"),
+                           ("notify_members", "INTEGER NOT NULL DEFAULT 1")):
             if _col not in _fill_form_cols:
                 c.execute("ALTER TABLE fill_forms ADD COLUMN %s %s" % (_col, _ddl))
         # 管理员退回：收件表补充退回原因 / 时间 / 是否已送达设备；单位配额：记录提交的受检单位名

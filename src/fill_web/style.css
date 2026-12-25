@@ -486,3 +486,40 @@ body.route-messages .view { padding-bottom: 30px; }
 .unit-quota-tip { font-size: 13px; color: #1a4392; background: #e8f0fe; border-radius: 8px; padding: 6px 9px; line-height: 1.5; margin: 6px 0 2px 0; }
 .unit-item-full { opacity: .55; }
 .field-tip { font-size: 12.5px; color: #6b7a90; line-height: 1.5; margin-top: 5px; }
+
+/* ---------- v2.2.7：首页列表 / 网格、推送标记、记录按表单分组、消息类型 ---------- */
+.view-toggle { display: inline-flex; background: #e9eef7; border-radius: 9px; padding: 3px; flex: none; }
+.view-btn {
+  border: none; background: transparent; color: #5b6b82; font-size: 13px; font-weight: 600;
+  min-height: 30px; padding: 0 11px; border-radius: 7px;
+}
+.view-btn.on { background: #fff; color: #1a56db; box-shadow: 0 1px 3px rgba(15, 30, 53, .12); }
+.form-list > .form-card:last-child { margin-bottom: 0; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.form-grid .grid-card {
+  margin-bottom: 0; min-height: 132px; padding: 12px; display: flex; flex-direction: column; align-items: stretch;
+}
+.grid-card .fc-name { font-size: 15.5px; }
+.grid-card .fc-desc {
+  font-size: 12.5px; line-height: 1.45; margin-top: 3px; display: -webkit-box; -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical; overflow: hidden;
+}
+.grid-card .fc-tags { margin-top: 6px; margin-bottom: -4px; }
+.grid-card .fc-foot-row { margin-top: auto; padding-top: 6px; }
+.grid-card .fc-foot-hint, .grid-card .fc-foot-arrow { font-size: 13px; }
+.chip-pushed { background: #fff4e0; color: #b45309; font-weight: 600; }
+.form-filter-row { display: flex; gap: 6px; overflow-x: auto; padding: 0 0 6px 0; margin-bottom: 8px; -webkit-overflow-scrolling: touch; }
+.form-filter-chip {
+  flex: none; border: 1px solid #d7e1ef; background: #fff; color: #4a5a72; border-radius: 999px;
+  min-height: 34px; padding: 0 12px; font-size: 13px; font-weight: 600; white-space: nowrap; max-width: 200px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.form-filter-chip.on { background: #1a56db; border-color: #1a56db; color: #fff; }
+.rec-group { margin-bottom: 4px; }
+.rec-group-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 2px 6px 2px; }
+.rec-group-title { font-size: 14px; font-weight: 700; color: #1a365d; line-height: 1.4; word-break: break-word; margin-right: 8px; }
+.rec-group-count { flex: none; font-size: 12px; font-weight: 600; color: #1a56db; background: #e8f0fe; border-radius: 999px; padding: 2px 8px; line-height: 1.4; white-space: nowrap; }
+.badge-form { background: #fff4e0; color: #b45309; }
+.badge-announce { background: #ede9fe; color: #6d28d9; }
+.cloud-check-btn { display: flex; width: 100%; margin-top: 10px; min-height: 42px; font-size: 14px; }
+

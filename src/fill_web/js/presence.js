@@ -116,6 +116,18 @@
       if (resp && Number(resp.returns_unseen || 0) > 0 && MF.sync && !MF.sync.isRunning()) {
         setTimeout(function () { MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ }); }, 30);
       }
+      /* 表单有推送 / 更新 / 分配变化：立即触发同步拉取表单并弹窗 / 系统通知提醒 */
+      if (resp && typeof resp.forms_ver === 'string' && resp.forms_ver) {
+        var localFormsVer = '';
+        try { localFormsVer = String(await store.kvGet('forms_ver', '') || ''); } catch (eFv) { localFormsVer = ''; }
+        if (localFormsVer !== String(resp.forms_ver || '')) {
+          setTimeout(function () {
+            try {
+              if (MF.sync && !MF.sync.isRunning()) MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ });
+            } catch (eFs) { /* 忽略 */ }
+          }, 60);
+        }
+      }
       /* 待办事项有变化：拉取待办并提醒 */
       if (resp && typeof resp.todos_ver === 'string') {
         var localTodoVer = '';

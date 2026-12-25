@@ -297,6 +297,10 @@
     });
     MF.bus.on('notices', function () { refreshMsgBadge(); });
     MF.bus.on('todos', function () { refreshMsgBadge(); });
+    MF.bus.on('cloud:update', function () {
+      try { refreshBadge(); refreshMsgBadge(); } catch (eCb) { /* 忽略 */ }
+      if (['home', 'records', 'messages', 'import', 'search'].indexOf(state.route.name) >= 0) renderRoute();
+    });
     MF.bus.on('identity', function () { paintTopbar(); refreshMsgBadge(); });
   }
 
@@ -317,6 +321,9 @@
     refreshMsgBadge();
     if (dbOk && ident && ident.token && MF.presence) {
       try { MF.presence.start(); } catch (ePr) { /* 忽略 */ }
+    }
+    if (dbOk && ident && ident.token && MF.cloud) {
+      try { MF.cloud.start(); } catch (eCl) { /* 忽略 */ }
     }
     try {
       if (navigator.storage && typeof navigator.storage.persist === 'function') {

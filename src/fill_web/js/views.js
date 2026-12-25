@@ -9,6 +9,8 @@
   MF.views = MF.views || {};
 
   var FIELD_TYPES = ['text', 'textarea', 'number', 'date', 'select', 'radio', 'checkbox', 'multiselect', 'unit', 'image', 'file'];
+  /* 记录页按表单筛选（每个标签页独立记忆：outbox / synced） */
+  var recFormFilter = { outbox: 'all', synced: 'all' };
 
   function ftypeOf(t) {
     var s = String(t == null ? '' : t).toLowerCase();
@@ -72,7 +74,7 @@
     var app = MF.app;
     container.textContent = '';
     container.appendChild(ui.loading('加载中…'));
-    var forms = [], drafts = [], outbox = [], units = [], lastAt = '', lastSummary = '';
+    var forms = [], drafts = [], outbox = [], units = [], lastAt = '', lastSummary = '', homeView = 'list', pushedMap = {};
     if (store.hasDb()) {
       try {
         var res = await Promise.all([
@@ -81,7 +83,9 @@
           store.getAll('outbox'),
           store.kvGet('last_sync_at', ''),
           store.kvGet('last_sync_summary', ''),
-          store.getAll('units')
+          store.getAll('units'),
+          store.kvGet('home_view', 'list'),
+          store.kvGet('pushed_forms', {})
         ]);
         forms = res[0] || [];
         drafts = res[1] || [];
@@ -89,6 +93,8 @@
         lastAt = res[3] || '';
         lastSummary = res[4] || '';
         units = res[5] || [];
+        homeView = (res[6] === 'grid') ? 'grid' : 'list';
+        pushedMap = (res[7] && typeof res[7] === 'object') ? res[7] : {};
       } catch (e) {
         if (!app.isCurrent(seq)) return;
         container.textContent = '';
@@ -187,11 +193,32 @@
     }
     if (activeForms.length) {
       var fsec = h('div', 'sec');
-      fsec.appendChild(h('div', 'sec-title', '可填报表单（' + activeForms.length + '）'));
+      var fhead = h('div', 'sec-head-row');
+      fhead.appendChild(h('div', 'sec-title', '可填报表单（' + activeForms.length + '）'));
+      var vtog = h('div', 'view-toggle');
+      function viewBtn(key, label) {
+        var vb = h('button', 'view-btn' + (homeView === key ? ' on' : ''), label);
+        vb.type = 'button';
+        vb.addEventListener('click', function () {
+          if (homeView === key) return;
+          try { store.kvSet('home_view', key); } catch (eV) { /* 忽略 */ }
+          app.rerender();
+        });
+        return vb;
+      }
+      vtog.appendChild(viewBtn('list', '列表'));
+      vtog.appendChild(viewBtn('grid', '网格'));
+      fhead.appendChild(vtog);
+      fsec.appendChild(fhead);
+      var formWrap = h('div', homeView === 'grid' ? 'form-grid' : 'form-list');
+      fsec.appendChild(formWrap);
       for (var fx = 0; fx < activeForms.length; fx++) {
         (function (f) {
-          var card = h('button', 'card form-card');
+          var card = h('button', 'card form-card' + (homeView === 'grid' ? ' grid-card' : ''));
           card.type = 'button';
+          var pushInfo = pushedMap[f.id];
+          var isPushed = !!(pushInfo && Number(pushInfo.version) === Number(f.version));
+          var pushKind = isPushed ? (pushInfo.kind || 'new') : '';
           var top = h('div', 'fc-top');
           top.appendChild(h('span', 'fc-name', f.name || '未命名表单'));
           top.appendChild(h('span', 'fc-ver', 'v' + (Number(f.version) || 1)));
@@ -199,6 +226,7 @@
           if (f.description) card.appendChild(h('div', 'fc-desc', String(f.description)));
           var stats = formFieldsStats(f);
           var tags = h('div', 'fc-tags');
+          if (isPushed) tags.appendChild(h('span', 'chip chip-pushed', pushKind === 'update' ? '管理员更新' : '管理员推送'));
           if (stats.hasImage) tags.appendChild(h('span', 'chip chip-img', '含图片'));
           if (stats.hasFile) tags.appendChild(h('span', 'chip chip-file', '含附件'));
           tags.appendChild(h('span', 'chip', stats.count + ' 个字段'));
@@ -251,10 +279,16 @@
           card.appendChild(foot);
           if (!blocked) {
             card.addEventListener('click', function () {
+              if (isPushed) {
+                try {
+                  delete pushedMap[f.id];
+                  store.kvSet('pushed_forms', pushedMap);
+                } catch (eP) { /* 忽略 */ }
+              }
               app.navigate('#/fill?form=' + encodeURIComponent(f.id));
             });
           }
-          fsec.appendChild(card);
+          formWrap.appendChild(card);
         })(activeForms[fx]);
       }
       page.appendChild(fsec);
@@ -415,6 +449,62 @@
     seg.appendChild(segBtn('synced', '已同步', synced.length));
     page.appendChild(seg);
 
+    /* 按表单分组：同一表单的记录归到一组，并可按表单筛选 */
+    var filterKey = (params && params.form) ? String(params.form) : (recFormFilter[tab] || 'all');
+    var recItems = [];
+    if (tab === 'outbox') {
+      for (var oi = 0; oi < outbox.length; oi++) {
+        var orec = outbox[oi];
+        recItems.push({ rec: orec, gid: orec.form_id || '__unknown__', name: names[orec.record_uid] || '未知表单' });
+      }
+    } else {
+      for (var yi = 0; yi < synced.length; yi++) {
+        var yrec = synced[yi];
+        recItems.push({ rec: yrec, gid: yrec.form_id || '__unknown__', name: yrec.form_name || '未知表单' });
+      }
+    }
+    var groupMap = {}, groupOrder = [];
+    for (var gi = 0; gi < recItems.length; gi++) {
+      var gIt = recItems[gi];
+      var gObj = groupMap[gIt.gid];
+      if (!gObj) {
+        var gName = (formsById[gIt.gid] && formsById[gIt.gid].name) || gIt.name || '未知表单';
+        gObj = { id: gIt.gid, name: String(gName), items: [] };
+        groupMap[gIt.gid] = gObj;
+        groupOrder.push(gObj);
+      }
+      gObj.items.push(gIt.rec);
+    }
+    if (filterKey !== 'all' && !groupMap[filterKey]) filterKey = 'all';
+    recFormFilter[tab] = filterKey;
+    var visibleGroups = [];
+    if (filterKey === 'all') visibleGroups = groupOrder;
+    else if (groupMap[filterKey]) visibleGroups.push(groupMap[filterKey]);
+    function makeGroupHead(g) {
+      var gh = h('div', 'rec-group-head');
+      gh.appendChild(h('span', 'rec-group-title', g.name));
+      gh.appendChild(h('span', 'rec-group-count', g.items.length + ' 条'));
+      return gh;
+    }
+    if (groupOrder.length > 1) {
+      var frow = h('div', 'form-filter-row');
+      var filterChip = function (key, label, count) {
+        var fb = h('button', 'form-filter-chip' + (filterKey === key ? ' on' : ''), label + ' ' + count);
+        fb.type = 'button';
+        fb.addEventListener('click', function () {
+          if (filterKey === key) return;
+          recFormFilter[tab] = key;
+          app.navigate('#/records?tab=' + tab + (key === 'all' ? '' : '&form=' + encodeURIComponent(key)));
+        });
+        return fb;
+      };
+      frow.appendChild(filterChip('all', '全部', recItems.length));
+      for (var fgi = 0; fgi < groupOrder.length; fgi++) {
+        frow.appendChild(filterChip(groupOrder[fgi].id, groupOrder[fgi].name, groupOrder[fgi].items.length));
+      }
+      page.appendChild(frow);
+    }
+
     if (tab === 'outbox') {
       if (syncing) {
         var p = MF.state ? MF.state.syncProgress : null;
@@ -425,9 +515,14 @@
           { text: '去填写表单', cls: 'btn-primary', onClick: function () { app.navigate('#/home'); } }
         ]));
       } else {
-        for (var i = 0; i < outbox.length; i++) {
-          (function (rec) {
-            var name = names[rec.record_uid] || '未知表单';
+        for (var vg = 0; vg < visibleGroups.length; vg++) {
+          var oGroup = visibleGroups[vg];
+          var oWrap = h('div', 'rec-group');
+          oWrap.appendChild(makeGroupHead(oGroup));
+          page.appendChild(oWrap);
+          for (var oi2 = 0; oi2 < oGroup.items.length; oi2++) {
+            (function (rec) {
+            var name = (formsById[rec.form_id] && formsById[rec.form_id].name) || names[rec.record_uid] || '未知表单';
             var card = h('div', 'card ob-item');
             var top = h('div', 'ob-top');
             var tt = h('div', 'ob-title');
@@ -475,8 +570,9 @@
             acts.appendChild(editBtn);
             acts.appendChild(delBtn);
             card.appendChild(acts);
-            page.appendChild(card);
-          })(outbox[i]);
+            oWrap.appendChild(card);
+            })(oGroup.items[oi2]);
+          }
         }
       }
     } else {
@@ -511,8 +607,13 @@
           { text: '去填写表单', cls: 'btn-ghost', onClick: function () { app.navigate('#/home'); } }
         ]));
       } else {
-        for (var si = 0; si < synced.length; si++) {
-          (function (rec) {
+        for (var vs = 0; vs < visibleGroups.length; vs++) {
+          var sGroup = visibleGroups[vs];
+          var sWrap = h('div', 'rec-group');
+          sWrap.appendChild(makeGroupHead(sGroup));
+          page.appendChild(sWrap);
+          for (var si = 0; si < sGroup.items.length; si++) {
+            (function (rec) {
             var card = h('button', 'card sy-item');
             card.type = 'button';
             var top = h('div', 'sy-top');
@@ -541,8 +642,9 @@
             card.addEventListener('click', function () {
               app.navigate('#/detail?uid=' + encodeURIComponent(rec.record_uid));
             });
-            page.appendChild(card);
-          })(synced[si]);
+            sWrap.appendChild(card);
+            })(sGroup.items[si]);
+          }
         }
       }
     }
@@ -889,15 +991,19 @@
     }
     secN.appendChild(nhead);
     if (!notices.length) {
-      secN.appendChild(h('div', 'card empty-search', '暂无消息。管理员退回记录、发布新待办或待办到期时，会在这里留下记录并弹窗提醒。'));
+      secN.appendChild(h('div', 'card empty-search', '暂无消息。管理员退回记录、推送或更新表单、发布云端公告、发布新待办时，会在这里留下记录并弹窗提醒。'));
     } else {
       for (var j = 0; j < notices.length; j++) {
         (function (nt) {
           var card = h('button', 'card notice-item' + (nt.read ? ' is-read' : ''));
           card.type = 'button';
           var top = h('div', 'notice-top');
-          var tLabel = nt.type === 'return' ? '退回' : (nt.type === 'todo' ? '待办' : '提醒');
-          top.appendChild(h('span', 'badge ' + (nt.type === 'return' ? 'badge-rejected' : (nt.type === 'todo' ? 'badge-info' : 'badge-muted')), tLabel));
+          var tLabel = '提醒', tCls = 'badge-muted';
+          if (nt.type === 'return') { tLabel = '退回'; tCls = 'badge-rejected'; }
+          else if (nt.type === 'todo') { tLabel = '待办'; tCls = 'badge-info'; }
+          else if (nt.type === 'form') { tLabel = '表单'; tCls = 'badge-form'; }
+          else if (nt.type === 'announce') { tLabel = '公告'; tCls = 'badge-announce'; }
+          top.appendChild(h('span', 'badge ' + tCls, tLabel));
           top.appendChild(h('span', 'notice-title', nt.title || '提醒'));
           if (!nt.read) top.appendChild(h('span', 'notice-dot', '●'));
           card.appendChild(top);
@@ -907,8 +1013,8 @@
             MF.notices.markRead(nt.id).then(function () {
               if (nt.type === 'return' && nt.record_uid) {
                 app.navigate('#/records?tab=outbox');
-              } else if (nt.type === 'todo') {
-                app.rerender();
+              } else if (nt.type === 'form') {
+                app.navigate('#/home');
               } else {
                 app.rerender();
               }

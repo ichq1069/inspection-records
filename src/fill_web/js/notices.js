@@ -131,6 +131,7 @@
         title: it.title || '提醒',
         body: it.body || '',
         record_uid: it.record_uid || '',
+        form_id: it.form_id || '',
         todo_id: (it.todo_id !== undefined && it.todo_id !== null) ? it.todo_id : null,
         created_at: it.created_at || now,
         read: false

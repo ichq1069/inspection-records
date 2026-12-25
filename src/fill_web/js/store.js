@@ -115,14 +115,18 @@
       var raw = window.localStorage.getItem(LS_SETTINGS);
       var o = raw ? JSON.parse(raw) : null;
       if (!o || typeof o !== 'object') o = {};
-      return { auto_sync: o.auto_sync !== false };
+      return { auto_sync: o.auto_sync !== false, cloud_auto: o.cloud_auto !== false };
     } catch (e) {
-      return { auto_sync: true };
+      return { auto_sync: true, cloud_auto: true };
     }
   };
 
   store.saveSettings = function (s) {
-    var out = { auto_sync: !(s && s.auto_sync === false) };
+    var cur = store.loadSettings();
+    var out = {
+      auto_sync: (s && s.auto_sync !== undefined) ? !!s.auto_sync : cur.auto_sync,
+      cloud_auto: (s && s.cloud_auto !== undefined) ? !!s.cloud_auto : cur.cloud_auto
+    };
     window.localStorage.setItem(LS_SETTINGS, JSON.stringify(out));
     return out;
   };

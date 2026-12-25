@@ -174,6 +174,11 @@
         ui.toast('配对成功：' + (member.name || '队员') + '，正在同步…', 'ok');
         app.navigate('#/home');
         MF.sync.run({ manual: true }).catch(function () {});
+        setTimeout(function () {
+          try {
+            if (MF.cloud) { MF.cloud.start(); MF.cloud.check(false); }
+          } catch (eCl) { /* 忽略 */ }
+        }, 2000);
       } catch (e3) {
         var msg = api.pairErrorText(e3);
         setResult(pairResult, 'err', msg);
@@ -340,6 +345,85 @@
     var lastLine = h('div', 'set-hint set-last-sync', lastAt ? ('上次同步：' + util.formatTime(lastAt) + (lastSummary ? ' · ' + lastSummary : '')) : '本机尚未成功同步过。');
     cardSync.appendChild(lastLine);
     page.appendChild(cardSync);
+
+    /* ---------- 云端自动更新（外网 → GitHub JSON） ---------- */
+    var cardCloud = h('div', 'card');
+    cardCloud.appendChild(h('div', 'card-title', '云端自动更新（离开局域网时）'));
+    var cRow = h('div', 'switch-row');
+    var cInfo = h('div', 'switch-info');
+    cInfo.appendChild(h('div', 'set-label', '自动检查云端表单与通知'));
+    cInfo.appendChild(h('div', 'set-desc', '约每分钟检查 GitHub 仓库中的表单 JSON（地址/令牌取自「导入表单」上次填写的链接与令牌，或使用默认仓库）：有更新自动拉取新表单；管理员推送的表单 / 云端公告会弹窗、写入消息并发送系统通知。'));
+    cRow.appendChild(cInfo);
+    var cLabel = h('label', 'switch');
+    var cInput = h('input');
+    cInput.type = 'checkbox';
+    cInput.checked = !!settings.cloud_auto;
+    cInput.setAttribute('aria-label', '自动检查云端表单与通知');
+    cInput.addEventListener('change', function () {
+      try {
+        store.saveSettings({ cloud_auto: !!cInput.checked });
+        ui.toast(cInput.checked ? '已开启云端自动更新' : '已关闭云端自动更新', 'ok');
+        if (cInput.checked && MF.cloud) {
+          MF.cloud.start();
+          MF.cloud.check(false);
+        }
+      } catch (eC) {
+        ui.toast('保存设置失败：' + util.errMsg(eC), 'err');
+      }
+    });
+    cLabel.appendChild(cInput);
+    cLabel.appendChild(h('span', 'switch-track'));
+    cRow.appendChild(cLabel);
+    cardCloud.appendChild(cRow);
+    var cloudStatus = h('div', 'set-hint', '正在读取云端状态…');
+    cardCloud.appendChild(cloudStatus);
+    var cloudBtn = h('button', 'btn btn-ghost btn-mini cloud-check-btn', '立即检查云端更新');
+    cloudBtn.type = 'button';
+    cardCloud.appendChild(cloudBtn);
+
+    async function paintCloudStatus() {
+      try {
+        if (!MF.cloud) { cloudStatus.textContent = '云端模块不可用'; return; }
+        var st = await MF.cloud.getStatus();
+        var parts = [];
+        var url = (st.config && st.config.url) ? st.config.url : '';
+        parts.push(url ? ('云端地址：' + url) : '云端地址：未配置（可在「导入表单」填写链接，或使用 APK 内置默认仓库）');
+        if (st.config && st.config.token) parts.push('已配置访问令牌');
+        if (st.meta && st.meta.last_ok_at) parts.push('上次成功：' + util.formatTime(st.meta.last_ok_at));
+        if (st.meta && st.meta.checked_at) parts.push('上次检查：' + util.formatTime(st.meta.checked_at));
+        if (st.meta && st.meta.error) parts.push('最近错误：' + st.meta.error);
+        if (st.meta && st.meta.last_changed_at) parts.push('最近拉取更新：' + util.formatTime(st.meta.last_changed_at));
+        if (!(st.settings && st.settings.cloud_auto)) parts.push('自动检查已关闭');
+        if (st.checking) parts.push('正在检查…');
+        if (!app.isCurrent(seq)) return;
+        cloudStatus.textContent = parts.join('；');
+      } catch (eCS) {
+        cloudStatus.textContent = '读取云端状态失败：' + util.errMsg(eCS);
+      }
+    }
+    paintCloudStatus();
+    cloudBtn.addEventListener('click', async function () {
+      if (!MF.cloud) return;
+      if (cloudBtn.disabled) return;
+      var oldText = cloudBtn.textContent;
+      cloudBtn.disabled = true;
+      cloudBtn.textContent = '检查中…';
+      var res = await MF.cloud.check(true).catch(function (e) { return { ok: false, error: util.errMsg(e) }; });
+      cloudBtn.disabled = false;
+      cloudBtn.textContent = oldText;
+      if (res && res.busy) {
+        ui.toast('正在检查云端更新，请稍候', 'info');
+      } else if (!res || !res.ok) {
+        ui.toast('云端检查失败：' + ((res && res.error) || '未知错误'), 'err');
+      } else if (res.changed) {
+        var ap = res.applied || {};
+        ui.toast('云端已更新：表单 ' + ((ap.imported || []).length) + ' 个' + (ap.announcement ? '，含管理员通知' : ''), 'ok');
+      } else {
+        ui.toast('云端已是最新，没有新内容', 'ok');
+      }
+      paintCloudStatus();
+    });
+    page.appendChild(cardCloud);
 
     /* ---------- 存储占用 ---------- */
     var cardStore = h('div', 'card');

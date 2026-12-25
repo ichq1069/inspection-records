@@ -349,11 +349,13 @@ def _handle_heartbeat(handler):
     try:
         _todo_ver = fill_store.todos_signature(member["id"])
         _ret_unseen = fill_store.returns_unseen_count(member["id"])
+        _forms_ver = fill_store.forms_signature(member["id"])
     except Exception:
         _todo_ver = ""
         _ret_unseen = 0
+        _forms_ver = ""
     _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "pull_request": pr,
-                    "todos_ver": _todo_ver, "returns_unseen": _ret_unseen,
+                    "todos_ver": _todo_ver, "returns_unseen": _ret_unseen, "forms_ver": _forms_ver,
                     "station": _station_info(handler), "update": _apk_update_info()}, 200)
 
 

@@ -2319,6 +2319,74 @@ def run_selftest(outfile, app_cls=None):
                 pass
             result["checks"].append("fill_cloud_settings")
 
+            # 推送提醒开关 / 表单签名（心跳触发及时同步）/ 云端公告 / 云端推送 bundle announcement
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_funit",
+                                     notify_members=False)
+            _flist = _fs.list_forms_admin()
+            _frow_n = next((x for x in _flist if x["id"] == _fpub["form_id"]), None)
+            assert _frow_n is not None and int(_frow_n.get("notify_members") or 0) == 0, "fill notify_members off saved: %s" % (_frow_n or {})
+            _fchk_n = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            assert (_fchk_n.get("notify_members") or {}).get(_fpub["form_id"]) is False, "fill notify_members check false: %s" % (_fchk_n.get("notify_members") or {})
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_funit",
+                                     notify_members=True)
+            _fchk_y = _fs.check_forms({_fpub["form_id"]: 4}, _fuh, member={"id": _f_mid, "name": "自检"})
+            assert (_fchk_y.get("notify_members") or {}).get(_fpub["form_id"]) is True, "fill notify_members check true"
+            _fm_sig_on = _fchk_y.get("forms_ver") or ""
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", b"{}", _fjson2)
+            _fhb = _json.loads(_fbd)
+            assert _fm_sig_on and _fhb.get("forms_ver") == _fm_sig_on, "fill heartbeat forms_ver: %s vs %s" % (_fhb.get("forms_ver"), _fm_sig_on)
+            time.sleep(1.05)
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_funit",
+                                     notify_members=False)
+            _fm_sig_off = _fs.forms_signature(_f_mid)
+            assert _fm_sig_off != _fm_sig_on and _fs.forms_signature(999999) != _fm_sig_off, "fill forms_ver per member"
+            _fs.update_form_settings(_f_tpl_id, assign_all=False, member_ids=[_f_mid], quota_per_member=99, auto_sync=False,
+                                     unit_quota_enabled=True, unit_quota_per_unit=1, unit_quota_units=[], unit_field_id="f_funit",
+                                     notify_members=True)
+            result["checks"].append("fill_notify_and_forms_ver")
+
+            _cs_a1 = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json",
+                                            token="ghp_selftest_token", notice_text="自检云端公告一_%d" % _fts)
+            _ann1 = _cs_a1.get("notice_text") or ""
+            _ann_at1 = _cs_a1.get("notice_updated_at") or ""
+            assert _ann1 == "自检云端公告一_%d" % _fts and _ann_at1, "fill cloud notice saved: %s" % _cs_a1
+            _cs_a2 = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json",
+                                            token=None, notice_text=None)
+            assert _cs_a2.get("notice_text") == _ann1 and _cs_a2.get("notice_updated_at") == _ann_at1, "fill cloud notice kept: %s" % _cs_a2
+            time.sleep(1.05)
+            _cs_a3 = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json",
+                                            token=None, notice_text="自检云端公告二_%d" % _fts)
+            assert _cs_a3.get("notice_text") == "自检云端公告二_%d" % _fts and _cs_a3.get("notice_updated_at") != _ann_at1, "fill cloud notice updated_at: %s" % _cs_a3
+            time.sleep(1.05)
+            _cs_a4 = _fs.set_cloud_settings("ichq1069/inspection-records", branch="main", dir="fill-forms", file="bundle.json",
+                                            token=None, notice_text="自检云端公告二_%d" % _fts)
+            assert _cs_a4.get("notice_updated_at") == _cs_a3.get("notice_updated_at"), "fill cloud notice same text keeps time"
+            _gh_seen = {}
+            _gh_orig = _fs._gh_api
+            def _gh_fake(url, method="GET", body=None, token="", allow_404=False):
+                _gh_seen["url"] = url
+                _gh_seen["method"] = method
+                _gh_seen["body"] = body
+                if method == "GET":
+                    return 404, {}
+                return 200, {"commit": {"sha": "selftest" + "0" * 32}, "content": {"html_url": "https://github.com/ichq1069/inspection-records/blob/main/fill-forms/bundle.json"}}
+            _fs._gh_api = _gh_fake
+            try:
+                _push_res = _fs.push_bundle_to_cloud()
+            finally:
+                _fs._gh_api = _gh_orig
+            assert _push_res.get("ok") and int(_push_res.get("forms") or 0) >= 1 and _gh_seen.get("method") == "PUT", "fill cloud push: %s" % _push_res
+            _pushed_bundle = _json.loads(_fs.base64.b64decode(_gh_seen["body"]["content"]).decode("utf-8"))
+            _pann = _pushed_bundle.get("announcement") or {}
+            assert _pann.get("text") == "自检云端公告二_%d" % _fts and _pann.get("updated_at") == _cs_a3.get("notice_updated_at"), "fill bundle announcement: %s" % _pann
+            _pform = next((x for x in (_pushed_bundle.get("forms") or []) if x.get("id") == _fpub["form_id"]), None)
+            assert _pform is not None and _pform.get("notify_members") is True, "fill bundle form notify_members: %s" % _pform
+            assert all(set([k for k in (u or {}).keys() if k not in ("id", "name")]) == set() for u in (_pushed_bundle.get("units") or [])), "fill bundle units minimal"
+            result["checks"].append("fill_cloud_announcement_push")
+
             # APK 更新地址：云端绝对链接（.apk 直链 / 发布页）、本地缺失回退、局域网默认
             import tempfile as _ftemp
             import shutil as _fshutil
