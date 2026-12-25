@@ -9,6 +9,7 @@ import db
 import json_template
 import ops
 import quick_access
+import sheet_import_ui
 import tkutil as T
 
 import field_types
@@ -32,8 +33,8 @@ class NewTemplateDialog:
         self.app = app
         self.on_created = on_created
         self.created = None
-        win = T.make_dialog(app.root, "新建表单模板", 500, 400)
-        win.minsize(440, 340)
+        win = T.make_dialog(app.root, "新建表单模板", 590, 400)
+        win.minsize(540, 340)
         self.win = win
         bg = T.COLORS["bg"]
         body = tk.Frame(win, bg=bg)
@@ -62,6 +63,7 @@ class NewTemplateDialog:
         fp = tk.Frame(foot, bg=T.COLORS["panel"])
         fp.pack(fill="x", padx=22, pady=12)
         T.button(fp, "从 JSON 转换创建…", self.from_json, kind="ghost").pack(side="left")
+        T.button(fp, "从表格表头创建…", self.from_headers, kind="ghost").pack(side="left", padx=(8, 0))
         T.button(fp, "创建模板", self.create, kind="primary").pack(side="right")
         T.button(fp, "取消", self.close).pack(side="right", padx=(0, 8))
         foot.pack(side="bottom", fill="x")
@@ -92,6 +94,12 @@ class NewTemplateDialog:
         self.close()
         self.json_dialog = json_template.JsonToExcelTemplateDialog(self.app, on_created=self.on_created)
         return self.json_dialog
+
+    def from_headers(self):
+        """关闭新建模板对话框，打开从表格表头（xlsx / xls / csv）导入表单模板窗口。"""
+        self.close()
+        self.sheet_dialog = sheet_import_ui.SheetHeaderTemplateDialog(self.app, on_created=self.on_created)
+        return self.sheet_dialog
 
     def create(self):
         name = self.name_var.get().strip()
@@ -319,6 +327,8 @@ class DesignPage:
         self.btn_quick.pack(side="right", padx=(0, 6))
         self.btn_json = T.button(lhead, "JSON→Excel", self.on_json_template, kind="ghost", small=True)
         self.btn_json.pack(side="right", padx=(0, 6))
+        self.btn_sheet = T.button(lhead, "表头导入", self.on_import_headers, kind="ghost", small=True)
+        self.btn_sheet.pack(side="right", padx=(0, 6))
         self.tree_frame, self.tree = T.make_tree(left, ("label", "type", "flags"), ("字段名称", "类型", "标记"),
                                                  widths=(160, 96, 120), height=12, selectmode="browse")
         self.tree_frame.pack(fill="both", expand=True, padx=14, pady=(0, 8))
@@ -1255,6 +1265,57 @@ class DesignPage:
         self.json_dialog = json_template.JsonToExcelTemplateDialog(
             self.app, on_created=lambda tpl: self._goto_template(tpl["id"]))
         return self.json_dialog
+
+    # ------------------------------------------------------------------ 从表格表头导入模板
+    def on_import_headers(self):
+        self.sheet_dialog = sheet_import_ui.SheetHeaderTemplateDialog(
+            self.app, on_created=lambda tpl: self._goto_template(tpl["id"]),
+            on_append=self.append_fields_from_headers,
+            on_before_new=self._confirm_leave_for_headers,
+            current_template_id=(self.draft or {}).get("id"))
+        return self.sheet_dialog
+
+    def _confirm_leave_for_headers(self):
+        if self.draft is not None and self.dirty:
+            return bool(T.ask_confirm(self.app.root, "从表格表头导入表单模板",
+                                      "当前模板有未保存的修改，创建新模板后将离开当前页面，未保存的修改会丢失。是否继续创建新模板？"))
+        return True
+
+    def append_fields_from_headers(self, fields):
+        """把表格表头解析出的字段追加到当前模板草稿（重名字段自动编号，需点击「保存模板」保存）。"""
+        if self.draft is None or not fields:
+            return 0
+        added = []
+        for f in fields:
+            label = str((f or {}).get("label") or "").strip()
+            if not label:
+                continue
+            nf = dict(f)
+            nf["id"] = T.gen_id()
+            nf["label"] = self._unique_label(label)
+            nf["type"] = nf.get("type") if nf.get("type") in TYPE_VALUES else "text"
+            nf["required"] = bool(nf.get("required"))
+            nf["options"] = list(nf.get("options") or [])
+            nf["default"] = nf.get("default", "")
+            nf["show_in_list"] = bool(nf.get("show_in_list", nf["type"] in ("text", "number", "date")))
+            nf["source"] = "options"
+            nf["placeholder"] = str(nf.get("placeholder") or "")
+            nf["help"] = str(nf.get("help") or "")
+            nf["remind"] = bool(nf.get("remind")) if nf["type"] == "date" else False
+            self.draft["fields"].append(nf)
+            added.append(nf)
+        if not added:
+            return 0
+        self.selected_id = added[-1]["id"]
+        self._mark_dirty()
+        self._refresh_tree_all()
+        self._render_inspector()
+        try:
+            self.tree.see(added[-1]["id"])
+            self.insp_scroll.canvas.yview_moveto(0.0)
+        except Exception:
+            pass
+        return len(added)
 
     # ------------------------------------------------------------------ 快速录入
     def on_quick_access(self):

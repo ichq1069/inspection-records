@@ -736,6 +736,195 @@ def run_selftest(outfile, app_cls=None):
         _jd2.close()
         result["checks"].append("json_template")
 
+        # 12a1) v2.2.13：表格表头解析（xlsx / xls / csv，单行与多行表头、合并单元格）
+        import struct
+        import sheet_parse as _sp
+        import tempfile as _tempfile_sh
+        _sh_suf = str(int(time.time() * 1000))[-7:]
+        _sh_tmp = _tempfile_sh.mkdtemp(prefix="selftest_sheets_")
+        cleanup_dirs.append(_sh_tmp)
+        from openpyxl import Workbook as _WB
+        _sh_wb0 = _WB()
+        _sh_ws = _sh_wb0.active
+        _sh_ws.title = "单行"
+        _sh_ws["A1"] = "消防检查记录表"
+        _sh_ws.merge_cells("A1:D1")
+        _sh_ws["A2"] = "序号"; _sh_ws["B2"] = "检查日期"; _sh_ws["C2"] = "受检单位"; _sh_ws["D2"] = "检查人数"
+        _sh_ws["A3"] = 1; _sh_ws["B3"] = "2026-01-05"; _sh_ws["C3"] = "自检单位"; _sh_ws["D3"] = 2
+        _sh_ws2 = _sh_wb0.create_sheet("多行")
+        _sh_ws2["A1"] = "序号"; _sh_ws2.merge_cells("A1:A2")
+        _sh_ws2["B1"] = "基本信息"; _sh_ws2.merge_cells("B1:C1")
+        _sh_ws2["D1"] = "检查情况"; _sh_ws2.merge_cells("D1:E1")
+        _sh_ws2["B2"] = "检查日期"; _sh_ws2["C2"] = "受检单位"; _sh_ws2["D2"] = "存在问题"; _sh_ws2["E2"] = "整改措施"
+        _sh_ws2["B3"] = "2026-01-06"; _sh_ws2["C3"] = "自检单位2"; _sh_ws2["D3"] = "无"; _sh_ws2["E3"] = "无"
+        _sh_ws3 = _sh_wb0.create_sheet("边界")
+        _sh_long = "超长字段名称" * 10
+        _sh_ws3["A1"] = "备注"; _sh_ws3["B1"] = "备注"; _sh_ws3["D1"] = _sh_long
+        _sh_xlsx = os.path.join(_sh_tmp, "表头样例.xlsx")
+        _sh_wb0.save(_sh_xlsx)
+        _sh_wb = _sp.read_sheets(_sh_xlsx)
+        assert [s["name"] for s in _sh_wb["sheets"]] == ["单行", "多行", "边界"], "sheet names"
+        _sh_s1 = _sh_wb["sheets"][0]
+        _sh_d1 = _sp.detect_header_rows(_sh_s1)
+        assert _sh_d1 == {"start_row": 1, "end_row": 1, "mode": "single"}, "detect single: %s" % _sh_d1
+        _sh_r1 = _sp.extract_fields(_sh_s1, _sh_d1["start_row"], _sh_d1["end_row"])
+        assert [f["label"] for f in _sh_r1["fields"]] == ["检查日期", "受检单位", "检查人数"], "single fields: %s" % _sh_r1["fields"]
+        assert [f["type"] for f in _sh_r1["fields"]] == ["date", "text", "number"], "single types"
+        assert _sh_r1["skipped"] and _sh_r1["skipped"][0]["label"] == "序号", "skip serial column"
+        _sh_s2 = _sh_wb["sheets"][1]
+        _sh_d2 = _sp.detect_header_rows(_sh_s2)
+        assert _sh_d2["start_row"] == 0 and _sh_d2["end_row"] == 1 and _sh_d2["mode"] == "multi", "detect multi: %s" % _sh_d2
+        _sh_r2 = _sp.extract_fields(_sh_s2, 0, 1)
+        assert [f["label"] for f in _sh_r2["fields"]] == ["基本信息 / 检查日期", "基本信息 / 受检单位", "检查情况 / 存在问题", "检查情况 / 整改措施"], "multi fields: %s" % _sh_r2["fields"]
+        _sh_r2b = _sp.extract_fields(_sh_s2, 0, 1, sep="-", skip_serial=False, infer_types=False)
+        assert [f["label"] for f in _sh_r2b["fields"]] == ["序号", "基本信息-检查日期", "基本信息-受检单位", "检查情况-存在问题", "检查情况-整改措施"], "multi sep: %s" % [f["label"] for f in _sh_r2b["fields"]]
+        assert all(f["type"] == "text" for f in _sh_r2b["fields"]), "infer disabled"
+        _sh_r3 = _sp.extract_fields(_sh_wb["sheets"][2], 0, 0)
+        assert [f["label"] for f in _sh_r3["fields"]] == ["备注", "备注（2）", _sh_long[:40]], "dedupe & clip: %s" % [f["label"] for f in _sh_r3["fields"]]
+        assert len(_sh_r3["blank_columns"]) == 1 and all(len(f["label"]) <= 40 for f in _sh_r3["fields"]), "label limits"
+        # CSV（GB18030）
+        _sh_csv = os.path.join(_sh_tmp, "样例.csv")
+        with open(_sh_csv, "wb") as _fh_csv:
+            _fh_csv.write("序号,单位名称,检查日期,备注\n1,自检单位,2026-01-01,正常\n".encode("gb18030"))
+        _sh_cwb = _sp.read_sheets(_sh_csv)
+        _sh_cr = _sp.extract_fields(_sh_cwb["sheets"][0], 0, 0)
+        assert [f["label"] for f in _sh_cr["fields"]] == ["单位名称", "检查日期", "备注"] and _sh_cr["fields"][1]["type"] == "date", "csv fields: %s" % _sh_cr["fields"]
+        # HTML 伪 xls
+        _sh_html = os.path.join(_sh_tmp, "样例_html.xls")
+        with open(_sh_html, "wb") as _fh_html:
+            _fh_html.write('<html><body><table><tr><td colspan="2">检查情况</td><td rowspan="2">备注</td></tr><tr><td>存在问题</td><td>整改措施</td></tr><tr><td>无</td><td>无</td><td>好</td></tr></table></body></html>'.encode("utf-8"))
+        _sh_hwb = _sp.read_sheets(_sh_html)
+        _sh_hs = _sh_hwb["sheets"][0]
+        assert _sh_hs["merges"] == [(0, 0, 0, 1), (0, 2, 1, 2)], "html merges: %s" % _sh_hs["merges"]
+        _sh_hd = _sp.detect_header_rows(_sh_hs)
+        assert _sh_hd["mode"] == "multi" and _sh_hd["end_row"] == 1, "html multi detect: %s" % _sh_hd
+        _sh_hr = _sp.extract_fields(_sh_hs, 0, 1)
+        assert [f["label"] for f in _sh_hr["fields"]] == ["检查情况 / 存在问题", "检查情况 / 整改措施", "备注"], "html fields: %s" % [f["label"] for f in _sh_hr["fields"]]
+        # XML Spreadsheet 2003 伪 xls
+        _sh_xml = os.path.join(_sh_tmp, "样例_xml.xls")
+        with open(_sh_xml, "w", encoding="utf-8") as _fh_xml:
+            _fh_xml.write('<?xml version="1.0"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Worksheet ss:Name="表头"><Table><Row><Cell ss:MergeAcross="1"><Data ss:Type="String">基本信息</Data></Cell><Cell ss:MergeAcross="1"><Data ss:Type="String">检查情况</Data></Cell></Row><Row><Cell><Data ss:Type="String">检查日期</Data></Cell><Cell><Data ss:Type="String">受检单位</Data></Cell><Cell><Data ss:Type="String">问题</Data></Cell><Cell><Data ss:Type="String">整改</Data></Cell></Row></Table></Worksheet></Workbook>')
+        _sh_xwb = _sp.read_sheets(_sh_xml)
+        _sh_xr = _sp.extract_fields(_sh_xwb["sheets"][0], 0, 1)
+        assert [f["label"] for f in _sh_xr["fields"]] == ["基本信息 / 检查日期", "基本信息 / 受检单位", "检查情况 / 问题", "检查情况 / 整改"], "xml fields: %s" % [f["label"] for f in _sh_xr["fields"]]
+        # 合成 BIFF8 .xls（OLE 容器 + SST + LABELSST + LABEL + MERGEDCELLS）
+        _sh_rec = lambda rid, payload=b"": struct.pack("<HH", rid, len(payload)) + payload
+        def _sh_bof(dt):
+            return _sh_rec(0x0809, struct.pack("<HHHHII", 0x0600, dt, 0x0DBB, 0x07CC, 0, 0))
+        def _sh_xstr(t):
+            return struct.pack("<HB", len(t), 1) + t.encode("utf-16le")
+        _sh_strings = ["基本信息", "检查情况", "检查日期", "受检单位", "存在问题", "整改措施"]
+        _sh_sname = "表头"
+        def _sh_globals(pos):
+            b = _sh_bof(0x0005)
+            b += _sh_rec(0x0085, struct.pack("<IHBB", pos, 0, len(_sh_sname), 1) + _sh_sname.encode("utf-16le"))
+            b += _sh_rec(0x00FC, struct.pack("<II", len(_sh_strings), len(_sh_strings)) + b"".join(_sh_xstr(x) for x in _sh_strings))
+            b += _sh_rec(0x000A)
+            return b
+        _sh_sheet = _sh_bof(0x0010)
+        for _r, _c, _idx in ((0, 0, 0), (0, 2, 1), (1, 0, 2), (1, 1, 3), (1, 2, 4)):
+            _sh_sheet += _sh_rec(0x00FD, struct.pack("<HHHI", _r, _c, 0, _idx))
+        _sh_sheet += _sh_rec(0x0204, struct.pack("<HHH", 1, 3, 0) + _sh_xstr("整改措施"))
+        _sh_sheet += _sh_rec(0x00E5, struct.pack("<H", 2) + struct.pack("<HHHH", 0, 0, 0, 1) + struct.pack("<HHHH", 0, 0, 2, 3))
+        _sh_sheet += _sh_rec(0x000A)
+        _sh_stream = _sh_globals(0)
+        _sh_stream = _sh_globals(len(_sh_stream)) + _sh_sheet
+        if len(_sh_stream) < 4096:
+            _sh_stream += b"\x00" * (4096 - len(_sh_stream))
+        _sh_nsec = (len(_sh_stream) + 511) // 512
+        _sh_fat = [0xFFFFFFFF] * 128
+        _sh_fat[0] = 0xFFFFFFFD; _sh_fat[1] = 0xFFFFFFFE
+        for _i in range(_sh_nsec):
+            _sh_fat[2 + _i] = (3 + _i) if _i < _sh_nsec - 1 else 0xFFFFFFFE
+        _sh_hdr = bytearray(512)
+        _sh_hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        struct.pack_into("<HHHHH", _sh_hdr, 0x18, 0x003E, 0x0003, 0xFFFE, 0x0009, 0x0006)
+        struct.pack_into("<I", _sh_hdr, 0x2C, 1)
+        struct.pack_into("<I", _sh_hdr, 0x30, 1)
+        struct.pack_into("<I", _sh_hdr, 0x38, 4096)
+        struct.pack_into("<I", _sh_hdr, 0x3C, 0xFFFFFFFE)
+        struct.pack_into("<I", _sh_hdr, 0x40, 0)
+        struct.pack_into("<I", _sh_hdr, 0x44, 0xFFFFFFFE)
+        struct.pack_into("<I", _sh_hdr, 0x48, 0)
+        struct.pack_into("<109I", _sh_hdr, 0x4C, *([0] + [0xFFFFFFFF] * 108))
+        def _sh_dirent(nm, etype, start, size):
+            e = bytearray(128)
+            nb = (nm + "\x00").encode("utf-16le")
+            e[:len(nb)] = nb
+            struct.pack_into("<H", e, 0x40, len(nb))
+            e[0x42] = etype; e[0x43] = 1
+            struct.pack_into("<III", e, 0x44, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+            struct.pack_into("<I", e, 0x74, start)
+            struct.pack_into("<Q", e, 0x78, size)
+            return bytes(e)
+        _sh_root = bytearray(_sh_dirent("Root Entry", 5, 0xFFFFFFFE, 0))
+        struct.pack_into("<I", _sh_root, 0x44, 1)
+        _sh_dsec = bytearray(512)
+        _sh_dsec[0:128] = bytes(_sh_root)
+        _sh_dsec[128:256] = _sh_dirent("Workbook", 2, 2, len(_sh_stream))
+        _sh_cfb = bytes(_sh_hdr) + struct.pack("<128I", *_sh_fat) + bytes(_sh_dsec) + _sh_stream + b"\x00" * (_sh_nsec * 512 - len(_sh_stream))
+        _sh_bf = os.path.join(_sh_tmp, "biff8.xls")
+        with open(_sh_bf, "wb") as _fh_bf:
+            _fh_bf.write(_sh_cfb)
+        _sh_bwb = _sp.read_sheets(_sh_bf)
+        _sh_bs = _sh_bwb["sheets"][0]
+        assert _sh_bs["name"] == "表头" and _sh_bs["merges"] == [(0, 0, 0, 1), (0, 2, 0, 3)], "biff8 sheet: %s" % _sh_bs["merges"]
+        _sh_br = _sp.extract_fields(_sh_bs, 0, 1)
+        assert [f["label"] for f in _sh_br["fields"]] == ["基本信息 / 检查日期", "基本信息 / 受检单位", "检查情况 / 存在问题", "检查情况 / 整改措施"], "biff8 fields: %s" % [f["label"] for f in _sh_br["fields"]]
+        # SST CONTINUE 跨记录拆分
+        _sh_sst_c1 = struct.pack("<II", 2, 2) + _sh_xstr("甲乙丙丁") + struct.pack("<HB", 4, 1) + "戊己庚".encode("utf-16le")
+        _sh_sst_c2 = bytes([1]) + "辛".encode("utf-16le")
+        assert _sp.parse_sst_chunks([_sh_sst_c1, _sh_sst_c2]) == ["甲乙丙丁", "戊己庚辛"], "sst continue"
+        result["checks"].append("sheet_header_parse")
+
+        # 12a2) v2.2.13：表单设计「表头导入」对话框（新建模板 / 追加字段）
+        import sheet_import_ui as _siu
+        assert getattr(_dpj, "btn_sheet", None) is not None, "design sheet header button"
+        _ntd = page_design.NewTemplateDialog(app)
+        root.update()
+        assert hasattr(_ntd, "from_headers"), "new template sheet header entry"
+        _ntd.close()
+        _sh_dlg = _siu.SheetHeaderTemplateDialog(app)
+        root.update()
+        _sh_loaded = _sh_dlg.load_file(_sh_xlsx)
+        root.update()
+        assert _sh_loaded and list(_sh_dlg.sheet_combo["values"]) == ["单行", "多行", "边界"], "sheet dialog sheets"
+        assert _sh_dlg.mode_var.get() == "single" and _sh_dlg.start_var.get() == "2" and len(_sh_dlg.fields) == 3, "sheet dialog default parse: %s/%s/%s" % (_sh_dlg.mode_var.get(), _sh_dlg.start_var.get(), len(_sh_dlg.fields))
+        _sh_dlg.sheet_var.set("多行")
+        _sh_dlg._on_sheet_change()
+        root.update()
+        assert _sh_dlg.mode_var.get() == "multi" and _sh_dlg.start_var.get() == "1" and _sh_dlg.end_var.get() == "2", "sheet dialog multi rows"
+        assert [f["label"] for f in _sh_dlg.fields] == ["基本信息 / 检查日期", "基本信息 / 受检单位", "检查情况 / 存在问题", "检查情况 / 整改措施"], "sheet dialog multi fields"
+        assert len(_sh_dlg.tree.get_children()) == 4, "sheet dialog preview tree"
+        _sh_dlg.sep_var.set("-")
+        _sh_dlg.refresh_preview()
+        assert _sh_dlg.fields[0]["label"] == "基本信息-检查日期", "sheet dialog sep change"
+        _sh_dname = "自检表头导入_%s" % _sh_suf
+        _sh_dlg.name_var.set(_sh_dname)
+        _sh_dlg_res = _sh_dlg.create()
+        root.update()
+        assert _sh_dlg_res and _sh_dlg_res["template"]["name"] == _sh_dname, "sheet dialog create"
+        cleanup_template_ids.append(_sh_dlg_res["template"]["id"])
+        _sh_tpl = db.get_template(_sh_dlg_res["template"]["id"])
+        assert len(_sh_tpl["fields"]) == 4 and _sh_tpl["fields"][0]["label"] == "基本信息-检查日期" and _sh_tpl["fields"][0]["type"] == "date", "sheet dialog template fields: %s" % _sh_tpl["fields"]
+        _dpj.dirty = False
+        _before_n = len(_dpj.draft["fields"])
+        _add_n = _dpj.append_fields_from_headers([{"label": "检查日期", "type": "date", "show_in_list": True}, {"label": "表头新增列", "type": "text", "show_in_list": True}])
+        assert _add_n == 2 and len(_dpj.draft["fields"]) == _before_n + 2 and _dpj.dirty is True, "append header fields to draft"
+        _last_labels = [f["label"] for f in _dpj.draft["fields"][-2:]]
+        assert _last_labels[0].startswith("检查日期") and _last_labels[1] == "表头新增列", "append labels: %s" % _last_labels
+        _dpj.dirty = False
+        _sh_added = []
+        _sh_dlg2 = _siu.SheetHeaderTemplateDialog(app, on_append=lambda fs: (_sh_added.extend(fs) or len(fs)))
+        root.update()
+        _sh_dlg2.load_file(_sh_xlsx)
+        _sh_dlg2.target_var.set("append")
+        _sh_dlg2._on_target_change()
+        _sh_dlg2.create()
+        root.update()
+        assert len(_sh_added) == 3 and _sh_dlg2.closed, "append mode dialog callback"
+        result["checks"].append("sheet_header_ui")
+
         # 12b) v1.5.1：日期分段输入掩码 + 单位字段可输入并匹配单位库
         v151_name = "自检v151模板_%d" % int(time.time() * 1000)
         v151_fields = [

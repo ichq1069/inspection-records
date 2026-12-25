@@ -586,6 +586,8 @@ def ask_save_path(parent, title, initialfile, ext):
 
 def ask_open_path(parent, title, exts):
     fts = []
+    if "sheets" in exts:
+        fts.append(("Excel / CSV 表格文件", "*.xlsx *.xlsm *.xls *.csv *.txt"))
     if "xlsx" in exts:
         fts.append(("Excel / CSV 文件", "*.xlsx *.xlsm *.csv *.txt"))
     if "json_data" in exts:
