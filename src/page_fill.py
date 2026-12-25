@@ -29,6 +29,10 @@ class FillPage:
         self.trees = {}
         self.tab_btns = {}
         self.panels = {}
+        self.devices_by_member = {}
+        self._alive = True
+        self._auto_id = None
+        self._qr_photos = []
         self._build()
         self.reload()
 
@@ -83,6 +87,7 @@ class FillPage:
         self._build_forms_panel()
         self._build_members_panel()
         self._build_inbox_panel()
+        self.frame.bind("<Destroy>", self._on_destroy)
 
     def _tab_text(self, key, active):
         label = {"forms": "表单发布", "members": "队员与配对", "inbox": "同步收件"}[key]
@@ -118,8 +123,11 @@ class FillPage:
         self.panels["members"] = fr
         tk.Label(fr, text="队员无需单独账号：管理员为队员生成 6 位一次性配对码（10 分钟有效），队员在自己手机的 APK 或浏览器网页版输入即可配对。",
                  bg=panel, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=960).pack(fill="x", padx=14, pady=(10, 6))
-        tf, tree = T.make_tree(fr, ("name", "remark", "last", "state", "count"), ("姓名", "备注", "最近同步", "状态", "已收记录"),
-                               widths=(130, 210, 150, 70, 80), height=7, selectmode="browse")
+        tk.Label(fr, text="在线状态来自队员端心跳（打开 APK / 网页时每 10 秒上报，超过 25 秒判离线）。「拉取待同步」需对方在线，并在对方手机上点击「同意」后才会开始上传。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=960).pack(fill="x", padx=14, pady=(0, 6))
+        tf, tree = T.make_tree(fr, ("name", "online", "source", "device", "pending", "hb", "pull", "state"),
+                               ("姓名", "在线", "来源", "设备", "待同步", "最近心跳", "拉取状态", "启用"),
+                               widths=(90, 55, 55, 135, 55, 80, 145, 50), height=7, selectmode="browse")
         tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
         self.trees["members"] = tree
         tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
@@ -128,6 +136,10 @@ class FillPage:
         T.button(act, "新增队员", self.on_add_member, kind="primary", small=True).pack(side="left")
         self.btn_code = T.button(act, "显示配对码", self.on_show_code, small=True)
         self.btn_code.pack(side="left", padx=(6, 0))
+        self.btn_qr = T.button(act, "配对二维码", self.on_show_qr, small=True)
+        self.btn_qr.pack(side="left", padx=(6, 0))
+        self.btn_pull = T.button(act, "拉取待同步", self.on_pull, small=True)
+        self.btn_pull.pack(side="left", padx=(6, 0))
         self.btn_revoke = T.button(act, "撤销设备", self.on_revoke_tokens, kind="danger_ghost", small=True)
         self.btn_revoke.pack(side="left", padx=(6, 0))
         self.btn_toggle_member = T.button(act, "停用", self.on_toggle_member, small=True)
@@ -165,6 +177,7 @@ class FillPage:
         self.reload_members()
         self.reload_inbox()
         self.switch_tab(self.tab)
+        self._schedule_auto()
 
     def reload_active(self):
         if self.tab == "forms":
@@ -255,15 +268,31 @@ class FillPage:
             self.members = fill_store.list_members()
         except Exception:
             self.members = []
+        try:
+            devices = fill_store.list_devices()
+        except Exception:
+            devices = []
+        by_member = {}
+        for d in devices:
+            if d["member_id"] not in by_member:
+                by_member[d["member_id"]] = d
+        self.devices_by_member = by_member
         tree = self.trees.get("members")
         if tree is None:
             return
         selected = tree.selection()[0] if tree.selection() else None
         tree.delete(*tree.get_children())
         for m in self.members:
+            d = by_member.get(m["id"])
+            online = bool(d and d.get("online"))
+            src = "-" if not d else ("APK" if d.get("platform") == "apk" else ("网页" if d.get("platform") == "web" else (d.get("platform") or "-")))
+            device = T.truncate(d.get("device_name") or "-", 22) if d else "-"
+            pending = str(d.get("pending_count", 0)) if d else "-"
+            hb = self._heartbeat_text(d) if d else "从未"
+            pull = self._pull_text(d.get("pull") if d else None)
             tree.insert("", "end", iid=str(m["id"]), values=(
-                m["name"], m.get("remark") or "", _fmt(m.get("last_sync_at")) if m.get("last_sync_at") else "从未同步",
-                "启用" if int(m["enabled"]) else "已停用", m.get("submission_count", 0)))
+                m["name"], "在线" if online else "离线", src, device, pending, hb, pull,
+                "启用" if int(m["enabled"]) else "已停用"))
         if selected and tree.exists(selected):
             tree.selection_set(selected)
 
@@ -337,8 +366,10 @@ class FillPage:
             T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
         elif self.tab == "members":
             m = self._current_member()
-            for b in (self.btn_code, self.btn_revoke, self.btn_toggle_member, self.btn_rename):
+            for b in (self.btn_code, self.btn_qr, self.btn_revoke, self.btn_toggle_member, self.btn_rename):
                 T.set_enabled(b, m is not None)
+            d = self.devices_by_member.get(m["id"]) if m is not None else None
+            T.set_enabled(self.btn_pull, bool(m is not None and d and d.get("online")))
             if m is not None:
                 self.btn_toggle_member.configure(text=("停用" if int(m["enabled"]) else "启用"))
         elif self.tab == "inbox":
@@ -375,6 +406,173 @@ class FillPage:
             T.toast(self.app.root, "已复制主程序地址：%s" % url, "success")
         except Exception:
             T.show_warning(self.app.root, "复制失败", "请手动记录主程序地址：\n%s" % url)
+
+    # ------------------------------------------------------------------ 在线状态 / 拉取 / 二维码
+    def _on_destroy(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self.frame:
+            return
+        self._alive = False
+        if self._auto_id is not None:
+            try:
+                self.app.root.after_cancel(self._auto_id)
+            except Exception:
+                pass
+            self._auto_id = None
+
+    def _schedule_auto(self):
+        if not self._alive:
+            return
+        if self._auto_id is not None:
+            try:
+                self.app.root.after_cancel(self._auto_id)
+            except Exception:
+                pass
+        try:
+            self._auto_id = self.app.root.after(3000, self._auto_tick)
+        except Exception:
+            self._auto_id = None
+
+    def _auto_tick(self):
+        self._auto_id = None
+        if not self._alive or getattr(self.app, "current_obj", None) is not self:
+            return
+        try:
+            if self.tab == "members":
+                self.reload_members()
+                self._update_actions()
+        except Exception:
+            pass
+        self._schedule_auto()
+
+    def _heartbeat_text(self, d):
+        if not d or not d.get("last_seen"):
+            return "从未"
+        import time as _time
+        diff = int(_time.time()) - int(d.get("last_seen") or 0)
+        if diff < 0:
+            diff = 0
+        if diff <= 5:
+            return "刚刚"
+        if diff < 60:
+            return "%d 秒前" % diff
+        if diff < 3600:
+            return "%d 分钟前" % (diff // 60)
+        try:
+            return _time.strftime("%m-%d %H:%M", _time.localtime(int(d.get("last_seen") or 0)))
+        except Exception:
+            return "-"
+
+    def _pull_text(self, pr):
+        if not pr:
+            return "-"
+        st = pr.get("status")
+        if st == "pending":
+            return "等待对方确认"
+        if st == "accepted":
+            return "已同意·上传中"
+        if st == "done":
+            return pr.get("note") or "已完成"
+        if st == "rejected":
+            return "对方已拒绝"
+        if st == "expired":
+            return "已过期"
+        if st == "canceled":
+            return "已取消"
+        return str(st or "-")
+
+    def on_pull(self):
+        m = self._current_member()
+        if m is None:
+            return
+        d = self.devices_by_member.get(m["id"])
+        if not d or not d.get("online"):
+            T.show_warning(self.app.root, "设备不在线",
+                           "「%s」当前没有在线设备。\n请让队员打开「队员填报」APK 或网页版并保持页面在前台，再点刷新/拉取。" % m["name"])
+            return
+        src = "APK" if d.get("platform") == "apk" else ("网页" if d.get("platform") == "web" else (d.get("platform") or "设备"))
+        msg = ("向「%s」的在线设备发送拉取请求？\n\n设备：%s · %s\n当前待同步：%s 条\n\n"
+               "对方设备会弹出确认框，队员点击「同意」后才会开始上传（只上传待同步记录，不读取草稿和已同步记录）。\n60 秒内未回应自动失效。") % (
+            m["name"], src, d.get("device_name") or "未知设备", d.get("pending_count", 0))
+        if not T.ask_confirm(self.app.root, "拉取待同步（需对方同意）", msg):
+            return
+        try:
+            res = fill_store.create_pull_request(d["token_hash"])
+        except Exception as e:
+            T.show_error(self.app.root, "发送失败", str(e))
+            return
+        if not res.get("ok"):
+            T.show_warning(self.app.root, "无法拉取", res.get("message") or "发送拉取请求失败")
+            return
+        T.toast(self.app.root, "已发送拉取请求，等待「%s」在手机上确认" % m["name"], "success")
+        self.reload_members()
+        self._update_actions()
+
+    def _qr_photo(self, text, scale=6):
+        try:
+            import fill_qr
+            b64 = fill_qr.png_base64(text, scale=scale, border=2)
+            photo = tk.PhotoImage(data=b64)
+        except Exception as e:
+            T.show_warning(self.app.root, "二维码生成失败", "无法生成二维码：%s" % e)
+            return None
+        self._qr_photos.append(photo)
+        return photo
+
+    def on_show_qr(self):
+        m = self._current_member()
+        if m is None:
+            return
+        try:
+            res = fill_store.generate_pair_code(m["id"])
+        except Exception as e:
+            T.show_warning(self.app.root, "无法生成配对码", str(e))
+            return
+        import fill_qr
+        urls = self._urls()
+        addr = urls[0] if urls else ("http://<本机IP>:%s" % db.get_lan_port())
+        uri = fill_qr.pair_uri(addr, res["code"])
+        photo = self._qr_photo(uri, scale=6)
+        if photo is None:
+            return
+        apk_photo = None
+        if urls:
+            apk_photo = self._qr_photo(urls[0] + "/fill/app.apk", scale=4)
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(self.app.root)
+        top.title("配对二维码 — %s" % m["name"])
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.resizable(False, False)
+        top._qr_keep = [photo] + ([apk_photo] if apk_photo is not None else [])
+        body = tk.Frame(top, bg=panel)
+        body.pack(padx=22, pady=18)
+        left = tk.Frame(body, bg=panel)
+        left.pack(side="left", anchor="n")
+        tk.Label(left, text="队员：%s" % m["name"], bg=panel, fg=T.COLORS["ink"], font=T.f(13, True)).pack(anchor="w")
+        tk.Label(left, text="用「队员填报」APK 的「扫码配对」扫描", bg=panel, fg=T.COLORS["ink2"], font=T.f(9)).pack(anchor="w", pady=(2, 8))
+        tk.Label(left, image=photo, bg="#ffffff", bd=1, relief="solid").pack()
+        tk.Label(left, text="主程序地址：%s   配对码：%s" % (addr, res["code"]), bg=panel, fg=T.COLORS["ink"], font=T.f(11, True)).pack(anchor="w", pady=(8, 2))
+        tk.Label(left, text="配对码 10 分钟内有效，仅可使用一次；扫完自动完成配对并同步表单。", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w")
+        if apk_photo is not None:
+            right = tk.Frame(body, bg=panel)
+            right.pack(side="left", anchor="n", padx=(20, 0))
+            tk.Label(right, text="下载安装 APK", bg=panel, fg=T.COLORS["ink"], font=T.f(10, True)).pack(anchor="w")
+            tk.Label(right, text="手机扫码下载", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(2, 8))
+            tk.Label(right, image=apk_photo, bg="#ffffff", bd=1, relief="solid").pack()
+            tk.Label(right, text=urls[0] + "/fill/app.apk", bg=panel, fg=T.COLORS["ink3"], font=T.f(8)).pack(anchor="w", pady=(6, 0))
+        btns = tk.Frame(top, bg=panel)
+        btns.pack(fill="x", padx=22, pady=(0, 14))
+        T.button(btns, "关闭", top.destroy, small=True).pack(side="right")
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
+        top.bind("<Escape>", lambda e: top.destroy())
+        self.reload_members()
 
     # ------------------------------------------------------------------ 表单发布
     def on_publish(self):

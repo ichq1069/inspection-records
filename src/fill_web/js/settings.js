@@ -38,6 +38,16 @@
     }
     cardPair.appendChild(curBox);
 
+    if (window.XFNative && typeof window.XFNative.scanPair === 'function') {
+      var scanBtn = h('button', 'btn btn-primary btn-block', '扫码配对（扫描主程序二维码）');
+      scanBtn.type = 'button';
+      scanBtn.addEventListener('click', function () {
+        try { window.XFNative.scanPair(); } catch (e) { /* 忽略 */ }
+      });
+      cardPair.appendChild(scanBtn);
+      cardPair.appendChild(h('div', 'set-hint', '点击后对准主程序「队员填报 → 队员与配对 → 配对二维码」，扫完自动填入地址与配对码并配对。'));
+    }
+
     var fUrl = h('div', 'set-field');
     var lUrl = h('label', 'set-label', '主程序地址');
     lUrl.setAttribute('for', 'setUrl');
@@ -142,7 +152,8 @@
       testBtn.disabled = true;
       var deviceName = (navigator.userAgent || 'Web').slice(0, 60);
       try {
-        var r = await api.pair(base, { code: code, device_name: deviceName, platform: 'web', app_version: util.APP_VERSION });
+        var pairPlatform = (window.XFNative && typeof window.XFNative.scanPair === 'function') ? 'apk' : 'web';
+        var r = await api.pair(base, { code: code, device_name: deviceName, platform: pairPlatform, app_version: util.APP_VERSION });
         if (r.member.id === null || r.member.id === undefined) throw new Error('配对响应缺少队员信息');
         var member = { id: r.member.id, name: r.member.name == null ? '' : String(r.member.name) };
         store.upsertIdentity(base, r.token, member);
@@ -159,6 +170,7 @@
           return;
         }
         app.setConn('checking');
+        if (MF.presence) { try { MF.presence.start(); } catch (eS) { /* 忽略 */ } }
         ui.toast('配对成功：' + (member.name || '队员') + '，正在同步…', 'ok');
         app.navigate('#/home');
         MF.sync.run({ manual: true }).catch(function () {});

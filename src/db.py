@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -356,6 +356,23 @@ def init_db():
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_form ON fill_submissions(form_id, received_at)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_subs_member ON fill_submissions(member_id, received_at)")
+        # v2.2 在线状态 / 主动拉取：设备令牌补充最近心跳、IP、待同步条数；拉取请求表
+        _fill_tok_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_tokens)").fetchall()]
+        for _col, _ddl in (("last_seen_at", "TEXT NOT NULL DEFAULT ''"), ("last_ip", "TEXT NOT NULL DEFAULT ''"),
+                           ("pending_count", "INTEGER NOT NULL DEFAULT 0")):
+            if _col not in _fill_tok_cols:
+                c.execute("ALTER TABLE fill_tokens ADD COLUMN %s %s" % (_col, _ddl))
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_pull_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            member_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            responded_at TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT ''
+        )""")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_fill_pull_member ON fill_pull_requests(member_id, status)")
 
 
 # ---------------------------------------------------------------------------

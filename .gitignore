@@ -9,6 +9,7 @@ src/_build/
 _build/
 _py38/
 *.exe
+*.apk
 *.spec
 
 # Python 缓存

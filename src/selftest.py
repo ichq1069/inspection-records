@@ -2098,6 +2098,41 @@ def run_selftest(outfile, app_cls=None):
             assert int(db.get_record(_frp["record_id"]).get("pending") or 0) == 1, "fill pending flag"
             result["checks"].append("fill_revoke_pending")
 
+            # 在线心跳 / 主动拉取（需设备同意）/ 配对二维码
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", _json.dumps({"pending": 2, "platform": "web", "device_name": "selftest2"}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _fst == 200 and _json.loads(_fbd)["ok"], "fill heartbeat"
+            _fdev = None
+            for _fd in _fs.list_devices():
+                if _fd["member_id"] == _f_mid and _fd["online"]:
+                    _fdev = _fd
+                    break
+            assert _fdev is not None and _fdev["pending_count"] == 2, "fill online device"
+            _fpr = _fs.create_pull_request(_fdev["token_hash"])
+            assert _fpr.get("ok"), "fill pull create: %s" % _fpr
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", _json.dumps({"pending": 1}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            _fbeat = _json.loads(_fbd)
+            assert _fbeat.get("pull_request") and _fbeat["pull_request"]["id"] == _fpr["id"], "fill pull delivered"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pull/respond", _json.dumps({"id": _fpr["id"], "action": "accept"}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _fst == 200 and _json.loads(_fbd)["status"] == "accepted", "fill pull accept"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pull/respond", _json.dumps({"id": _fpr["id"], "action": "done", "uploaded": 1}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _fst == 200 and _json.loads(_fbd)["status"] == "done", "fill pull done"
+            _fd2 = None
+            for _fd in _fs.list_devices():
+                if _fd["token_hash"] == _fdev["token_hash"]:
+                    _fd2 = _fd
+                    break
+            assert _fd2 and _fd2["pull"] and _fd2["pull"]["status"] == "done", "fill pull status"
+            _fpr2 = _fs.create_pull_request(_fdev["token_hash"])
+            assert _fpr2.get("ok"), "fill pull2 create"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", _json.dumps({"pending": 1}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/pull/respond", _json.dumps({"id": _fpr2["id"], "action": "reject"}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert _fst == 200 and _json.loads(_fbd)["status"] == "rejected", "fill pull reject"
+            import fill_qr as _fqr
+            _furi = _fqr.pair_uri("http://192.168.1.10:8765/", "123456")
+            assert _furi == "xf-fill://pair?u=http%3A%2F%2F192.168.1.10%3A8765&c=123456", "fill qr uri"
+            assert len(_fqr.png_base64(_furi)) > 200, "fill qr png"
+            result["checks"].append("fill_presence_pull_qr")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
@@ -2124,6 +2159,7 @@ def run_selftest(outfile, app_cls=None):
                 try:
                     with db.connect() as _fc:
                         _fc.execute("DELETE FROM fill_submissions WHERE member_id=?", (_f_mid,))
+                        _fc.execute("DELETE FROM fill_pull_requests WHERE member_id=?", (_f_mid,))
                 except Exception:
                     pass
                 try:

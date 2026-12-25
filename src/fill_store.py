@@ -17,6 +17,8 @@ PAIR_CODE_TTL_SECONDS = 10 * 60
 MAX_SUBMISSION_RECORDS = 10
 MAX_BATCH_BYTES = 40 * 1024 * 1024
 PAIR_LOCK_KEY = "__fill_pair__"
+ONLINE_WINDOW = 25        # 最近心跳在这个秒数内算“在线”
+PULL_TTL_SECONDS = 60     # 主程序拉取请求的有效等待时间（秒）
 
 
 class FillReject(Exception):
@@ -323,20 +325,21 @@ def pair_member(code, device_name="", platform="", app_version=""):
 
 
 def authenticate_token(token):
-    """校验 Bearer 令牌，返回 (member, error_code)。"""
+    """校验 Bearer 令牌，返回 (member, error_code)。member 含 token_hash / platform / device_name。"""
     token = str(token or "").strip()
     if not token:
         return None, "UNAUTHORIZED"
     th = _sha("filltoken:" + token)
     with db.connect() as c:
-        row = c.execute("SELECT t.member_id, t.revoked, m.name, m.enabled FROM fill_tokens t "
+        row = c.execute("SELECT t.member_id, t.revoked, t.platform, t.device_name, m.name, m.enabled FROM fill_tokens t "
                         "JOIN fill_members m ON m.id=t.member_id WHERE t.token_hash=?", (th,)).fetchone()
         if not row or int(row["revoked"]):
             return None, "UNAUTHORIZED"
         if not int(row["enabled"]):
             return None, "MEMBER_DISABLED"
         c.execute("UPDATE fill_tokens SET last_used_at=? WHERE token_hash=?", (db.now_str(), th))
-        return {"id": int(row["member_id"]), "name": row["name"]}, None
+        return {"id": int(row["member_id"]), "name": row["name"], "token_hash": th,
+                "platform": row["platform"] or "", "device_name": row["device_name"] or ""}, None
 
 
 def revoke_member_tokens(member_id):
@@ -348,6 +351,144 @@ def revoke_member_tokens(member_id):
 def touch_member_sync(member_id):
     with db.connect() as c:
         c.execute("UPDATE fill_members SET last_sync_at=? WHERE id=?", (db.now_str(), member_id))
+
+
+def _expire_pulls(c, now_ts=None):
+    now_ts = int(now_ts if now_ts is not None else time.time())
+    c.execute("UPDATE fill_pull_requests SET status='expired' WHERE status='pending' AND CAST(expires_at AS INTEGER) < ?", (now_ts,))
+
+
+def _pull_dict(r):
+    if r is None:
+        return None
+    return {"id": int(r["id"]), "status": r["status"], "created_at": r["created_at"],
+            "responded_at": r["responded_at"], "note": r["note"] or ""}
+
+
+def touch_presence(token_hash, ip="", pending_count=None, platform="", device_name=""):
+    """记录设备最近一次心跳（时间戳为 epoch 秒）、IP 与待同步条数。"""
+    ts = str(int(time.time()))
+    with db.connect() as c:
+        row = c.execute("SELECT token_hash FROM fill_tokens WHERE token_hash=?", (token_hash,)).fetchone()
+        if not row:
+            return False
+        if pending_count is None:
+            c.execute("UPDATE fill_tokens SET last_seen_at=?, last_ip=? WHERE token_hash=?",
+                      (ts, str(ip or "")[:64], token_hash))
+        else:
+            try:
+                pc = max(0, min(99999, int(pending_count)))
+            except Exception:
+                pc = 0
+            c.execute("UPDATE fill_tokens SET last_seen_at=?, last_ip=?, pending_count=? WHERE token_hash=?",
+                      (ts, str(ip or "")[:64], pc, token_hash))
+    return True
+
+
+def create_pull_request(token_hash):
+    """管理员对在线设备发起「拉取待同步」请求；设备下次心跳收到并在本机征求队员同意。"""
+    ts = int(time.time())
+    with db.connect() as c:
+        _expire_pulls(c, ts)
+        t = c.execute("SELECT t.token_hash, t.member_id, t.revoked, t.last_seen_at, m.enabled FROM fill_tokens t "
+                      "JOIN fill_members m ON m.id=t.member_id WHERE t.token_hash=?", (token_hash,)).fetchone()
+        if not t or int(t["revoked"]) or not int(t["enabled"]):
+            return _err("DEVICE_UNAVAILABLE", "该设备已失效或队员已停用")
+        try:
+            last = float(t["last_seen_at"] or 0)
+        except Exception:
+            last = 0
+        if ts - last > ONLINE_WINDOW:
+            return _err("DEVICE_OFFLINE", "该设备当前不在线（未打开队员端或已断开）")
+        c.execute("UPDATE fill_pull_requests SET status='canceled' WHERE token_hash=? AND status='pending'", (token_hash,))
+        cur = c.execute("INSERT INTO fill_pull_requests(member_id, token_hash, created_at, expires_at, status) VALUES (?,?,?,?,'pending')",
+                        (int(t["member_id"]), token_hash, iso_now(), str(ts + PULL_TTL_SECONDS)))
+        rid = cur.lastrowid
+    return {"ok": True, "id": int(rid), "expires_in": PULL_TTL_SECONDS}
+
+
+def poll_pull_request(token_hash):
+    """设备心跳时调用：返回待回应的最新拉取请求（等待队员同意），没有则 None。"""
+    ts = int(time.time())
+    with db.connect() as c:
+        _expire_pulls(c, ts)
+        r = c.execute("SELECT * FROM fill_pull_requests WHERE token_hash=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                      (token_hash,)).fetchone()
+        if r is None:
+            return None
+        try:
+            exp = int(r["expires_at"])
+        except Exception:
+            exp = ts
+        return {"id": int(r["id"]), "created_at": r["created_at"], "expires_in": max(0, exp - ts)}
+
+
+def respond_pull_request(member_id, token_hash, req_id, action, uploaded=0):
+    """设备回应拉取请求：accept（同意）/ reject（拒绝）/ done（同意后同步完成）。"""
+    ts = int(time.time())
+    action = str(action or "")
+    with db.connect() as c:
+        _expire_pulls(c, ts)
+        try:
+            rid = int(req_id)
+        except Exception:
+            rid = 0
+        r = c.execute("SELECT * FROM fill_pull_requests WHERE id=? AND member_id=? AND token_hash=?",
+                      (rid, member_id, token_hash)).fetchone()
+        if r is None:
+            return _err("PULL_NOT_FOUND", "拉取请求不存在")
+        st = r["status"]
+        now_iso = iso_now()
+        if action in ("accept", "reject"):
+            if st != "pending":
+                return _err("PULL_BAD_STATE", "该拉取请求已处理或已过期")
+            if action == "accept":
+                c.execute("UPDATE fill_pull_requests SET status='accepted', responded_at=? WHERE id=?", (now_iso, rid))
+                return {"ok": True, "status": "accepted"}
+            c.execute("UPDATE fill_pull_requests SET status='rejected', responded_at=?, note=? WHERE id=?",
+                      (now_iso, "队员已拒绝", rid))
+            return {"ok": True, "status": "rejected"}
+        if action == "done":
+            if st not in ("accepted", "pending"):
+                return _err("PULL_BAD_STATE", "该拉取请求已处理或已过期")
+            try:
+                up = max(0, int(uploaded or 0))
+            except Exception:
+                up = 0
+            c.execute("UPDATE fill_pull_requests SET status='done', responded_at=?, note=? WHERE id=?",
+                      (now_iso, "已上传 %d 条" % up, rid))
+            return {"ok": True, "status": "done", "uploaded": up}
+        return _err("PULL_BAD_ACTION", "未知操作")
+
+
+def list_devices():
+    """主程序「在线设备」列表：每个未撤销令牌一行（在线状态、平台、设备、IP、待同步条数、最近拉取请求状态）。"""
+    ts = int(time.time())
+    with db.connect() as c:
+        _expire_pulls(c, ts)
+        rows = c.execute(
+            "SELECT t.token_hash, t.member_id, t.device_name, t.platform, t.app_version, t.last_seen_at, t.last_ip, "
+            "t.pending_count, t.revoked, m.name AS member_name, m.enabled AS member_enabled "
+            "FROM fill_tokens t JOIN fill_members m ON m.id=t.member_id WHERE t.revoked=0 "
+            "ORDER BY m.id, CAST(t.last_seen_at AS INTEGER) DESC").fetchall()
+        latest = {}
+        for rr in c.execute("SELECT * FROM fill_pull_requests ORDER BY id DESC LIMIT 300").fetchall():
+            if rr["token_hash"] not in latest:
+                latest[rr["token_hash"]] = rr
+    out = []
+    for r in rows:
+        try:
+            last = int(float(r["last_seen_at"] or 0))
+        except Exception:
+            last = 0
+        out.append({
+            "token_hash": r["token_hash"], "member_id": int(r["member_id"]), "member_name": r["member_name"] or "",
+            "enabled": bool(int(r["member_enabled"])), "device_name": r["device_name"] or "",
+            "platform": r["platform"] or "", "last_seen": last, "last_ip": r["last_ip"] or "",
+            "pending_count": int(r["pending_count"] or 0), "online": (ts - last) <= ONLINE_WINDOW,
+            "pull": _pull_dict(latest.get(r["token_hash"])),
+        })
+    return out
 
 
 def get_auto_import():

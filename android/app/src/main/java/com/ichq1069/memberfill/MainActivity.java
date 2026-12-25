@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.MediaStore;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -17,6 +18,8 @@ import android.widget.FrameLayout;
 
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
+
+import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -32,6 +35,7 @@ public class MainActivity extends Activity {
     private static final String START_URL = "http://appassets.androidplatform.net/assets/index.html";
     private static final String ASSET_DOMAIN = "appassets.androidplatform.net";
     private static final int REQ_FILE = 1001;
+    private static final int REQ_SCAN = 1002;
 
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
@@ -59,6 +63,9 @@ public class MainActivity extends Activity {
         s.setAllowContentAccess(true);
         s.setLoadsImagesAutomatically(true);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
+
+        // 仅暴露一个「扫码配对」方法给页面（APK 设置页的「扫码配对」按钮调用）
+        webView.addJavascriptInterface(new ScanBridge(), "XFNative");
 
         final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                 .setDomain(ASSET_DOMAIN)
@@ -179,8 +186,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private class ScanBridge {
+        @JavascriptInterface
+        public void scanPair() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        startActivityForResult(new Intent(MainActivity.this, ScanActivity.class), REQ_SCAN);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_SCAN) {
+            if (webView != null) {
+                String js;
+                String text = (data != null) ? data.getStringExtra("text") : null;
+                if (resultCode == RESULT_OK && text != null && text.length() > 0) {
+                    js = "window.MF && MF.app && MF.app.onQrScanned && MF.app.onQrScanned(" + JSONObject.quote(text) + ");";
+                } else {
+                    String err = (data != null && data.getStringExtra("error") != null) ? data.getStringExtra("error") : "未扫描到二维码或已取消";
+                    js = "window.MF && MF.ui && MF.ui.toast(" + JSONObject.quote(err) + ",'info');";
+                }
+                webView.evaluateJavascript(js, null);
+            }
+            return;
+        }
         if (requestCode != REQ_FILE) {
             super.onActivityResult(requestCode, resultCode, data);
             return;

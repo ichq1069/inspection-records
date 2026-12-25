@@ -219,5 +219,15 @@
     return util.errMsg(e);
   };
 
+  /* 在线心跳：上报待同步条数，返回主程序拉取请求（需用户在本机同意） */
+  api.heartbeat = function (baseUrl, token, payload) {
+    return jsonRequest('POST', api.apiUrl(baseUrl, '/heartbeat'), payload || {}, token, 8000);
+  };
+
+  /* 回应主程序拉取请求：accept / reject / done */
+  api.pullRespond = function (baseUrl, token, payload) {
+    return jsonRequest('POST', api.apiUrl(baseUrl, '/pull/respond'), payload || {}, token, 10000);
+  };
+
   MF.api = api;
 })();

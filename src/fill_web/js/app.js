@@ -272,6 +272,9 @@
     bindEvents();
     renderRoute();
     refreshBadge();
+    if (dbOk && ident && ident.token && MF.presence) {
+      try { MF.presence.start(); } catch (ePr) { /* 忽略 */ }
+    }
     try {
       if (navigator.storage && typeof navigator.storage.persist === 'function') {
         var pr = navigator.storage.persist();
@@ -286,6 +289,48 @@
     }
   }
 
+  function parsePairQr(text) {
+    var s = String(text == null ? '' : text).trim();
+    var m = /^xf-fill:\/\/pair\?(.*)$/i.exec(s);
+    if (!m) return null;
+    var out = {};
+    var parts = m[1].split('&');
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var eq = parts[i].indexOf('=');
+      var k = eq >= 0 ? parts[i].slice(0, eq) : parts[i];
+      var v = eq >= 0 ? parts[i].slice(eq + 1) : '';
+      try { out[decodeURIComponent(k)] = decodeURIComponent(v); } catch (e) { out[k] = v; }
+    }
+    if (!out.u || !/^\d{6}$/.test(String(out.c || ''))) return null;
+    return out;
+  }
+
+  /* APK 原生扫码完成后回调：解析 xf-fill://pair?u=地址&c=配对码，填入设置页并自动点「配对」 */
+  function onQrScanned(text) {
+    var p = parsePairQr(text);
+    if (!p) {
+      ui.toast('不是「队员填报」的配对二维码，请扫描主程序的「配对二维码」', 'err');
+      return false;
+    }
+    state.settingsInputs.serverUrl = p.u;
+    state.settingsInputs.pairCode = p.c;
+    if (state.route.name !== 'settings') {
+      navigate('#/settings');
+    } else {
+      renderRoute();
+    }
+    setTimeout(function () {
+      try {
+        var btns = document.querySelectorAll('#view button');
+        for (var i = 0; i < btns.length; i++) {
+          if (String(btns[i].textContent || '').trim() === '配对') { btns[i].click(); break; }
+        }
+      } catch (e) { /* 忽略 */ }
+    }, 200);
+    return true;
+  }
+
   MF.app = {
     navigate: navigate,
     rerender: rerender,
@@ -293,6 +338,7 @@
     setConn: setConn,
     startSync: startSync,
     openCurrentDb: openCurrentDb,
+    onQrScanned: onQrScanned,
     isCurrent: function (seq) { return state.renderSeq === seq; }
   };
   try {

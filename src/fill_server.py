@@ -185,6 +185,12 @@ def handle_post(handler, path, query):
     if path == "/api/fill/v1/submissions":
         _handle_submissions(handler)
         return
+    if path == "/api/fill/v1/heartbeat":
+        _handle_heartbeat(handler)
+        return
+    if path == "/api/fill/v1/pull/respond":
+        _handle_pull_respond(handler)
+        return
     _err(handler, 404, "NOT_FOUND", "接口不存在")
 
 
@@ -229,6 +235,42 @@ def _handle_forms_check(handler):
         body = {}
     res = fill_store.check_forms(body.get("forms") or {}, body.get("units_hash") or "")
     res["member"] = {"id": member["id"], "name": member["name"]}
+    res["server_time"] = fill_store.iso_now()
+    _json(handler, res, 200)
+
+
+def _handle_heartbeat(handler):
+    """队员端在线心跳：上报待同步条数；返回当前待回应的主程序拉取请求（需要队员在本机同意）。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    body, err = _read_json(handler, MAX_JSON_BYTES)
+    if err is not None or not isinstance(body, dict):
+        body = {}
+    ip = handler.client_address[0] if getattr(handler, "client_address", None) else ""
+    pending = body.get("pending")
+    if pending is None:
+        pending = 0
+    fill_store.touch_presence(member["token_hash"], ip=ip, pending_count=pending)
+    pr = fill_store.poll_pull_request(member["token_hash"])
+    _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "pull_request": pr}, 200)
+
+
+def _handle_pull_respond(handler):
+    """队员端回应拉取请求：accept / reject / done（同意并同步完成后回报上传条数）。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    body, err = _read_json(handler, MAX_JSON_BYTES)
+    if err is not None or not isinstance(body, dict):
+        _err(handler, 400, "BAD_REQUEST", "请求内容无效")
+        return
+    res = fill_store.respond_pull_request(member["id"], member["token_hash"], body.get("id"),
+                                          str(body.get("action") or ""), body.get("uploaded") or 0)
+    if not res.get("ok"):
+        code = res.get("code") or "ERROR"
+        _err(handler, 409 if code == "PULL_BAD_STATE" else 404, code, res.get("message") or "操作失败")
+        return
     res["server_time"] = fill_store.iso_now()
     _json(handler, res, 200)
 
