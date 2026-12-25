@@ -73,6 +73,7 @@
       if (!nm || seen[nm]) continue;
       seen[nm] = true;
       out.push({
+        id: (it.id !== undefined && it.id !== null) ? it.id : null,
         name: nm,
         address: str(it.address),
         contact: str(it.contact),

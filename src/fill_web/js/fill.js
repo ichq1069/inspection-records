@@ -668,8 +668,9 @@
       var uname = util.trim(u.name == null ? '' : u.name);
       var uqInfo = quotaUnitInfo(session.form, field, session);
       if (uqInfo) {
-        if (uname === '') return '请填写「' + label + '」的单位名称（本表单按受检单位限填）';
-        if (uqInfo.units.length && uqInfo.units.indexOf(uname) < 0) return '「' + uname + '」不在本次可填报的单位名单中';
+        if (!uqInfo.units.length) return '可填报单位名单为空，请先同步表单和单位库';
+        if (uname === '') return '请选择「' + label + '」的单位（仅限配额单位名单）';
+        if (uqInfo.units.indexOf(uname) < 0) return '「' + uname + '」不在本次可填报的单位名单中';
         var nUsed = Math.floor(Number(uqInfo.used[uname]) || 0);
         if (nUsed >= uqInfo.per_unit) {
           if (uqInfo.per_unit === 1) return '「' + uname + '」已填报（每个单位限 1 份）';
@@ -1091,16 +1092,46 @@
 
   /* ---------------- 单位选择面板 ---------------- */
 
-  function openUnitPicker(session, field, onPick) {
-    var sheet = ui.openSheet('选择单位');
+  function openUnitPicker(session, field, onPick, opts) {
+    opts = opts || {};
+    var restrict = !!opts.restrict;
+    var usedMap = (opts.used && typeof opts.used === 'object') ? opts.used : {};
+    var perUnit = Math.max(1, Math.floor(Number(opts.perUnit) || 1));
+    var allUnits = session.units || [];
+    var byName = {};
+    for (var bi = 0; bi < allUnits.length; bi++) {
+      if (allUnits[bi] && allUnits[bi].name) byName[String(allUnits[bi].name)] = allUnits[bi];
+    }
+    var units = [];
+    if (restrict && Array.isArray(opts.unitNames)) {
+      for (var ai = 0; ai < opts.unitNames.length; ai++) {
+        var nm = util.trim(String(opts.unitNames[ai] == null ? '' : opts.unitNames[ai]));
+        if (!nm) continue;
+        var u0 = byName[nm];
+        units.push(u0 ? u0 : { id: null, name: nm, address: '', contact: '', phone: '' });
+      }
+      units.sort(function (a, b) {
+        var fa = (Number(usedMap[a.name]) || 0) >= perUnit ? 1 : 0;
+        var fb = (Number(usedMap[b.name]) || 0) >= perUnit ? 1 : 0;
+        if (fa !== fb) return fa - fb;
+        return String(a.name).localeCompare(String(b.name));
+      });
+    } else {
+      units = allUnits.slice();
+    }
+    var sheet = ui.openSheet(restrict ? '选择单位（配额名单）' : '选择单位');
     var search = h('input', 'inp unit-search');
     search.type = 'search';
-    search.placeholder = '搜索单位名称 / 地址 / 联系人';
+    search.placeholder = restrict ? '搜索配额单位名称' : '搜索单位名称 / 地址 / 联系人';
     search.autocomplete = 'off';
     sheet.body.appendChild(search);
+    var tip = null;
+    if (restrict) {
+      tip = h('div', 'unit-quota-tip', '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + perUnit + ' 份（已满的单位不可选择）');
+      sheet.body.appendChild(tip);
+    }
     var listEl = h('div', 'unit-list');
     sheet.body.appendChild(listEl);
-    var units = session.units || [];
 
     function paint(kw) {
       listEl.textContent = '';
@@ -1115,15 +1146,22 @@
         }
         shown++;
         (function (unit) {
-          var item = h('button', 'unit-item');
+          var used = Math.floor(Number(usedMap[unit.name]) || 0);
+          var full = restrict && used >= perUnit;
+          var item = h('button', 'unit-item' + (full ? ' unit-item-full' : ''));
           item.type = 'button';
-          item.appendChild(h('div', 'unit-item-name', unit.name));
+          item.appendChild(h('div', 'unit-item-name', full ? (unit.name + '（名额已满）') : unit.name));
           var sub = [];
+          if (restrict) sub.push('已填 ' + used + '/' + perUnit + (full ? ' · 已满' : ''));
           if (unit.address) sub.push(String(unit.address));
           if (unit.contact) sub.push('联系人：' + unit.contact);
           if (unit.phone) sub.push('电话：' + unit.phone);
           if (sub.length) item.appendChild(h('div', 'unit-item-sub', sub.join(' · ')));
           item.addEventListener('click', function () {
+            if (full) {
+              ui.toast('「' + unit.name + '」名额已满（每个单位限 ' + perUnit + ' 份）', 'info');
+              return;
+            }
             sheet.close();
             onPick(unit);
           });
@@ -1131,7 +1169,10 @@
         })(u);
       }
       if (!shown) {
-        listEl.appendChild(h('div', 'unit-empty', units.length ? '没有匹配的单位' : '单位库为空，请手动填写，或先回首页同步单位库'));
+        var emptyTxt = units.length ? '没有匹配的单位'
+          : (restrict ? '可填单位名单为空，请先同步表单和单位库（或联系管理员维护单位名单）'
+            : '单位库为空，请手动填写，或先回首页同步单位库');
+        listEl.appendChild(h('div', 'unit-empty', emptyTxt));
       }
     }
 
@@ -1266,11 +1307,20 @@
       dom.focusEl = btns[0] || null;
     } else if (t === 'unit') {
       var u = (session.data[field.id] && typeof session.data[field.id] === 'object') ? session.data[field.id] : { name: '', address: '', contact: '', phone: '' };
+      var uqInfo = quotaUnitInfo(session.form, field, session);
+      var quotaField = !!uqInfo;
       var row = h('div', 'unit-name-row');
       var nameInp = h('input', 'inp');
       nameInp.type = 'text';
       nameInp.autocomplete = 'off';
-      nameInp.placeholder = '单位名称（可手动输入）';
+      if (quotaField) {
+        nameInp.readOnly = true;
+        nameInp.className = 'inp inp-readonly';
+        nameInp.placeholder = '请点击右侧「选择单位」（仅限配额名单）';
+        nameInp.title = '本表单按单位配额填写，只能从配额单位名单中选择';
+      } else {
+        nameInp.placeholder = '单位名称（可手动输入）';
+      }
       nameInp.value = u.name || '';
       var pickBtn = h('button', 'btn btn-ghost btn-pick-unit', '选择单位');
       pickBtn.type = 'button';
@@ -1292,6 +1342,7 @@
         return cur;
       }
       nameInp.addEventListener('input', function () {
+        if (quotaField) return; /* 配额表单只能通过单位名单选择 */
         var cur = unitObj();
         cur.name = nameInp.value;
         setValue(session, field, cur);
@@ -1313,21 +1364,40 @@
           subInputs[sd.key] = inp2;
         })(subDefs[si]);
       }
+      function applyPickedUnit(unit) {
+        var prev = (session.data[field.id] && typeof session.data[field.id] === 'object') ? session.data[field.id] : {};
+        var same = String(prev.name || '') === String(unit.name || '');
+        var nu = {
+          name: unit.name || '',
+          address: unit.address ? String(unit.address) : (same ? String(prev.address || '') : ''),
+          contact: unit.contact ? String(unit.contact) : (same ? String(prev.contact || '') : ''),
+          phone: unit.phone ? String(unit.phone) : (same ? String(prev.phone || '') : '')
+        };
+        nameInp.value = nu.name;
+        subInputs.address.value = nu.address;
+        subInputs.contact.value = nu.contact;
+        subInputs.phone.value = nu.phone;
+        setValue(session, field, nu);
+      }
       pickBtn.addEventListener('click', function () {
-        openUnitPicker(session, field, function (unit) {
-          var nu = {
-            name: unit.name || '',
-            address: unit.address || '',
-            contact: unit.contact || '',
-            phone: unit.phone || ''
-          };
-          nameInp.value = nu.name;
-          subInputs.address.value = nu.address;
-          subInputs.contact.value = nu.contact;
-          subInputs.phone.value = nu.phone;
-          setValue(session, field, nu);
+        var qinfo = quotaUnitInfo(session.form, field, session);
+        if (!qinfo) {
+          openUnitPicker(session, field, applyPickedUnit);
+          return;
+        }
+        if (!qinfo.units.length) {
+          ui.toast('可填单位名单为空，请先同步表单和单位库（或联系管理员维护单位名单）', 'info');
+          return;
+        }
+        openUnitPicker(session, field, applyPickedUnit, {
+          restrict: true, unitNames: qinfo.units, used: qinfo.used, perUnit: qinfo.per_unit
         });
       });
+      if (quotaField) {
+        nameInp.addEventListener('click', function () { pickBtn.click(); });
+        var qtip = h('div', 'field-tip', '本表单按单位配额填写：只能从配额单位名单中选择，每个单位最多 ' + uqInfo.per_unit + ' 份（已满的单位不可选择）');
+        ctl.insertBefore(qtip, subInputs.address || null);
+      }
       dom.focusEl = nameInp;
     } else if (t === 'image') {
       var maxCount = maxCountOf(field);

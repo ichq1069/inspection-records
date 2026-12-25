@@ -67,6 +67,18 @@ def units_snapshot():
     return out
 
 
+def units_minimal():
+    """供 JSON / 公开仓库 bundle 分发的单位库最小信息：仅 id 与名称（不含联系人、电话、地址）。"""
+    out = []
+    for u in db.list_units():
+        nm = str(u.get("name") or "").strip()
+        if not nm:
+            continue
+        out.append({"id": u.get("id"), "name": nm})
+    out.sort(key=lambda x: x["name"])
+    return out
+
+
 def units_hash():
     return "sha256:" + _sha(_canon(units_snapshot()))
 
@@ -272,7 +284,7 @@ def export_package(template_id):
     pkg["exported_at"] = iso_now()
     pkg["station"] = db.get_app_title()
     pkg["form"] = _form_public_from_row(row)
-    pkg["units"] = units_snapshot()
+    pkg["units"] = units_minimal()
     return pkg
 
 
@@ -283,7 +295,7 @@ def export_bundle():
     forms = [_form_public_from_row(r) for r in rows]
     return {"kind": BUNDLE_KIND, "schema": BUNDLE_SCHEMA, "exported_at": iso_now(),
             "station": db.get_app_title(), "app_version": db.APP_VERSION,
-            "forms": forms, "units": units_snapshot()}
+            "forms": forms, "units": units_minimal()}
 
 
 def _member_can_fill(row, member_id):
@@ -937,6 +949,252 @@ def push_bundle_to_cloud():
             "size": len(raw_bytes), "created": sha is None}
 
 
+# ---------------------------------------------------------------------------
+# 队员待办事项（主程序发布 / 队员端同步 + 完成回执）
+# ---------------------------------------------------------------------------
+
+def _todo_ids_json(member_ids):
+    ids = []
+    for x in (member_ids or []):
+        try:
+            v = int(x)
+            if v not in ids:
+                ids.append(v)
+        except Exception:
+            pass
+    return ids
+
+
+def _todo_public(row, done_at=None):
+    try:
+        ids = [int(x) for x in json.loads(row["member_ids"] or "[]")]
+    except Exception:
+        ids = []
+    return {"id": int(row["id"]), "title": row["title"] or "", "content": row["content"] or "",
+            "due_at": row["due_at"] or "", "member_ids": ids, "all_members": len(ids) == 0,
+            "enabled": bool(int(row["enabled"] or 0)), "created_at": row["created_at"] or "",
+            "updated_at": row["updated_at"] or "",
+            "done": bool(done_at), "done_at": done_at or ""}
+
+
+def _todo_assigned(row, member_id):
+    try:
+        ids = [int(x) for x in json.loads(row["member_ids"] or "[]")]
+    except Exception:
+        ids = []
+    return (not ids) or (int(member_id) in ids)
+
+
+def _todo_admin_by_id(todo_id):
+    with db.connect() as c:
+        row = c.execute("SELECT * FROM fill_todos WHERE id=?", (int(todo_id),)).fetchone()
+        if row is None:
+            return None
+        members = {int(m["id"]): m["name"] for m in c.execute("SELECT id, name FROM fill_members").fetchall()}
+        done_n = int(c.execute("SELECT COUNT(*) FROM fill_todo_receipts WHERE todo_id=? AND done_at<>''", (int(todo_id),)).fetchone()[0])
+        enabled_members = int(c.execute("SELECT COUNT(*) FROM fill_members WHERE enabled=1").fetchone()[0])
+    d = _todo_public(row)
+    ids = d["member_ids"]
+    d["member_names"] = "全部队员" if not ids else "、".join(members.get(i, "#%d" % i) for i in ids)
+    d["assign_count"] = enabled_members if not ids else len(ids)
+    d["done_count"] = done_n
+    return d
+
+
+def list_todos_admin():
+    with db.connect() as c:
+        rows = c.execute("SELECT * FROM fill_todos ORDER BY id DESC").fetchall()
+        members = {int(m["id"]): m["name"] for m in c.execute("SELECT id, name FROM fill_members").fetchall()}
+        done_map = {int(r["todo_id"]): int(r["n"]) for r in c.execute(
+            "SELECT todo_id, COUNT(*) AS n FROM fill_todo_receipts WHERE done_at<>'' GROUP BY todo_id").fetchall()}
+        enabled_members = int(c.execute("SELECT COUNT(*) FROM fill_members WHERE enabled=1").fetchone()[0])
+    out = []
+    for r in rows:
+        d = _todo_public(r)
+        ids = d["member_ids"]
+        d["member_names"] = "全部队员" if not ids else "、".join(members.get(i, "#%d" % i) for i in ids)
+        d["assign_count"] = enabled_members if not ids else len(ids)
+        d["done_count"] = int(done_map.get(int(r["id"]), 0))
+        out.append(d)
+    return out
+
+
+def _check_todo_due(due_at):
+    due = str(due_at or "").strip()[:10]
+    if due:
+        try:
+            datetime.strptime(due, "%Y-%m-%d")
+        except Exception:
+            raise ValueError("截止日期格式应为 YYYY-MM-DD（可留空）")
+    return due
+
+
+def create_todo(title, content="", due_at="", member_ids=None, enabled=True):
+    title = str(title or "").strip()
+    if not title:
+        raise ValueError("请填写待办标题")
+    if len(title) > 80:
+        raise ValueError("待办标题不能超过 80 个字")
+    content = str(content or "").strip()[:1000]
+    due = _check_todo_due(due_at)
+    ids = _todo_ids_json(member_ids)
+    ts = iso_now()
+    with db.connect() as c:
+        cur = c.execute("INSERT INTO fill_todos(title, content, due_at, member_ids, enabled, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                        (title, content, due, json.dumps(ids), 1 if enabled else 0, ts, ts))
+        tid = cur.lastrowid
+    return _todo_admin_by_id(tid)
+
+
+def update_todo(todo_id, title, content="", due_at="", member_ids=None, enabled=True):
+    title = str(title or "").strip()
+    if not title:
+        raise ValueError("请填写待办标题")
+    if len(title) > 80:
+        raise ValueError("待办标题不能超过 80 个字")
+    content = str(content or "").strip()[:1000]
+    due = _check_todo_due(due_at)
+    ids = _todo_ids_json(member_ids)
+    ts = iso_now()
+    with db.connect() as c:
+        row = c.execute("SELECT id FROM fill_todos WHERE id=?", (int(todo_id),)).fetchone()
+        if row is None:
+            raise ValueError("待办事项不存在或已被删除")
+        c.execute("UPDATE fill_todos SET title=?, content=?, due_at=?, member_ids=?, enabled=?, updated_at=? WHERE id=?",
+                  (title, content, due, json.dumps(ids), 1 if enabled else 0, ts, int(todo_id)))
+    return _todo_admin_by_id(todo_id)
+
+
+def delete_todo(todo_id):
+    try:
+        tid = int(todo_id)
+    except Exception:
+        return False
+    with db.connect() as c:
+        c.execute("DELETE FROM fill_todo_receipts WHERE todo_id=?", (tid,))
+        cur = c.execute("DELETE FROM fill_todos WHERE id=?", (tid,))
+        return (cur.rowcount or 0) > 0
+
+
+def todos_for_member(member_id):
+    with db.connect() as c:
+        rows = c.execute("SELECT * FROM fill_todos WHERE enabled=1").fetchall()
+        receipts = {int(r["todo_id"]): (r["done_at"] or "") for r in c.execute(
+            "SELECT todo_id, done_at FROM fill_todo_receipts WHERE member_id=?", (int(member_id),)).fetchall()}
+    items = []
+    for r in rows:
+        if not _todo_assigned(r, member_id):
+            continue
+        d = _todo_public(r, receipts.get(int(r["id"]), ""))
+        items.append(d)
+    items.sort(key=lambda x: (1 if x["done"] else 0, x["due_at"] or "9999-12-31", -int(x["id"])))
+    return items
+
+
+def todos_signature(member_id):
+    items = todos_for_member(member_id)
+    slim = []
+    for it in items:
+        slim.append({"id": it["id"], "title": it["title"], "content": it["content"], "due_at": it["due_at"],
+                     "updated_at": it["updated_at"], "done": it["done"], "done_at": it["done_at"]})
+    return "sha256:" + _sha(_canon(slim))
+
+
+def mark_todo_done(member_id, todo_id, done=True):
+    try:
+        tid = int(todo_id)
+    except Exception:
+        return _err("TODO_NOT_FOUND", "待办事项不存在")
+    with db.connect() as c:
+        row = c.execute("SELECT * FROM fill_todos WHERE id=?", (tid,)).fetchone()
+        if row is None or not int(row["enabled"] or 0) or not _todo_assigned(row, member_id):
+            return _err("TODO_NOT_FOUND", "待办事项不存在或未分配给该队员")
+        if done:
+            c.execute("INSERT OR REPLACE INTO fill_todo_receipts(todo_id, member_id, done_at) VALUES (?,?,?)",
+                      (tid, int(member_id), iso_now()))
+        else:
+            c.execute("DELETE FROM fill_todo_receipts WHERE todo_id=? AND member_id=?", (tid, int(member_id)))
+    items = todos_for_member(member_id)
+    item = next((x for x in items if x["id"] == tid), None)
+    return {"ok": True, "item": item, "ver": todos_signature(member_id)}
+
+
+# ---------------------------------------------------------------------------
+# 配额完成情况（主程序查看：单位配额 / 每人配额）
+# ---------------------------------------------------------------------------
+
+def quota_progress(template_id):
+    with db.connect() as c:
+        row = c.execute("SELECT * FROM fill_forms WHERE template_id=?", (template_id,)).fetchone()
+        if row is None:
+            raise ValueError("请先发布表单，再查看配额完成情况")
+        fid = row["id"]
+        uq = _unit_quota_public(row)
+        db_units = db.list_units()
+        subs = c.execute(
+            "SELECT record_uid, member_id, member_name, unit_name, record_id, filled_at, received_at, revised_at "
+            "FROM fill_submissions WHERE form_id=? AND status='accepted' ORDER BY received_at DESC, rowid DESC",
+            (fid,)).fetchall()
+    configured_names = list(uq["units"]) if uq["units"] else [str(u.get("name") or "").strip() for u in db_units if str(u.get("name") or "").strip()]
+    stats = {}
+    for nm in configured_names:
+        if nm not in stats:
+            stats[nm] = {"name": nm, "used": 0, "entries": []}
+    for s in subs:
+        un = str(s["unit_name"] or "").strip()
+        if not un:
+            continue
+        if un not in stats:
+            stats[un] = {"name": un, "used": 0, "entries": []}
+        stats[un]["used"] += 1
+        stats[un]["entries"].append({"record_id": s["record_id"], "member_name": s["member_name"] or "",
+                                     "filled_at": s["filled_at"] or "", "record_uid": s["record_uid"]})
+    per = int(uq["per_unit"] or 1) if uq["enabled"] else 0
+    configured_set = set(configured_names)
+    units = list(stats.values())
+    for x in units:
+        x["full"] = bool(uq["enabled"] and per > 0 and x["used"] >= per)
+        x["in_list"] = x["name"] in configured_set
+    units.sort(key=lambda x: (0 if x["used"] == 0 else 1, x["name"]))
+    filled_configured = sum(1 for nm in configured_names if stats.get(nm, {}).get("used", 0) > 0)
+    full_configured = sum(1 for nm in configured_names if per > 0 and stats.get(nm, {}).get("used", 0) >= per)
+    all_members = {int(m["id"]): m for m in list_members()}
+    try:
+        assign_all = bool(int(row["assign_all"] if row["assign_all"] is not None else 1))
+    except Exception:
+        assign_all = True
+    try:
+        wanted = set(int(x) for x in json.loads(row["member_ids"] or "[]"))
+    except Exception:
+        wanted = set()
+    used_by_member = {}
+    for s in subs:
+        try:
+            mid = int(s["member_id"])
+        except Exception:
+            continue
+        used_by_member[mid] = used_by_member.get(mid, 0) + 1
+    qlim = int(row["quota_per_member"] or 0)
+    member_stats = []
+    for mid, m in all_members.items():
+        if not assign_all and mid not in wanted:
+            continue
+        if not int(m.get("enabled") or 0) and mid not in used_by_member:
+            continue
+        used = int(used_by_member.get(mid, 0))
+        member_stats.append({"member_id": mid, "name": m.get("name") or "", "used": used, "limit": qlim,
+                             "full": bool(qlim > 0 and used >= qlim)})
+    member_stats.sort(key=lambda x: (-x["used"], x["name"]))
+    return {"form_id": fid, "template_id": int(template_id), "form_name": row["name"] or "",
+            "version": int(row["version"] or 1), "published": bool(int(row["published"] or 0)),
+            "unit_quota": {"enabled": bool(uq["enabled"]), "per_unit": per, "field_id": uq["field_id"],
+                           "configured_units": uq["units"], "dynamic": not bool(uq["units"])},
+            "units": units, "units_total": len(configured_names), "units_filled": filled_configured,
+            "units_full": full_configured, "accepted_total": len(subs),
+            "member_quota": {"assign_all": assign_all, "quota_per_member": qlim},
+            "members": member_stats}
+
+
 def is_published(template_id):
     with db.connect() as c:
         return c.execute("SELECT 1 FROM fill_forms WHERE template_id=? AND published=1", (template_id,)).fetchone() is not None
@@ -987,7 +1245,7 @@ def returns_for_member(member_id):
     """设备同步时拉取「管理员退回、尚未送达设备」的记录：含退回原因、表单快照与可直接重提的 data。
     附件字段返回主程序已保存的附件元数据（带 remote 标记），设备修改重提时无需重新上传未改动的附件。"""
     with db.connect() as c:
-        rows = c.execute("SELECT * FROM fill_submissions WHERE member_id=? AND status='returned' AND return_seen=0 ORDER BY returned_at, received_at",
+        rows = c.execute("SELECT * FROM fill_submissions WHERE member_id=? AND status='returned' ORDER BY returned_at, received_at",
                          (member_id,)).fetchall()
     items = []
     for r in rows:
@@ -1036,6 +1294,13 @@ def returns_for_member(member_id):
                       "returned_at": r["returned_at"] or "", "filled_at": r["filled_at"] or "",
                       "data": data, "form": form})
     return items
+
+
+def returns_unseen_count(member_id):
+    """尚未送达设备（return_seen=0）的退回记录数：供心跳触发队员端拉取 / 提醒。"""
+    with db.connect() as c:
+        return int(c.execute("SELECT COUNT(*) FROM fill_submissions WHERE member_id=? AND status='returned' AND return_seen=0",
+                             (int(member_id),)).fetchone()[0])
 
 
 def _form_snapshot_for(form_id, version):
@@ -1264,6 +1529,42 @@ def _collect_attachment_uids(obj, out=None):
     return out
 
 
+def _enrich_units_from_library(fields, data):
+    """同步入库时按单位名称从主程序单位库补全缺失的地址 / 联系人 / 电话（JSON 单位库已脱敏为仅 id+名称）。"""
+    out = dict(data) if isinstance(data, dict) else {}
+    try:
+        rows = db.list_units()
+    except Exception:
+        rows = []
+    by_name = {}
+    for u in rows:
+        nm = str(u.get("name") or "").strip()
+        if nm:
+            by_name[nm] = u
+    if not by_name:
+        return out
+    for f in (fields or []):
+        if f.get("type") != "unit":
+            continue
+        fid = f.get("id")
+        v = out.get(fid)
+        if isinstance(v, str):
+            v = {"name": v}
+            out[fid] = v
+        if not isinstance(v, dict):
+            continue
+        nm = str(v.get("name") or "").strip()
+        if not nm or nm not in by_name:
+            continue
+        u = by_name[nm]
+        nv = dict(v)
+        for k in ("address", "contact", "phone"):
+            if not str(nv.get(k) or "").strip() and str(u.get(k) or "").strip():
+                nv[k] = u.get(k)
+        out[fid] = nv
+    return out
+
+
 def receive_record(member, rec, uploads=None, auto_import=None, platform="", app_version="", device_name=""):
     """处理一条提交记录：幂等去重 / 修改已同步记录（revise）→ 按提交版本快照校验 → 存附件 → 入库/更新；返回单条回执。"""
     uploads = uploads or {}
@@ -1289,6 +1590,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     # 1) 幂等 / 修订：已接收过的 record_uid 普通提交直接回执；revise=True 且为同一队员则进入更新流程
     revising = False
     existing = None
+    prev_returned = None
     with db.connect() as c:
         ex = c.execute("SELECT * FROM fill_submissions WHERE record_uid=?", (record_uid,)).fetchone()
         if ex is not None and ex["status"] == "accepted":
@@ -1319,7 +1621,14 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
             if revise_requested and int(ex["member_id"] or 0) != int(member.get("id") or 0):
                 return {"record_uid": record_uid, "status": "rejected", "code": "FORBIDDEN",
                         "message": "只能修改自己提交的记录"}
-            c.execute("DELETE FROM fill_submissions WHERE record_uid=?", (record_uid,))
+            if ex["status"] == "returned" and not revise_requested:
+                # 管理员退回后重提：先保留退回行；校验为原样未修改时拒绝（不破坏退回状态），修改后才替换成新提交
+                prev_returned = dict(ex)
+                if ex["payload_hash"] and ex["payload_hash"] == ph and int(ex["form_version"] or 0) == form_version:
+                    return {"record_uid": record_uid, "status": "rejected", "code": "NOT_MODIFIED",
+                            "message": "该记录已被管理员退回，请按退回原因修改后再提交"}
+            else:
+                c.execute("DELETE FROM fill_submissions WHERE record_uid=?", (record_uid,))
 
     # 2) 表单与版本快照（优先按提交携带的 form_version；缺省回退最新快照）
     with db.connect() as c:
@@ -1331,7 +1640,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 vrow = c.execute("SELECT * FROM fill_form_versions WHERE form_id=? ORDER BY version DESC LIMIT 1", (form_id,)).fetchone()
     if frow is None or vrow is None:
         msg = "表单不存在或从未发布"
-        if not revising:
+        if not revising and prev_returned is None:
             _save_rejected(record_uid, member, form_id, "", form_version, data, attachments_meta, filled_at, ph,
                            platform, app_version, device_name, "FORM_UNKNOWN", msg)
         return {"record_uid": record_uid, "status": "rejected", "code": "FORM_UNKNOWN", "message": msg}
@@ -1343,7 +1652,7 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
     unit_name_pre = _unit_name_from_data(fields, data, unit_cfg.get("field_id") or "")
 
     def _reject(code, msg, unit_name=""):
-        if revising:
+        if revising or prev_returned is not None:
             return {"record_uid": record_uid, "status": "rejected", "code": code, "message": msg}
         _save_rejected(record_uid, member, form_id, form_name, form_version, data, attachments_meta, filled_at,
                        ph, platform, app_version, device_name, code, msg, unit_name=unit_name)
@@ -1403,8 +1712,8 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
                 _umsg = "「%s」最多填报 %d 份，已提交 %d 份" % (_uname, _uper, _uused)
             return _reject("UNIT_QUOTA_EXCEEDED", _umsg, unit_name=_uname)
 
-    # 3) 附件落库 + 按快照字段清洗校验
-    new_data = dict(data)
+    # 3) 单位信息补全（按名称匹配主程序单位库）+ 附件落库 + 按快照字段清洗校验
+    new_data = _enrich_units_from_library(fields, data)
     created_uids = []
     try:
         unit_name = unit_name_pre or _guess_unit_name(fields, data)
@@ -1462,6 +1771,25 @@ def receive_record(member, rec, uploads=None, auto_import=None, platform="", app
         applog.log_error("fill receive validate", e)
         _cleanup_attachments(created_uids)
         return _reject("SERVER_ERROR", "主程序校验数据失败，请稍后重试", unit_name=unit_name_pre)
+
+    # 3.5) 管理员退回后的重提：与退回前记录内容相同则拒绝（保持退回状态与原因不变）；有修改才替换旧收件行
+    if prev_returned is not None:
+        _old_data = None
+        try:
+            _rid_ret = int(prev_returned.get("record_id"))
+            with db.connect() as _cc:
+                _rr_ret = _cc.execute("SELECT data FROM records WHERE id=?", (_rid_ret,)).fetchone()
+            if _rr_ret is not None:
+                _old_data = json.loads(_rr_ret["data"] or "{}")
+        except Exception:
+            _old_data = None
+        if isinstance(_old_data, dict) and int(prev_returned.get("form_version") or 0) == form_version \
+                and _canon(_old_data) == _canon(clean):
+            _cleanup_attachments(created_uids)
+            return {"record_uid": record_uid, "status": "rejected", "code": "NOT_MODIFIED",
+                    "message": "该记录已被管理员退回，请按退回原因修改后再提交"}
+        with db.connect() as c:
+            c.execute("DELETE FROM fill_submissions WHERE record_uid=?", (record_uid,))
 
     # 4) 修改已同步记录：更新原 records 行并写改动日志，保留 record_id；清理不再引用的旧附件
     if revising:

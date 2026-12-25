@@ -1,7 +1,12 @@
 package com.ichq1069.memberfill;
 
+import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -18,6 +23,7 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.FileProvider;
 import androidx.webkit.WebViewAssetLoader;
 
@@ -43,6 +49,8 @@ public class MainActivity extends Activity {
     private static final String ASSET_DOMAIN = "appassets.androidplatform.net";
     private static final int REQ_FILE = 1001;
     private static final int REQ_SCAN = 1002;
+    private static final int REQ_NOTIF = 1003;
+    private static final String NOTIF_CHANNEL = "memberfill_msg";
 
     private WebView webView;
     private ValueCallback<Uri[]> fileCallback;
@@ -50,6 +58,11 @@ public class MainActivity extends Activity {
     private File cameraFile;
     private volatile boolean downloadingUpdate = false;
     private String pendingInstallPath = null;
+    private String pendingNotifTitle = "";
+    private String pendingNotifBody = "";
+    private String pendingNotifTag = "";
+    private boolean notifPermissionAsked = false;
+    private int notifSeq = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -236,6 +249,21 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** 发送 Android 系统通知（待办事项 / 记录退回 / 到期提醒）；Android 13+ 首次会请求通知权限 */
+        @JavascriptInterface
+        public void notifyMessage(final String title, final String body, final String tag) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        showOrRequestNotification(title == null ? "队员填报提醒" : title,
+                                body == null ? "" : body, tag == null ? "" : tag);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+        }
+
         /**
          * 应用内下载 APK 并调起系统安装：支持局域网 /fill/app.apk 或云端 Release 的 .apk 直链。
          * 下载在后台线程完成，结果通过 window.XFUpdateEvent({phase,message}) 回调页面提示。
@@ -358,6 +386,82 @@ public class MainActivity extends Activity {
                     }
                 }
             }, "xf-update-download").start();
+        }
+    }
+
+    private void ensureNotifChannel() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL) == null) {
+                    NotificationChannel ch = new NotificationChannel(NOTIF_CHANNEL, "待办与消息", NotificationManager.IMPORTANCE_HIGH);
+                    ch.setDescription("待办事项、记录退回与系统提醒");
+                    nm.createNotificationChannel(ch);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void showOrRequestNotification(String title, String body, String tag) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            try {
+                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    pendingNotifTitle = title;
+                    pendingNotifBody = body;
+                    pendingNotifTag = tag;
+                    if (!notifPermissionAsked) {
+                        notifPermissionAsked = true;
+                        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+                    }
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        postSystemNotification(title, body, tag);
+    }
+
+    private void postSystemNotification(String title, String body, String tag) {
+        try {
+            ensureNotifChannel();
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            Intent intent = new Intent(this, MainActivity.class);
+            intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 0, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            NotificationCompat.Builder b = new NotificationCompat.Builder(this, NOTIF_CHANNEL)
+                    .setSmallIcon(R.drawable.ic_notify)
+                    .setContentTitle(title == null || title.length() == 0 ? "队员填报提醒" : title)
+                    .setContentText(body == null ? "" : body)
+                    .setStyle(new NotificationCompat.BigTextStyle().bigText(body == null ? "" : body))
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setContentIntent(pi);
+            int id = 2000 + (Math.abs((tag == null ? "" : tag).hashCode()) % 100000) + (notifSeq++ % 3);
+            nm.notify(id, b.build());
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF) {
+            try {
+                if (grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                    if (pendingNotifTitle != null && pendingNotifTitle.length() > 0) {
+                        postSystemNotification(pendingNotifTitle, pendingNotifBody, pendingNotifTag);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            pendingNotifTitle = "";
+            pendingNotifBody = "";
+            pendingNotifTag = "";
         }
     }
 

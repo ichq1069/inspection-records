@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.5"
+APP_VERSION = "2.2.6"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -384,6 +384,23 @@ def init_db():
             note TEXT NOT NULL DEFAULT ''
         )""")
         c.execute("CREATE INDEX IF NOT EXISTS idx_fill_pull_member ON fill_pull_requests(member_id, status)")
+        # 队员待办事项（主程序发布，队员端同步 / 完成回执）
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_todos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            due_at TEXT NOT NULL DEFAULT '',
+            member_ids TEXT NOT NULL DEFAULT '[]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS fill_todo_receipts (
+            todo_id INTEGER NOT NULL,
+            member_id INTEGER NOT NULL,
+            done_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (todo_id, member_id)
+        )""")
         # 指定队员填报 / 配额 / 单表单自动同步
         _fill_form_cols = [r["name"] for r in c.execute("PRAGMA table_info(fill_forms)").fetchall()]
         for _col, _ddl in (("assign_all", "INTEGER NOT NULL DEFAULT 1"), ("member_ids", "TEXT NOT NULL DEFAULT '[]'"),

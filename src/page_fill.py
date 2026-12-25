@@ -28,6 +28,7 @@ class FillPage:
         self.form_rows = {}
         self.members = []
         self.submissions = []
+        self.todos = []
         self.trees = {}
         self.tab_btns = {}
         self.panels = {}
@@ -81,7 +82,7 @@ class FillPage:
         # 标签栏
         tb = tk.Frame(self.frame, bg=bg)
         tb.pack(fill="x", pady=(0, 8))
-        for key in ("forms", "members", "inbox"):
+        for key in ("forms", "members", "inbox", "todos"):
             b = T.button(tb, "", lambda k=key: self.switch_tab(k), small=True)
             b.pack(side="left", padx=(0, 6))
             self.tab_btns[key] = b
@@ -90,10 +91,11 @@ class FillPage:
         self._build_forms_panel()
         self._build_members_panel()
         self._build_inbox_panel()
+        self._build_todos_panel()
         self.frame.bind("<Destroy>", self._on_destroy)
 
     def _tab_text(self, key, active):
-        label = {"forms": "表单发布", "members": "队员与配对", "inbox": "同步收件"}[key]
+        label = {"forms": "表单发布", "members": "队员与配对", "inbox": "同步收件", "todos": "待办事项"}[key]
         return ("● " if active else "") + label
 
     def _build_forms_panel(self):
@@ -113,6 +115,8 @@ class FillPage:
         self.btn_publish.pack(side="left")
         self.btn_settings = T.button(act, "填报设置", self.on_form_settings, small=True)
         self.btn_settings.pack(side="left", padx=(6, 0))
+        self.btn_quota_progress = T.button(act, "配额进度", self.on_quota_progress, small=True)
+        self.btn_quota_progress.pack(side="left", padx=(6, 0))
         self.btn_export = T.button(act, "导出 JSON 文件", self.on_export_json, small=True)
         self.btn_export.pack(side="left", padx=(6, 0))
         self.btn_copy_json = T.button(act, "复制 JSON 文本", self.on_copy_json, small=True)
@@ -203,12 +207,39 @@ class FillPage:
         self.btn_return_sel.pack(side="left", padx=(6, 0))
         T.button(act, "刷新", self.reload_active, small=True).pack(side="left", padx=(6, 0))
 
+    def _build_todos_panel(self):
+        panel = T.COLORS["panel"]
+        fr = T.card(self.body)
+        self.panels["todos"] = fr
+        tk.Label(fr, text="发布待办事项给队员：队员端在「待办与消息」中查看，同步到新待办时会弹窗提醒并发送系统通知；队员可标记完成，主程序可查看完成人数。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(9), anchor="w", justify="left", wraplength=960).pack(fill="x", padx=14, pady=(10, 6))
+        tf, tree = T.make_tree(fr, ("title", "assign", "due", "state", "done", "time"),
+                               ("待办标题", "分配对象", "截止日期", "启用", "完成情况", "更新时间"),
+                               widths=(240, 150, 90, 60, 90, 140), height=8, selectmode="browse")
+        tf.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        self.trees["todos"] = tree
+        tree.bind("<<TreeviewSelect>>", lambda e: self._update_actions())
+        tree.bind("<Double-1>", lambda e: self.on_edit_todo())
+        act = tk.Frame(fr, bg=panel)
+        act.pack(fill="x", padx=14, pady=(0, 12))
+        T.button(act, "新增待办", self.on_add_todo, kind="primary", small=True).pack(side="left")
+        self.btn_todo_edit = T.button(act, "编辑", self.on_edit_todo, small=True)
+        self.btn_todo_edit.pack(side="left", padx=(6, 0))
+        self.btn_todo_toggle = T.button(act, "停用", self.on_toggle_todo, small=True)
+        self.btn_todo_toggle.pack(side="left", padx=(6, 0))
+        self.btn_todo_del = T.button(act, "删除", self.on_delete_todo, kind="danger_ghost", small=True)
+        self.btn_todo_del.pack(side="left", padx=(6, 0))
+        T.button(act, "刷新", self.reload_todos, small=True).pack(side="left", padx=(6, 0))
+        self.todos_hint = tk.Label(act, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
+        self.todos_hint.pack(side="right")
+
     # ------------------------------------------------------------------ 刷新
     def reload(self):
         self.reload_status()
         self.reload_forms()
         self.reload_members()
         self.reload_inbox()
+        self.reload_todos()
         self.switch_tab(self.tab)
         self._schedule_auto()
 
@@ -217,6 +248,8 @@ class FillPage:
             self.reload_forms()
         elif self.tab == "members":
             self.reload_members()
+        elif self.tab == "todos":
+            self.reload_todos()
         else:
             self.reload_inbox()
         self._update_actions()
@@ -461,6 +494,7 @@ class FillPage:
             row = self.form_rows.get(t["id"]) if t else None
             T.set_enabled(self.btn_publish, t is not None)
             T.set_enabled(self.btn_settings, bool(row))
+            T.set_enabled(self.btn_quota_progress, bool(row))
             T.set_enabled(self.btn_export, bool(row))
             T.set_enabled(self.btn_copy_json, bool(row))
             T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
@@ -488,6 +522,13 @@ class FillPage:
             _pend = [s for s in _subs if s.get("record_id") and int(s.get("rec_pending") or 0)]
             T.set_enabled(self.btn_confirm_sel, len(_pend) >= 1)
             T.set_enabled(self.btn_return_sel, len(_pend) >= 1)
+        elif self.tab == "todos":
+            td = self._current_todo()
+            T.set_enabled(self.btn_todo_edit, td is not None)
+            T.set_enabled(self.btn_todo_toggle, td is not None)
+            T.set_enabled(self.btn_todo_del, td is not None)
+            if td is not None:
+                self.btn_todo_toggle.configure(text=("停用" if td.get("enabled") else "启用"))
 
     # ------------------------------------------------------------------ 服务状态操作
     def on_toggle_lan(self):
@@ -691,6 +732,281 @@ class FillPage:
         top.grab_set()
         top.bind("<Escape>", lambda e: top.destroy())
         self.reload_members()
+
+    # ------------------------------------------------------------------ 待办事项
+    def reload_todos(self):
+        try:
+            self.todos = fill_store.list_todos_admin()
+        except Exception:
+            self.todos = []
+        tree = self.trees.get("todos")
+        if tree is None:
+            return
+        selected = tree.selection()[0] if tree.selection() else None
+        tree.delete(*tree.get_children())
+        for td in self.todos:
+            done_txt = "%d/%d" % (int(td.get("done_count") or 0), int(td.get("assign_count") or 0))
+            tree.insert("", "end", iid=str(td["id"]), values=(
+                T.truncate(td.get("title") or "", 24), T.truncate(td.get("member_names") or "", 18),
+                td.get("due_at") or "-", "启用" if td.get("enabled") else "停用", done_txt,
+                _fmt(td.get("updated_at"))))
+        if selected and tree.exists(selected):
+            tree.selection_set(selected)
+        try:
+            self.todos_hint.configure(text="共 %d 条待办" % len(self.todos))
+        except Exception:
+            pass
+
+    def _current_todo(self):
+        tree = self.trees.get("todos")
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return None
+        try:
+            tid = int(sel[0])
+        except Exception:
+            return None
+        return next((x for x in getattr(self, "todos", []) if x["id"] == tid), None)
+
+    def on_add_todo(self):
+        return self._todo_dialog("新增待办事项", None)
+
+    def on_edit_todo(self):
+        td = self._current_todo()
+        if td is None:
+            T.show_warning(self.app.root, "提示", "请先选择一条待办事项。")
+            return None
+        return self._todo_dialog("编辑待办事项", td)
+
+    def _todo_dialog(self, title, todo=None):
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(self.app.root)
+        top.title(title)
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.resizable(False, False)
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=18, pady=14, fill="both", expand=True)
+        tk.Label(wrap, text="待办标题  *", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w")
+        tvar = tk.StringVar(value=(todo or {}).get("title") or "")
+        T.entry(wrap, textvariable=tvar, width=50).pack(fill="x", ipady=4, pady=(3, 8))
+        tk.Label(wrap, text="待办说明（可选）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(anchor="w")
+        content_txt = T.text_area(wrap, height=4)
+        content_txt.pack(fill="x", pady=(3, 8))
+        try:
+            content_txt.insert("1.0", (todo or {}).get("content") or "")
+        except Exception:
+            pass
+        drow = tk.Frame(wrap, bg=panel)
+        drow.pack(fill="x")
+        tk.Label(drow, text="截止日期（可选）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        duevar = tk.StringVar(value=(todo or {}).get("due_at") or "")
+        T.entry(drow, textvariable=duevar, width=14).pack(side="left", padx=(8, 0), ipady=3)
+        tk.Label(drow, text="YYYY-MM-DD，如 2026-12-31；到期会在队员端标红提醒", bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="left", padx=(8, 0))
+        mrow = tk.Frame(wrap, bg=panel)
+        mrow.pack(fill="x", pady=(10, 0))
+        tk.Label(mrow, text="分配对象", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True)).pack(side="left")
+        try:
+            members = fill_store.list_members()
+        except Exception:
+            members = []
+        wanted = set()
+        try:
+            wanted = set(int(x) for x in ((todo or {}).get("member_ids") or []))
+        except Exception:
+            wanted = set()
+        mode_var = tk.StringVar(value=("selected" if wanted else "all"))
+        tk.Radiobutton(mrow, text="全部队员", value="all", variable=mode_var, command=lambda: on_mode(), bg=panel,
+                       activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(10, 0))
+        tk.Radiobutton(mrow, text="仅指定队员", value="selected", variable=mode_var, command=lambda: on_mode(), bg=panel,
+                       activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w").pack(side="left", padx=(12, 0))
+        mtf, mtree = T.make_tree(wrap, ("name",), ("队员（可按住 Ctrl 多选；仅「仅指定队员」时生效）",), widths=(380,), height=4, selectmode="extended")
+        mtf.pack(fill="x", pady=(6, 6))
+        for m in members:
+            label = m["name"] + ("（已停用）" if not int(m["enabled"]) else "")
+            mtree.insert("", "end", iid=str(m["id"]), values=(label,))
+        pre = [str(m["id"]) for m in members if m["id"] in wanted]
+        if pre:
+            try:
+                mtree.selection_set(pre)
+            except Exception:
+                pass
+
+        def on_mode():
+            try:
+                mtree.configure(selectmode=("extended" if mode_var.get() == "selected" else "none"))
+            except Exception:
+                pass
+        on_mode()
+        envar = tk.BooleanVar(value=(True if todo is None else bool(todo.get("enabled"))))
+        tk.Checkbutton(wrap, text="启用（停用后队员端同步时不再显示该待办）", variable=envar, bg=panel,
+                       activebackground=panel, selectcolor="#ffffff", font=T.f(9), anchor="w",
+                       highlightthickness=0, bd=0).pack(anchor="w", pady=(4, 0))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(12, 0))
+
+        def save(*a):
+            ttl = str(tvar.get() or "").strip()
+            if not ttl:
+                T.show_warning(top, "提示", "请填写待办标题")
+                return
+            content = str(content_txt.get("1.0", "end") or "").strip()
+            due = str(duevar.get() or "").strip()
+            sel_all = (mode_var.get() == "all")
+            ids = [int(x) for x in mtree.selection()] if not sel_all else []
+            if not sel_all and not ids:
+                T.show_warning(top, "提示", "选择了「仅指定队员」时，请至少选择一名队员。")
+                return
+            try:
+                if todo is None:
+                    fill_store.create_todo(ttl, content, due, ids, bool(envar.get()))
+                else:
+                    fill_store.update_todo(todo["id"], ttl, content, due, ids, bool(envar.get()))
+            except Exception as e:
+                T.show_warning(top, "保存失败", str(e))
+                return
+            top.destroy()
+            T.toast(self.app.root, "已保存待办事项" if todo is None else "已更新待办事项", "success")
+            self.reload_todos()
+            self._update_actions()
+
+        T.button(btns, "取消", top.destroy, small=True).pack(side="right")
+        T.button(btns, "保存待办", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
+
+    def on_toggle_todo(self):
+        td = self._current_todo()
+        if td is None:
+            return
+        new_enabled = not bool(td.get("enabled"))
+        try:
+            fill_store.update_todo(td["id"], td["title"], td["content"], td["due_at"], td["member_ids"], new_enabled)
+        except Exception as e:
+            T.show_error(self.app.root, "操作失败", str(e))
+            return
+        T.toast(self.app.root, "待办已%s" % ("启用" if new_enabled else "停用"), "success")
+        self.reload_todos()
+        self._update_actions()
+
+    def on_delete_todo(self):
+        td = self._current_todo()
+        if td is None:
+            return
+        if not T.ask_confirm(self.app.root, "删除待办事项",
+                             "确定删除待办「%s」吗？\n删除后队员端下次同步将不再显示该待办（已完成记录也会一并删除）。" % td["title"], danger=True):
+            return
+        try:
+            fill_store.delete_todo(td["id"])
+        except Exception as e:
+            T.show_error(self.app.root, "删除失败", str(e))
+            return
+        T.toast(self.app.root, "已删除待办", "success")
+        self.reload_todos()
+        self._update_actions()
+
+    # ------------------------------------------------------------------ 配额完成情况（单位配额 / 每人配额）
+    def on_quota_progress(self):
+        t = self._current_template()
+        if t is None:
+            return
+        try:
+            prog = fill_store.quota_progress(t["id"])
+        except Exception as e:
+            T.show_warning(self.app.root, "提示", str(e))
+            return
+        panel = T.COLORS["panel"]
+        top = tk.Toplevel(self.app.root)
+        top.title("配额完成情况 — %s" % prog["form_name"])
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.geometry("780x620")
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=16, pady=12, fill="both", expand=True)
+        tk.Label(wrap, text="表单：%s（v%s）%s" % (prog["form_name"], prog["version"], "" if prog["published"] else " · 已撤回"),
+                 bg=panel, fg=T.COLORS["ink"], font=T.f(11, True), anchor="w").pack(anchor="w")
+        uq = prog["unit_quota"]
+        mq = prog["member_quota"]
+        if uq["enabled"]:
+            sumtxt = "单位配额：每单位限填 %d 份%s · 已填 %d / %d 家单位（已填满 %d 家） · 已入库 %d 条" % (
+                uq["per_unit"], "（整个单位库动态名单）" if uq["dynamic"] else "（指定名单）",
+                prog["units_filled"], prog["units_total"], prog["units_full"], prog["accepted_total"])
+        else:
+            sumtxt = "单位配额：未启用 · 已入库 %d 条" % prog["accepted_total"]
+        tk.Label(wrap, text=sumtxt, bg=panel, fg=T.COLORS["ink2"], font=T.f(9), anchor="w", justify="left").pack(anchor="w", pady=(4, 2))
+        tk.Label(wrap, text="单位完成情况（未填单位排在前面；已入库的退回 / 拒收不计入）", bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w").pack(anchor="w")
+        utf, utree = T.make_tree(wrap, ("unit", "used", "status", "who"), ("单位名称", "已填 / 限额", "状态", "填报人 / 记录"),
+                                 widths=(190, 90, 90, 320), height=10, selectmode="browse")
+        utf.pack(fill="both", expand=True, pady=(4, 6))
+        if uq["enabled"]:
+            per = uq["per_unit"]
+            for u in prog["units"]:
+                used = int(u.get("used") or 0)
+                status = "已填满" if u.get("full") else ("部分完成" if used > 0 else "未填")
+                if not u.get("in_list"):
+                    status += "（名单外）"
+                entries = u.get("entries") or []
+                who = "、".join("%s#%s" % (e.get("member_name") or "?", e.get("record_id") if e.get("record_id") is not None else "-") for e in entries[:6])
+                if len(entries) > 6:
+                    who += " 等 %d 条" % len(entries)
+                utree.insert("", "end", values=(u["name"], "%d/%d" % (used, per), status, who or "-"))
+            if not prog["units"]:
+                utree.insert("", "end", values=("（单位库为空，请先维护单位库）", "-", "-", "-"))
+        else:
+            any_row = False
+            for u in prog["units"]:
+                if int(u.get("used") or 0) <= 0:
+                    continue
+                any_row = True
+                entries = u.get("entries") or []
+                who = "、".join("%s#%s" % (e.get("member_name") or "?", e.get("record_id") if e.get("record_id") is not None else "-") for e in entries[:6])
+                utree.insert("", "end", values=(u["name"], str(u.get("used") or 0), "已入库", who or "-"))
+            if not any_row:
+                utree.insert("", "end", values=("（未启用单位配额）", "-", "-", "-"))
+        tk.Label(wrap, text="每人配额：%s · 适用队员 %d 人" % (
+            "不限" if int(mq.get("quota_per_member") or 0) == 0 else ("每人最多 %d 份" % mq["quota_per_member"]),
+            len(prog["members"])), bg=panel, fg=T.COLORS["ink2"], font=T.f(9, True), anchor="w").pack(anchor="w", pady=(2, 2))
+        mtf, mtree = T.make_tree(wrap, ("name", "used", "limit", "status"), ("队员", "已填份数", "上限", "状态"),
+                                 widths=(200, 100, 100, 100), height=5, selectmode="browse")
+        mtf.pack(fill="x", pady=(4, 6))
+        for m in prog["members"]:
+            lim = int(mq.get("quota_per_member") or 0)
+            mtree.insert("", "end", values=(
+                m["name"], str(m["used"]), "不限" if lim == 0 else str(lim),
+                "已满" if m.get("full") else ("已填" if int(m["used"]) > 0 else "未填")))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(6, 0))
+        if uq["enabled"]:
+            def copy_unfilled():
+                names = [u["name"] for u in prog["units"] if int(u.get("used") or 0) == 0 and u.get("in_list", True)]
+                if not names:
+                    T.toast(self.app.root, "所有单位均已填报", "info")
+                    return
+                try:
+                    self.app.root.clipboard_clear()
+                    self.app.root.clipboard_append("\n".join(names))
+                    self.app.root.update()
+                except Exception:
+                    pass
+                T.toast(self.app.root, "已复制未填单位 %d 家" % len(names), "success")
+            T.button(btns, "复制未填单位名单", copy_unfilled, small=True).pack(side="left")
+        T.button(btns, "关闭", top.destroy, small=True).pack(side="right")
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        top.grab_set()
 
     # ------------------------------------------------------------------ 表单填报设置（指定队员 / 配额 / 自动同步）
     def on_form_settings(self):

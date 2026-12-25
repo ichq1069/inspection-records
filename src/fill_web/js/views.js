@@ -721,6 +721,207 @@
     container.appendChild(page);
   };
 
+  /* ================= 待办与消息（主程序待办同步 / 退回与提醒消息） ================= */
+
+  async function mergeImportedUnits(units) {
+    if (!Array.isArray(units) || !units.length) return 0;
+    var existing = {};
+    try {
+      var list = await store.getAll('units');
+      for (var i = 0; i < (list || []).length; i++) {
+        if (list[i] && list[i].name) existing[list[i].name] = list[i];
+      }
+    } catch (e) { /* 忽略 */ }
+    var merged = [];
+    for (var j = 0; j < units.length; j++) {
+      var u = units[j];
+      if (!u || !u.name) continue;
+      var old = existing[u.name] || {};
+      merged.push({
+        name: String(u.name),
+        id: (u.id !== undefined && u.id !== null) ? u.id : (old.id !== undefined ? old.id : null),
+        address: u.address ? String(u.address) : (old.address || ''),
+        contact: u.contact ? String(u.contact) : (old.contact || ''),
+        phone: u.phone ? String(u.phone) : (old.phone || ''),
+        updated_at: u.updated_at || old.updated_at || ''
+      });
+    }
+    if (merged.length) await store.putMany('units', merged);
+    /* 导入 JSON 的单位库已脱敏（仅 id+名称）：清空 units_hash，下次局域网同步时从主程序刷新完整单位库详情 */
+    try { await store.kvSet('units_hash', ''); } catch (e2) { /* 忽略 */ }
+    return merged.length;
+  }
+
+  MF.views.messages = async function (container, params, seq) {
+    var app = MF.app;
+    container.textContent = '';
+    container.appendChild(ui.loading('加载中…'));
+    if (!store.hasDb()) {
+      if (!app.isCurrent(seq)) return;
+      container.textContent = '';
+      var np = h('div', 'page');
+      np.appendChild(emptyCard('!', '本机数据未打开', '请先在「设置」中配对，打开本机数据空间。', [
+        { text: '去设置', cls: 'btn-primary', onClick: function () { app.navigate('#/settings'); } }
+      ]));
+      container.appendChild(np);
+      return;
+    }
+    var todos = [], notices = [];
+    try {
+      var res = await Promise.all([store.kvGet('todos', []), MF.notices.load()]);
+      todos = Array.isArray(res[0]) ? res[0] : [];
+      notices = Array.isArray(res[1]) ? res[1] : [];
+    } catch (e) {
+      if (!app.isCurrent(seq)) return;
+      container.textContent = '';
+      var ep = h('div', 'page');
+      ep.appendChild(ui.errorBox('读取待办与消息失败：' + util.errMsg(e), '重试', function () { app.rerender(); }));
+      container.appendChild(ep);
+      return;
+    }
+    if (!app.isCurrent(seq)) return;
+    todos.sort(function (a, b) {
+      if (!!a.done !== !!b.done) return a.done ? 1 : -1;
+      var da = a.due_at || '9999-12-31', db = b.due_at || '9999-12-31';
+      if (da !== db) return da < db ? -1 : 1;
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+    var undone = 0;
+    for (var ti = 0; ti < todos.length; ti++) if (!todos[ti].done) undone++;
+    var unread = 0;
+    for (var ni = 0; ni < notices.length; ni++) if (!notices[ni].read) unread++;
+    var today = util.todayStr();
+    var paired = !!store.pairedIdentity();
+
+    function syncTodosNow(btn) {
+      if (MF.sync.isRunning()) { ui.toast('正在同步，请稍候再操作', 'info'); return; }
+      var ident = store.pairedIdentity();
+      if (!ident) { ui.toast('尚未配对，请先在设置中输入配对码', 'info'); app.navigate('#/settings'); return; }
+      var oldText = btn ? btn.textContent : '';
+      if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+      var base = ident.server_url ? String(ident.server_url).replace(/\/+$/, '') : String(MF.api.defaultServerUrl() || '').replace(/\/+$/, '');
+      MF.sync.syncTodos(ident, base, ident.token, { popup: true, system: true }).then(function (items) {
+        ui.toast('待办已同步' + (items ? ('（' + items.length + ' 条）') : ''), 'ok');
+        app.rerender();
+      }).catch(function (e) {
+        ui.toast('同步待办失败：' + util.errMsg(e), 'err');
+        if (btn) { btn.disabled = false; btn.textContent = oldText; }
+      });
+    }
+
+    function toggleTodo(td, btn) {
+      if (!td || btn.disabled) return;
+      if (!store.pairedIdentity()) { ui.toast('尚未配对，无法提交完成状态', 'info'); return; }
+      var target = !td.done;
+      btn.disabled = true;
+      btn.textContent = target ? '保存中…' : '保存中…';
+      MF.sync.setTodoDone(td.id, target).then(function () {
+        ui.toast(target ? '已完成待办：' + (td.title || '') : '已取消完成，待办恢复为未完成', 'ok');
+        app.rerender();
+      }).catch(function (e) {
+        ui.toast('更新待办失败：' + util.errMsg(e), 'err');
+        btn.disabled = false;
+        btn.textContent = target ? '标记完成' : '取消完成';
+      });
+    }
+
+    container.textContent = '';
+    var page = h('div', 'page');
+    var head = h('div', 'page-head');
+    var hl = h('div', 'ph-left');
+    hl.appendChild(h('div', 'ph-title', '待办与消息'));
+    hl.appendChild(h('div', 'ph-sub', '待办 ' + undone + ' 条未完成 · 消息 ' + unread + ' 条未读'));
+    head.appendChild(hl);
+    var syncBtn = h('button', 'btn btn-primary ph-btn', '同步待办');
+    syncBtn.type = 'button';
+    syncBtn.disabled = !paired;
+    syncBtn.addEventListener('click', function () { syncTodosNow(syncBtn); });
+    head.appendChild(syncBtn);
+    page.appendChild(head);
+    if (!paired) {
+      page.appendChild(h('div', 'last-sync', '尚未配对：完成配对并同步后即可接收主程序待办事项与退回通知。'));
+    }
+
+    var secT = h('div', 'sec');
+    secT.appendChild(h('div', 'sec-title', '待办事项（未完成 ' + undone + ' / 共 ' + todos.length + '）'));
+    if (!todos.length) {
+      secT.appendChild(h('div', 'card empty-search', '暂无待办事项。管理员在主程序「队员填报 → 待办事项」发布后会同步到这里，并弹窗 / 系统通知提醒。'));
+    } else {
+      for (var i = 0; i < todos.length; i++) {
+        (function (td) {
+          var card = h('div', 'card todo-item' + (td.done ? ' is-done' : ''));
+          var top = h('div', 'todo-top');
+          top.appendChild(h('div', 'todo-title', td.title || '待办事项'));
+          var badgeTxt = td.done ? '已完成' : (td.due_at && td.due_at < today ? '已逾期' : (td.due_at === today ? '今天截止' : '待办'));
+          var badgeCls = td.done ? 'badge-ok' : (td.due_at && td.due_at <= today ? 'badge-rejected' : 'badge-pending');
+          top.appendChild(h('span', 'badge ' + badgeCls, badgeTxt));
+          card.appendChild(top);
+          if (td.content) card.appendChild(h('div', 'todo-content', String(td.content)));
+          var metas = [];
+          if (td.due_at) metas.push('截止日期：' + td.due_at + (td.due_at && td.due_at < today && !td.done ? '（已逾期）' : ''));
+          if (td.done && td.done_at) metas.push('完成时间：' + (util.formatTime(td.done_at) || '—'));
+          if (!metas.length) metas.push(td.done ? '已完成' : '未设置截止日期');
+          card.appendChild(h('div', 'todo-meta', metas.join(' · ')));
+          var btn = h('button', 'btn ' + (td.done ? 'btn-ghost' : 'btn-primary') + ' todo-btn', td.done ? '取消完成' : '标记完成');
+          btn.type = 'button';
+          btn.disabled = !paired;
+          btn.addEventListener('click', function () { toggleTodo(td, btn); });
+          card.appendChild(btn);
+          secT.appendChild(card);
+        })(todos[i]);
+      }
+    }
+    page.appendChild(secT);
+
+    var secN = h('div', 'sec');
+    var nhead = h('div', 'sec-head-row');
+    nhead.appendChild(h('div', 'sec-title', '消息通知（未读 ' + unread + ' / 共 ' + notices.length + '）'));
+    if (unread > 0) {
+      var markAll = h('button', 'btn btn-ghost btn-mini', '全部已读');
+      markAll.type = 'button';
+      markAll.addEventListener('click', function () {
+        MF.notices.markAllRead().then(function () {
+          ui.toast('已全部标记为已读', 'ok');
+          app.rerender();
+        }).catch(function (e) { ui.toast('操作失败：' + util.errMsg(e), 'err'); });
+      });
+      nhead.appendChild(markAll);
+    }
+    secN.appendChild(nhead);
+    if (!notices.length) {
+      secN.appendChild(h('div', 'card empty-search', '暂无消息。管理员退回记录、发布新待办或待办到期时，会在这里留下记录并弹窗提醒。'));
+    } else {
+      for (var j = 0; j < notices.length; j++) {
+        (function (nt) {
+          var card = h('button', 'card notice-item' + (nt.read ? ' is-read' : ''));
+          card.type = 'button';
+          var top = h('div', 'notice-top');
+          var tLabel = nt.type === 'return' ? '退回' : (nt.type === 'todo' ? '待办' : '提醒');
+          top.appendChild(h('span', 'badge ' + (nt.type === 'return' ? 'badge-rejected' : (nt.type === 'todo' ? 'badge-info' : 'badge-muted')), tLabel));
+          top.appendChild(h('span', 'notice-title', nt.title || '提醒'));
+          if (!nt.read) top.appendChild(h('span', 'notice-dot', '●'));
+          card.appendChild(top);
+          if (nt.body) card.appendChild(h('div', 'notice-body', String(nt.body)));
+          card.appendChild(h('div', 'notice-time', util.formatTime(nt.created_at) || ''));
+          card.addEventListener('click', function () {
+            MF.notices.markRead(nt.id).then(function () {
+              if (nt.type === 'return' && nt.record_uid) {
+                app.navigate('#/records?tab=outbox');
+              } else if (nt.type === 'todo') {
+                app.rerender();
+              } else {
+                app.rerender();
+              }
+            }).catch(function () { app.rerender(); });
+          });
+          secN.appendChild(card);
+        })(notices[j]);
+      }
+    }
+    page.appendChild(secN);
+    container.appendChild(page);
+  };
+
   /* ================= 搜索（已同步 / 待同步 / 草稿 / 表单） ================= */
 
   function flattenSearchData(data) {
@@ -1300,7 +1501,7 @@
         await store.put('forms', rec);
         await store.put('form_versions', MF.importer.snapshotOf(plan.form));
         if (plan.units && plan.units.length) {
-          await store.putMany('units', plan.units); /* 同名覆盖，其余保留 */
+          await mergeImportedUnits(plan.units); /* 保留本地已有详情；JSON 仅 id+名称，下次同步从主程序补齐 */
         }
         ui.toast('导入成功：' + plan.form.name + ' v' + plan.form.version, 'ok');
         app.navigate('#/home');
@@ -1336,7 +1537,7 @@
           n++;
         }
         if (b.units && b.units.length) {
-          await store.putMany('units', b.units); /* 同名覆盖，其余保留 */
+          await mergeImportedUnits(b.units);
         }
         if (!n) {
           ui.toast('没有可导入的表单（本机已是最新）', 'info');

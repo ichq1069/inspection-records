@@ -15,6 +15,10 @@
     <h1 id="tbTitle" class="tb-title">队员填报</h1>
   </div>
   <div class="tb-right">
+    <button type="button" id="btnMsg" class="tb-msg" aria-label="待办与消息" title="待办与消息">
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9.5a6 6 0 0 1 12 0c0 4 1.6 5.5 2.2 6.2H3.8C4.4 15 6 13.5 6 9.5z"></path><path d="M9.7 19a2.4 2.4 0 0 0 4.6 0"></path></svg>
+      <span id="msgBadge" class="msg-badge hidden">0</span>
+    </button>
     <span class="conn-chip"><span id="connDot" class="conn-dot conn-none"></span><span id="connText">未配对</span></span>
     <span id="memberChip" class="member-chip is-none">未配对</span>
   </div>
@@ -48,6 +52,7 @@
 <script src="./js/util.js"></script>
 <script src="./js/ui.js"></script>
 <script src="./js/store.js"></script>
+<script src="./js/notices.js"></script>
 <script src="./js/api.js"></script>
 <script src="./js/sync.js"></script>
 <script src="./js/importer.js"></script>

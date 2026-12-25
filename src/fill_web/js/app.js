@@ -42,7 +42,7 @@
       }
     }
     var name = path || 'home';
-    if (['home', 'fill', 'outbox', 'synced', 'records', 'search', 'detail', 'import', 'settings'].indexOf(name) < 0) name = 'home';
+    if (['home', 'fill', 'outbox', 'synced', 'records', 'search', 'detail', 'import', 'settings', 'messages'].indexOf(name) < 0) name = 'home';
     return { name: name, params: params };
   }
 
@@ -69,7 +69,7 @@
 
   var ROUTE_TITLES = {
     home: '队员填报', records: '我的记录', outbox: '我的记录', synced: '我的记录', search: '搜索',
-    import: '导入表单', settings: '设置', detail: '记录详情', fill: '填写表单'
+    import: '导入表单', settings: '设置', detail: '记录详情', fill: '填写表单', messages: '待办与消息'
   };
 
   function paintTitle(name) {
@@ -82,7 +82,7 @@
   function paintNav(name) {
     var active = name;
     if (name === 'detail' || name === 'outbox' || name === 'synced') active = 'records';
-    else if (name === 'fill') active = 'home';
+    else if (name === 'fill' || name === 'messages') active = 'home';
     var tabs = document.querySelectorAll('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       var n = tabs[i].getAttribute('data-nav');
@@ -117,13 +117,31 @@
     }
   }
 
+  async function refreshMsgBadge() {
+    var badge = $('msgBadge');
+    if (!badge) return;
+    var n = 0;
+    try {
+      if (store.hasDb() && MF.notices) n = await MF.notices.badgeCount();
+    } catch (e) {
+      n = 0;
+    }
+    if (n > 0) {
+      badge.textContent = n > 99 ? '99+' : String(n);
+      badge.classList.remove('hidden');
+    } else {
+      badge.textContent = '0';
+      badge.classList.add('hidden');
+    }
+  }
+
   function renderRoute() {
     var seq = ++state.renderSeq;
     var r = state.route;
     document.body.className = 'route-' + r.name;
     var back = $('btnBack');
     if (back) {
-      if (r.name === 'fill' || r.name === 'detail') back.classList.remove('hidden');
+      if (r.name === 'fill' || r.name === 'detail' || r.name === 'messages') back.classList.remove('hidden');
       else back.classList.add('hidden');
     }
     paintTopbar();
@@ -191,6 +209,10 @@
       navigate('#/records?tab=synced');
       return;
     }
+    if (r.name === 'messages') {
+      navigate('#/home');
+      return;
+    }
     if (r.name === 'fill') {
       var target = '#/home';
       try { if (MF.fill && MF.fill.backTarget) target = MF.fill.backTarget(); } catch (e) { /* 忽略 */ }
@@ -240,6 +262,8 @@
   function bindEvents() {
     var back = $('btnBack');
     if (back) back.addEventListener('click', onBack);
+    var msgBtn = $('btnMsg');
+    if (msgBtn) msgBtn.addEventListener('click', function () { navigate('#/messages'); });
     var tabs = document.querySelectorAll('#tabbar .tab');
     for (var i = 0; i < tabs.length; i++) {
       (function (tab) {
@@ -269,8 +293,11 @@
         renderRoute();
       }
       refreshBadge();
+      refreshMsgBadge();
     });
-    MF.bus.on('identity', function () { paintTopbar(); });
+    MF.bus.on('notices', function () { refreshMsgBadge(); });
+    MF.bus.on('todos', function () { refreshMsgBadge(); });
+    MF.bus.on('identity', function () { paintTopbar(); refreshMsgBadge(); });
   }
 
   async function init() {
@@ -287,6 +314,7 @@
     bindEvents();
     renderRoute();
     refreshBadge();
+    refreshMsgBadge();
     if (dbOk && ident && ident.token && MF.presence) {
       try { MF.presence.start(); } catch (ePr) { /* 忽略 */ }
     }
@@ -350,6 +378,7 @@
     navigate: navigate,
     rerender: rerender,
     refreshBadge: refreshBadge,
+    refreshMsgBadge: refreshMsgBadge,
     setConn: setConn,
     startSync: startSync,
     openCurrentDb: openCurrentDb,

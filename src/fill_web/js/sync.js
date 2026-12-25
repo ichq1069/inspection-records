@@ -198,7 +198,9 @@
     return formsById;
   }
 
-  /* 管理员退回：拉取并放入待同步（状态 returned），队员修改后可重新提交（同一 record_uid） */
+  /* 管理员退回：拉取并放入待同步（状态 returned），队员修改后可重新提交（同一 record_uid）。
+     主程序返回该队员所有 returned 记录（含已送达过的），因此卸载重装 / 换机后也能恢复退回记录；
+     本地已有待同步/已编辑的同一记录时不覆盖，避免冲掉队员正在修改的内容。 */
   async function pullReturns(ident, baseUrl, token, summary) {
     var res = null;
     try {
@@ -214,6 +216,7 @@
     var items = (res && Array.isArray(res.items)) ? res.items : [];
     if (!items.length) return;
     var acked = [];
+    var newNotices = [];
     var now = util.isoWithOffset(new Date());
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
@@ -222,9 +225,15 @@
         if (it.form && it.form.id) {
           await store.put('form_versions', store.snapshotOf(it.form));
         }
-        var existing = await store.get('outbox', it.record_uid);
+        var existing = null;
+        try { existing = await store.get('outbox', it.record_uid); } catch (e0) { existing = null; }
         var prevSynced = null;
         try { prevSynced = await store.get('synced', it.record_uid); } catch (e2) { prevSynced = null; }
+        if (existing && existing.status !== 'returned') {
+          acked.push(it.record_uid);
+          continue; /* 队员已编辑 / 正在同步 / 被拒收：保留本地版本，不覆盖 */
+        }
+        var isNewReturn = !existing || existing.status !== 'returned';
         if (prevSynced) { try { await store.del('synced', it.record_uid); } catch (e3) { /* 忽略 */ } }
         var rec = existing || {};
         rec.record_uid = it.record_uid;
@@ -235,17 +244,34 @@
         rec.status = 'returned';
         rec.attempts = Number(rec.attempts) || 0;
         rec.return_reason = it.reason || '';
+        rec.returned_at = it.returned_at || rec.returned_at || '';
         rec.last_error = '管理员退回：' + (it.reason || '请修改后重新提交');
         rec.created_at = rec.created_at || it.filled_at || now;
         rec.updated_at = now;
         await store.put('outbox', rec);
         acked.push(it.record_uid);
         summary.returns = (summary.returns || 0) + 1;
+        if (isNewReturn) {
+          var fname = it.form_name || (it.form && it.form.name) || '未知表单';
+          newNotices.push({
+            type: 'return',
+            key: 'return:' + it.record_uid + ':' + (it.returned_at || it.reason || ''),
+            title: '记录被管理员退回：' + fname,
+            body: '退回原因：' + (it.reason || '请修改后重新提交') + '\n请到「我的记录 → 待同步」编辑后重新提交。',
+            record_uid: it.record_uid,
+            created_at: it.returned_at || now
+          });
+        }
       } catch (e4) { /* 忽略单条 */ }
     }
     if (acked.length) {
-      try { await api.returnsAck(baseUrl, token, acked); } catch (e5) { /* 下次再拉，重复导入会覆盖同一条 */ }
-      MF.ui.toast('有 ' + acked.length + ' 条记录被管理员退回，请在「待同步」查看原因并修改后重新提交', 'info', 4200);
+      try { await api.returnsAck(baseUrl, token, acked); } catch (e5) { /* 忽略 */ }
+      if (summary.returns > 0) {
+        MF.ui.toast('有 ' + summary.returns + ' 条记录被管理员退回，请在「待同步」查看原因并修改后重新提交', 'info', 4200);
+      }
+    }
+    if (newNotices.length && MF.notices) {
+      try { await MF.notices.notify(newNotices, { popup: true, system: true }); } catch (e6) { /* 忽略 */ }
     }
   }
 
@@ -326,13 +352,101 @@
     }
   }
 
+  /* 待办事项同步：拉取待办、识别新待办 / 到期提醒并弹窗 + 系统通知 */
+  async function syncTodos(ident, baseUrl, token, opts) {
+    opts = opts || {};
+    var res = null;
+    try {
+      res = await api.todos(baseUrl, token);
+    } catch (e) {
+      return null;
+    }
+    var items = Array.isArray(res.items) ? res.items : [];
+    var prev = [];
+    try { prev = await store.kvGet('todos', []); } catch (e0) { prev = []; }
+    try {
+      await store.kvSet('todos', items);
+      await store.kvSet('todos_ver', String(res.ver || ''));
+    } catch (e1) { /* 忽略 */ }
+    var seenMap = {};
+    try { seenMap = (await store.kvGet('todo_seen', {})) || {}; } catch (e2) { seenMap = {}; }
+    if (!seenMap || typeof seenMap !== 'object') seenMap = {};
+    var newNotices = [];
+    var today = util.todayStr();
+    for (var j = 0; j < items.length; j++) {
+      var it = items[j];
+      if (!it || it.id === null || it.id === undefined) continue;
+      var idk = String(it.id);
+      var sig = String(it.updated_at || '') + '|' + String(it.due_at || '');
+      if (it.done) { seenMap[idk] = sig; continue; }
+      if (seenMap[idk] !== sig) {
+        seenMap[idk] = sig;
+        var body = it.content || '';
+        if (it.due_at) body += (body ? '\n' : '') + '截止日期：' + it.due_at;
+        newNotices.push({
+          type: 'todo',
+          key: 'todo:' + idk + ':' + (it.updated_at || ''),
+          title: '新待办：' + (it.title || ''),
+          body: body || '请及时处理并在「待办与消息」中标记完成',
+          todo_id: it.id,
+          created_at: it.updated_at || ''
+        });
+      }
+      if (it.due_at && it.due_at <= today) {
+        var dueKey = 'todo:' + idk + ':due:' + today;
+        if (!seenMap[dueKey]) {
+          seenMap[dueKey] = '1';
+          newNotices.push({
+            type: 'todo',
+            key: dueKey,
+            title: '待办到期提醒：' + (it.title || ''),
+            body: (it.due_at < today ? '已逾期（截止 ' + it.due_at + '）' : '今天截止（' + it.due_at + '）') + (it.content ? '；' + it.content : ''),
+            todo_id: it.id,
+            created_at: today
+          });
+        }
+      }
+    }
+    try { await store.kvSet('todo_seen', seenMap); } catch (e3) { /* 忽略 */ }
+    if (newNotices.length && MF.notices) {
+      try { await MF.notices.notify(newNotices, { popup: opts.popup !== false, system: opts.system !== false }); } catch (e4) { /* 忽略 */ }
+    }
+    try { MF.bus.emit('todos', items); } catch (e5) { /* 忽略 */ }
+    return items;
+  }
+
+  async function setTodoDone(todoId, done) {
+    var ident = store.pairedIdentity() || store.currentIdentity();
+    if (!ident || !ident.token) throw new Error('尚未配对，请先在设置中输入配对码');
+    var baseUrl = baseUrlFor(ident);
+    var res = await api.todoDone(baseUrl, ident.token, todoId, done);
+    var items = [];
+    try { items = await store.kvGet('todos', []); } catch (e) { items = []; }
+    if (!Array.isArray(items)) items = [];
+    var found = false;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i] && String(items[i].id) === String(todoId)) {
+        items[i].done = !!(res.item ? res.item.done : done);
+        items[i].done_at = res.item && res.item.done_at ? res.item.done_at : (done ? util.isoWithOffset(new Date()) : '');
+        found = true;
+      }
+    }
+    if (!found && res.item) items.push(res.item);
+    try {
+      await store.kvSet('todos', items);
+      await store.kvSet('todos_ver', String(res.ver || ''));
+    } catch (e2) { /* 忽略 */ }
+    try { MF.bus.emit('todos', items); } catch (e3) { /* 忽略 */ }
+    return res.item || null;
+  }
+
   /* 上传待同步 / 被管理员退回 / 被拒绝的记录 */
   async function uploadOutbox(ident, baseUrl, token, summary, manual, formsById, reached) {
     var tokenNow = token;
     var list = await store.getAll('outbox');
     list = list.filter(function (r) {
       if (!r) return false;
-      if (r.status !== 'pending' && r.status !== 'rejected' && r.status !== 'returned') return false;
+      if (r.status !== 'pending') return false; /* 仅上传待同步；退回 / 拒收需队员编辑保存后才重新提交 */
       if (!manual) {
         var ff = formsById ? formsById[r.form_id] : null;
         if (ff && ff.auto_sync === false) return false; /* 单表单关闭自动同步：等待手动同步或主程序拉取 */
@@ -693,9 +807,29 @@
       try { await store.resetUploading(); } catch (e6) { /* 忽略 */ }
     }
 
+    /* 4.1 上传成功后刷新一次配额用量（每人配额 / 单位配额名单与已填份数），用于首页进度与单位选择器禁用已满单位 */
+    if (summary.uploaded > 0 && !summary.offline && !summary.unauthorized && !summary.disabled && summary.error !== 'network') {
+      try {
+        var _lf = await store.getAll('forms');
+        var _fmap = {}, _freq = {};
+        for (var _li = 0; _li < _lf.length; _li++) {
+          var _lfm = _lf[_li];
+          if (_lfm && _lfm.id) {
+            _fmap[_lfm.id] = _lfm;
+            _freq[_lfm.id] = Number(_lfm.version) || 0;
+          }
+        }
+        var _uhash = '';
+        try { _uhash = await store.kvGet('units_hash', ''); } catch (eUh) { _uhash = ''; }
+        var _chkRes = await api.formsCheck(baseUrl, ident.token, _freq, _uhash || '');
+        await applyCheckResult(_chkRes, ident, summary, _fmap);
+      } catch (eQr) { /* 忽略：下次同步仍会刷新配额 */ }
+    }
+
     /* 4.5 拉回自己已入库的提交记录（重装 / 换机后恢复「已同步」记录；上传的修订也在此刷新为最新） */
     if (!summary.offline && !summary.unauthorized && !summary.disabled && summary.error !== 'network') {
       try { await pullMySubmissions(ident, baseUrl, ident.token, summary); } catch (eMine) { /* 忽略 */ }
+      try { await syncTodos(ident, baseUrl, ident.token, { popup: true, system: true }); } catch (eTodo) { /* 忽略 */ }
     }
 
     /* 5. 记录上次同步信息 */
@@ -732,6 +866,8 @@
   MF.sync = {
     run: run,
     pullMine: pullMine,
+    syncTodos: syncTodos,
+    setTodoDone: setTodoDone,
     isRunning: function () { return !!running; }
   };
 })();

@@ -376,7 +376,9 @@
     /* ---------- 关于 ---------- */
     var cardAbout = h('div', 'card');
     cardAbout.appendChild(h('div', 'card-title', '关于'));
-    cardAbout.appendChild(h('div', 'about-title', '队员填报 v' + util.APP_VERSION));
+    var _isNativeApp = false;
+    try { _isNativeApp = !!(window.XFNative && typeof window.XFNative.scanPair === 'function') || !!window.XFAppVersion; } catch (eVer) { _isNativeApp = false; }
+    cardAbout.appendChild(h('div', 'about-title', '队员填报 v' + util.APP_VERSION + (_isNativeApp ? '（安卓客户端）' : '（网页版）')));
     cardAbout.appendChild(h('div', 'about-p', '离线数据保存在本机（IndexedDB）。Web 版离开队站局域网后无法重新加载页面，长时间外出离线请使用安卓客户端。'));
     cardAbout.appendChild(h('div', 'about-p', '卸载应用、清除浏览器站点数据或更换手机会丢失本机尚未同步的内容，请先回到队站网络完成同步。'));
     cardAbout.appendChild(h('div', 'about-p', '公共设备使用后请清理已同步与草稿，或删除本机该队员数据。'));

@@ -3,9 +3,21 @@
   'use strict';
   var MF = window.MF = window.MF || {};
   var util = {};
-  var APP_VERSION = '1.0.0';
-
-  util.APP_VERSION = APP_VERSION;
+  var FALLBACK_APP_VERSION = '1.6.0';
+  /* APK 壳会在页面加载完成后注入 window.XFAppVersion（真实安装包版本号）；动态读取避免页面里写死 1.0.0 */
+  try {
+    Object.defineProperty(util, 'APP_VERSION', {
+      enumerable: true,
+      get: function () {
+        try {
+          if (window.XFAppVersion) return String(window.XFAppVersion);
+        } catch (e) { /* 忽略 */ }
+        return FALLBACK_APP_VERSION;
+      }
+    });
+  } catch (e) {
+    util.APP_VERSION = FALLBACK_APP_VERSION;
+  }
 
   util.el = function (tag, cls, text) {
     var e = document.createElement(tag);

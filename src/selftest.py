@@ -2152,9 +2152,22 @@ def run_selftest(outfile, app_cls=None):
             _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns/ack", _json.dumps({"record_uids": [_frec_p["record_uid"]]}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
             assert _fst == 200 and _json.loads(_fbd)["updated"] == 1, "fill returns ack"
             _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns", b"{}", dict(_fauth2, **{"Content-Type": "application/json"}))
-            assert _json.loads(_fbd)["items"] == [], "fill returns empty after ack"
+            _fret_after = _json.loads(_fbd)["items"]
+            assert any(x["record_uid"] == _frec_p["record_uid"] for x in _fret_after), "fill returns kept for reinstall recovery: %s" % _fret_after
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", _json.dumps({"pending": 1}).encode("utf-8"), dict(_fauth2, **{"Content-Type": "application/json"}))
+            _fbeat_ret = _json.loads(_fbd)
+            assert int(_fbeat_ret.get("returns_unseen") or 0) == 0, "fill returns unseen cleared after ack: %s" % _fbeat_ret.get("returns_unseen")
+            # 退回后未修改原样重提：拒绝且保留退回状态 / 原因（不重新出现在待确认入库）
+            _frec_resub_same = {"record_uid": _frec_p["record_uid"], "form_id": _frec_p["form_id"], "form_version": _frec_p["form_version"],
+                                "filled_at": _frec_p["filled_at"], "data": _fitem["data"]}
+            _fbsame, _fcsame = _f_multipart({"schema": 1, "batch_id": "b_resub_same", "platform": "web", "app_version": "1.0.0", "device_name": "selftest2", "records": [_frec_resub_same]}, {})
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fbsame, dict(_fauth2, **{"Content-Type": _fcsame}))
+            _frsame = _json.loads(_fbd)["results"][0]
+            assert _frsame["status"] == "rejected" and _frsame["code"] == "NOT_MODIFIED", "fill resubmit unchanged returned rejected: %s" % _frsame
+            assert _fs.get_submission(_frec_p["record_uid"])["status"] == "returned", "fill unchanged resubmit keeps returned status"
+            _fresub_data = dict(_fitem["data"], f_fres="不合格")
             _frec_resub = {"record_uid": _frec_p["record_uid"], "form_id": _frec_p["form_id"], "form_version": _frec_p["form_version"],
-                           "filled_at": _frec_p["filled_at"], "data": _fitem["data"]}
+                           "filled_at": _frec_p["filled_at"], "data": _fresub_data}
             _fb8, _fc8 = _f_multipart({"schema": 1, "batch_id": "b_resub", "platform": "web", "app_version": "1.0.0", "device_name": "selftest2", "records": [_frec_resub]}, {})
             _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/submissions", _fb8, dict(_fauth2, **{"Content-Type": _fc8}))
             _frr = _json.loads(_fbd)["results"][0]
@@ -2162,6 +2175,8 @@ def run_selftest(outfile, app_cls=None):
             created_ids.append(_frr["record_id"])
             _fnew_rec = db.get_record(_frr["record_id"])
             assert len(_fnew_rec["data"]["f_fimg"]) == 1 and db.get_attachment_meta(_fnew_rec["data"]["f_fimg"][0]) is not None, "fill resubmit reuse attachment"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/returns", b"{}", dict(_fauth2, **{"Content-Type": "application/json"}))
+            assert not any(x["record_uid"] == _frec_p["record_uid"] for x in _json.loads(_fbd)["items"]), "fill returns cleared after resubmit"
             result["checks"].append("fill_return_cycle")
             _fs.set_fill_sync_enabled(False)
             _fst, _fhs, _fbd = _f_req("GET", "/api/fill/v1/ping")
@@ -2476,6 +2491,69 @@ def run_selftest(outfile, app_cls=None):
             assert _fst == 200 and any(x.get("record_uid") == _rv_u1 for x in (_json.loads(_fbd).get("items") or [])), "my submissions api: %s" % _fbd[:160]
             result["checks"].append("fill_my_submissions_revise")
 
+            # JSON 单位库脱敏（仅 id + 名称）+ 同步入库按名称从主程序单位库补全地址/联系人/电话
+            _priv_pkg = _fs.export_package(_f_tpl_id)
+            _priv_bundle = _fs.export_bundle()
+            for _pu in (list(_priv_pkg.get("units") or []) + list(_priv_bundle.get("units") or [])):
+                assert set(_pu.keys()) == {"id", "name"}, "json units minimal keys: %s" % _pu
+                assert _pu.get("id") is not None and _pu.get("name"), "json units id/name: %s" % _pu
+            _priv_tpl = db.create_template("自检脱敏补全_%d" % _fts, "自检", [
+                {"id": "f_ptxt", "label": "说明", "type": "text", "required": True},
+                {"id": "f_punit", "label": "受检单位", "type": "unit", "required": True},
+            ])
+            cleanup_template_ids.append(_priv_tpl["id"])
+            _priv_pub = _fs.publish_form(_priv_tpl["id"])
+            _priv_uid = str(_fuuid.uuid4())
+            _priv_res = _fs.receive_record(_rv_member, {
+                "record_uid": _priv_uid, "form_id": _priv_pub["form_id"], "form_version": 1,
+                "filled_at": "2026-12-25T13:00:00+08:00",
+                "data": {"f_ptxt": "只填单位名", "f_punit": {"name": _hu_a, "address": "", "contact": "", "phone": ""}}})
+            assert _priv_res["status"] == "accepted", "json privacy enrich accepted: %s" % _priv_res
+            created_ids.append(_priv_res["record_id"])
+            _priv_rec = db.get_record(_priv_res["record_id"])
+            _priv_u = _priv_rec["data"].get("f_punit") or {}
+            assert _priv_u.get("address") == "自检路" and _priv_u.get("contact") == "自检" and _priv_u.get("phone") == "13800000000", "enrich unit from library: %s" % _priv_u
+            result["checks"].append("fill_json_units_privacy")
+
+            # 待办事项：创建 / 分配过滤 / 同步接口 / 完成回执 / 停用删除 / 心跳字段
+            _td1 = _fs.create_todo("自检待办一_%d" % _fts, "请完成自检任务", "2099-12-31", [], True)
+            _td2 = _fs.create_todo("自检待办二_%d" % _fts, "仅指定队员", "", [999999], True)
+            _td_admin = _fs.list_todos_admin()
+            assert any(x["id"] == _td1["id"] and x["all_members"] for x in _td_admin), "todo admin list"
+            _td_list = _fs.todos_for_member(_f_mid)
+            assert any(x["id"] == _td1["id"] and not x["done"] for x in _td_list) and not any(x["id"] == _td2["id"] for x in _td_list), "todo member filter"
+            _td_sig1 = _fs.todos_signature(_f_mid)
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/todos", b"{}", _fjson2)
+            _td_resp = _json.loads(_fbd)
+            assert _fst == 200 and any(x["id"] == _td1["id"] for x in _td_resp["items"]) and _td_resp.get("ver") == _td_sig1, "todo sync api"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/todos/done", _json.dumps({"id": _td1["id"], "done": True}).encode("utf-8"), _fjson2)
+            _td_done = _json.loads(_fbd)
+            assert _fst == 200 and _td_done.get("item") and _td_done["item"]["done"] is True, "todo done api: %s" % _td_done
+            _td_sig2 = _fs.todos_signature(_f_mid)
+            assert _td_sig2 != _td_sig1, "todo signature changes on done"
+            assert next(x for x in _fs.todos_for_member(_f_mid) if x["id"] == _td1["id"])["done"] is True, "todo done persisted"
+            _td_bad = _fs.mark_todo_done(_f_mid, _td2["id"], True)
+            assert not _td_bad.get("ok") and _td_bad.get("code") == "TODO_NOT_FOUND", "todo not assigned rejected"
+            _fs.update_todo(_td1["id"], "自检待办一改_%d" % _fts, "更新说明", "", [], True)
+            assert any(x["id"] == _td1["id"] and x["title"].startswith("自检待办一改") for x in _fs.todos_for_member(_f_mid)), "todo updated"
+            _fs.update_todo(_td1["id"], "自检待办一改_%d" % _fts, "更新说明", "", [], False)
+            assert not any(x["id"] == _td1["id"] for x in _fs.todos_for_member(_f_mid)), "todo disabled hidden"
+            _fst, _fhs, _fbd = _f_req("POST", "/api/fill/v1/heartbeat", _json.dumps({"pending": 0}).encode("utf-8"), _fjson2)
+            _td_beat = _json.loads(_fbd)
+            assert "todos_ver" in _td_beat and "returns_unseen" in _td_beat, "heartbeat todo/returns fields"
+            assert _fs.delete_todo(_td1["id"]) and _fs.delete_todo(_td2["id"]), "todo delete"
+            result["checks"].append("fill_todos_sync")
+
+            # 配额完成情况（单位配额 / 每人配额）
+            _qp = _fs.quota_progress(_rv_tid)
+            assert _qp["unit_quota"]["enabled"] and _qp["unit_quota"]["per_unit"] == 1, "quota progress config: %s" % _qp.get("unit_quota")
+            assert _qp["units_total"] == 2 and _qp["units_filled"] == 2 and _qp["units_full"] == 2, "quota progress totals: %s" % {k: _qp.get(k) for k in ("units_total", "units_filled", "units_full")}
+            _qp_map = {u["name"]: u for u in _qp["units"]}
+            assert _qp_map[_hu_a]["used"] == 1 and _qp_map[_hu_a]["full"] is True and _qp_map[_hu_a]["entries"][0]["record_id"], "quota progress unit A: %s" % _qp_map.get(_hu_a)
+            assert _qp_map[_hu_b]["used"] == 1 and _qp_map[_hu_b]["full"] is True, "quota progress unit B"
+            assert _qp["accepted_total"] == 2 and any(m["member_id"] == _f_mid and m["used"] == 2 for m in _qp["members"]), "quota progress member stats"
+            result["checks"].append("fill_quota_progress")
+
             try:
                 db.delete_template(_f_tpl_id)
                 raise AssertionError("fill template delete should be blocked")
@@ -2486,7 +2564,8 @@ def run_selftest(outfile, app_cls=None):
             app.show_page("fill", _force=True)
             root.update()
             _fpage = app.current_obj
-            assert getattr(_fpage, "trees", None) and "forms" in _fpage.trees and "members" in _fpage.trees and "inbox" in _fpage.trees, "fill page ui"
+            assert getattr(_fpage, "trees", None) and "forms" in _fpage.trees and "members" in _fpage.trees and "inbox" in _fpage.trees and "todos" in _fpage.trees, "fill page ui"
+            assert hasattr(_fpage, "btn_quota_progress") and hasattr(_fpage, "btn_todo_edit"), "fill page quota/todo buttons"
             result["checks"].append("fill_page_ui")
 
             # 表单设计页：模板级单位配额入口与状态显示
@@ -2514,6 +2593,13 @@ def run_selftest(outfile, app_cls=None):
                     db.delete_meta("fill_cloud_last")
                 else:
                     db.set_meta("fill_cloud_last", _f_orig_cloud_last)
+            except Exception:
+                pass
+            try:
+                with db.connect() as _tc:
+                    for _tdel in _tc.execute("SELECT id FROM fill_todos WHERE title LIKE '自检待办%'").fetchall():
+                        _tc.execute("DELETE FROM fill_todo_receipts WHERE todo_id=?", (_tdel["id"],))
+                        _tc.execute("DELETE FROM fill_todos WHERE id=?", (_tdel["id"],))
             except Exception:
                 pass
             if _f_srv is not None:

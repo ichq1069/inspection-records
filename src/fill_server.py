@@ -278,6 +278,12 @@ def handle_post(handler, path, query):
     if path == "/api/fill/v1/my/submissions":
         _handle_my_submissions(handler)
         return
+    if path == "/api/fill/v1/todos":
+        _handle_todos(handler)
+        return
+    if path == "/api/fill/v1/todos/done":
+        _handle_todo_done(handler)
+        return
     _err(handler, 404, "NOT_FOUND", "接口不存在")
 
 
@@ -340,7 +346,14 @@ def _handle_heartbeat(handler):
         pending = 0
     fill_store.touch_presence(member["token_hash"], ip=ip, pending_count=pending)
     pr = fill_store.poll_pull_request(member["token_hash"])
+    try:
+        _todo_ver = fill_store.todos_signature(member["id"])
+        _ret_unseen = fill_store.returns_unseen_count(member["id"])
+    except Exception:
+        _todo_ver = ""
+        _ret_unseen = 0
     _json(handler, {"ok": True, "server_time": fill_store.iso_now(), "pull_request": pr,
+                    "todos_ver": _todo_ver, "returns_unseen": _ret_unseen,
                     "station": _station_info(handler), "update": _apk_update_info()}, 200)
 
 
@@ -385,6 +398,33 @@ def _handle_returns_ack(handler):
         uids = []
     n = fill_store.ack_returns(member["id"], [str(x)[:64] for x in uids[:50]])
     _json(handler, {"ok": True, "updated": n, "server_time": fill_store.iso_now()}, 200)
+
+
+def _handle_todos(handler):
+    """同步当前队员的待办事项（含本人完成状态）。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    items = fill_store.todos_for_member(member["id"])
+    _json(handler, {"ok": True, "items": items, "ver": fill_store.todos_signature(member["id"]),
+                    "server_time": fill_store.iso_now()}, 200)
+
+
+def _handle_todo_done(handler):
+    """队员标记待办完成 / 取消完成。"""
+    member = _require_member(handler)
+    if member is None:
+        return
+    body, err = _read_json(handler, MAX_JSON_BYTES)
+    if err is not None or not isinstance(body, dict):
+        _err(handler, 400, "BAD_REQUEST", "请求内容无效")
+        return
+    res = fill_store.mark_todo_done(member["id"], body.get("id"), bool(body.get("done", True)))
+    if not res.get("ok"):
+        _err(handler, 404, res.get("code") or "TODO_NOT_FOUND", res.get("message") or "待办事项不存在")
+        return
+    res["server_time"] = fill_store.iso_now()
+    _json(handler, res, 200)
 
 
 def _handle_my_submissions(handler):

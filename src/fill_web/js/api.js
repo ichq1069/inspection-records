@@ -256,5 +256,20 @@
     });
   };
 
+  /* 待办事项同步 / 标记完成 */
+  api.todos = function (baseUrl, token) {
+    var url;
+    try { url = api.apiUrl(baseUrl, '/todos'); } catch (e) { return Promise.reject(e); }
+    return jsonRequest('POST', url, {}, token, 12000).then(function (data) {
+      if (!data || data.ok === false || !Array.isArray(data.items)) {
+        throw api.makeError('BAD_RESPONSE', '待办同步响应异常', 200, data);
+      }
+      return data;
+    });
+  };
+  api.todoDone = function (baseUrl, token, id, done) {
+    return jsonRequest('POST', api.apiUrl(baseUrl, '/todos/done'), { id: id, done: !!done }, token, 10000);
+  };
+
   MF.api = api;
 })();

@@ -100,7 +100,7 @@
     } catch (e2) { /* 忽略 */ }
   }
   async function beat() {
-    if (document.hidden || beating) return;
+    if (beating) return; /* 后台也继续心跳，便于及时收到退回 / 待办提醒与系统通知 */
     var ident = null;
     try { ident = store.currentIdentity(); } catch (e) { ident = null; }
     if (!ident || !ident.token) return;
@@ -112,6 +112,25 @@
       if (resp && resp.station) await saveStation(resp.station);
       if (resp && resp.update) await maybePromptUpdate(resp.update, ident);
       if (resp && resp.pull_request) await handlePull(resp.pull_request, pending);
+      /* 管理员退回未送达：立即触发一次同步把退回记录拉入待同步并弹窗 / 系统通知 */
+      if (resp && Number(resp.returns_unseen || 0) > 0 && MF.sync && !MF.sync.isRunning()) {
+        setTimeout(function () { MF.sync.run({ manual: false }).catch(function () { /* 忽略 */ }); }, 30);
+      }
+      /* 待办事项有变化：拉取待办并提醒 */
+      if (resp && typeof resp.todos_ver === 'string') {
+        var localTodoVer = '';
+        try { localTodoVer = String(await store.kvGet('todos_ver', '') || ''); } catch (eTv) { localTodoVer = ''; }
+        if (localTodoVer !== String(resp.todos_ver || '')) {
+          var tIdent = ident;
+          setTimeout(function () {
+            try {
+              if (!MF.sync || !MF.sync.syncTodos || !tIdent || !tIdent.token) return;
+              var tBase = tIdent.server_url ? String(tIdent.server_url).replace(/\/+$/, '') : String(MF.api.defaultServerUrl() || '').replace(/\/+$/, '');
+              MF.sync.syncTodos(tIdent, tBase, tIdent.token, { popup: true, system: true }).catch(function () { /* 忽略 */ });
+            } catch (eTs) { /* 忽略 */ }
+          }, 30);
+        }
+      }
     } catch (e2) {
       /* 离线 / 401 / 同步被关闭等静默，由同步流程处理错误提示 */
     } finally {
