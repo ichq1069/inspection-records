@@ -40,6 +40,12 @@ def sync_readme_version(ver):
 
 
 def main():
+    # 非 UTF-8 控制台（如 CI 的 cp1252）打印中文路径会抛 UnicodeEncodeError，统一改用 UTF-8 输出
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     if sys.version_info[:2] != (3, 8):
         raise SystemExit("请使用 Python 3.8 运行本脚本以生成兼容 Windows 7 的 exe（当前 %s）" % sys.version.split()[0])
     version = read_version()
