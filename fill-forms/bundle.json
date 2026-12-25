@@ -1,10 +1,59 @@
 {
  "kind": "xf-fill-bundle",
  "schema": 1,
- "exported_at": "2026-12-26T03:34:50+08:00",
+ "exported_at": "2026-12-26T04:02:06+08:00",
  "station": "梅园新村一体化工作站",
- "app_version": "2.2.8",
+ "app_version": "2.2.9",
  "forms": [
+  {
+   "id": "f_cf102127ef37",
+   "name": "1111",
+   "description": "",
+   "version": 3,
+   "hash": "sha256:896525b5f198d8788a32c72bda517209fbea6ac001e63dcd54c5593dcad6d5c8",
+   "published_at": "2026-12-26T04:01:57+08:00",
+   "fields": [
+    {
+     "id": "f_e8895f573d",
+     "label": "新字段",
+     "type": "image",
+     "required": false,
+     "options": [],
+     "placeholder": "",
+     "help": "",
+     "default": "",
+     "source": "options",
+     "max_count": 6,
+     "min_count": 0,
+     "max_mb": 8
+    },
+    {
+     "id": "f_0a59ae7b98",
+     "label": "新字段 2",
+     "type": "unit",
+     "required": false,
+     "options": [],
+     "placeholder": "",
+     "help": "",
+     "default": "",
+     "source": "options",
+     "unit_modes": {
+      "address": "both",
+      "contact": "both",
+      "phone": "both"
+     }
+    }
+   ],
+   "auto_sync": true,
+   "notify_members": true,
+   "unit_quota": {
+    "enabled": false,
+    "per_unit": 1,
+    "field_id": "",
+    "units": [],
+    "tags": []
+   }
+  },
   {
    "id": "f_a3748a2a48a5",
    "name": "通用检查记录",
