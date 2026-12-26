@@ -105,7 +105,13 @@
   }
 
   function isAvailable() {
-    try { return !!(window.XFNative && typeof window.XFNative.ocrImageBase64 === 'function'); } catch (e) { return false; }
+    try {
+      return !!(window.XFNative && (typeof window.XFNative.ocrImageBase64 === 'function' || typeof window.XFNative.ocrLicenseImage === 'function'));
+    } catch (e) { return false; }
+  }
+
+  function hasNativeSource() {
+    try { return !!(window.XFNative && typeof window.XFNative.ocrLicenseImage === 'function'); } catch (e) { return false; }
   }
 
   function readAsDataUrl(file) {
@@ -119,11 +125,14 @@
     });
   }
 
-  async function recognizeImage(file) {
-    if (!isAvailable()) throw new Error('本地营业执照识别仅支持安卓客户端（App），网页版请手动填写');
-    if (!file) throw new Error('请选择营业执照图片');
-    if (Number(file.size) > 12 * 1024 * 1024) throw new Error('图片过大（超过 12MB），请压缩或重新拍摄');
-    var dataUrl = await readAsDataUrl(file);
+  function errorWithCancel(message) {
+    var msg = String(message || '识别失败，请重试');
+    var err = new Error(msg);
+    if (msg.indexOf('取消') >= 0) err.cancelled = true;
+    return err;
+  }
+
+  function recognizeWith(invoke, timeoutMs) {
     var reqId = 'ocr_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
     return new Promise(function (resolve, reject) {
       var finished = false;
@@ -132,7 +141,7 @@
         finished = true;
         delete pending[reqId];
         reject(new Error('识别超时，请重试'));
-      }, 30000);
+      }, timeoutMs);
       pending[reqId] = function (ev) {
         if (finished) return;
         finished = true;
@@ -142,11 +151,11 @@
           var txt = String(ev.text || '');
           resolve({ text: txt, parsed: parseLicenseText(txt) });
         } else {
-          reject(new Error((ev && ev.error) ? String(ev.error) : '识别失败，请重试'));
+          reject(errorWithCancel((ev && ev.error) ? String(ev.error) : '识别失败，请重试'));
         }
       };
       try {
-        window.XFNative.ocrImageBase64(dataUrl, reqId);
+        invoke(reqId);
       } catch (e) {
         if (finished) return;
         finished = true;
@@ -155,6 +164,122 @@
         reject(new Error('调用原生识别失败：' + (e && e.message ? e.message : '未知错误')));
       }
     });
+  }
+
+  async function recognizeImage(file) {
+    if (!isAvailable()) throw new Error('本地营业执照识别仅支持安卓客户端（App），网页版请手动填写');
+    if (!file) throw new Error('请选择营业执照图片');
+    if (Number(file.size) > 12 * 1024 * 1024) throw new Error('图片过大（超过 12MB），请压缩或重新拍摄');
+    var dataUrl = await readAsDataUrl(file);
+    return recognizeWith(function (reqId) {
+      window.XFNative.ocrImageBase64(dataUrl, reqId);
+    }, 30000);
+  }
+
+  /* 原生相机 / 相册选择并识别（安卓 APK 使用，避免系统文件选择器不显示相机入口） */
+  async function recognizeSource(source) {
+    if (!hasNativeSource()) throw new Error('当前客户端不支持直接调用相机 / 相册，请改用文件选择');
+    if (source !== 'camera' && source !== 'gallery') throw new Error('不支持的图片来源');
+    return recognizeWith(function (reqId) {
+      window.XFNative.ocrLicenseImage(source, reqId);
+    }, 180000);
+  }
+
+  /* 图纸来源选择面板（挂在 body 上，z-index 高于底部弹出面板，不会关闭正在编辑的单位表单） */
+  function chooseSourceOverlay() {
+    return new Promise(function (resolve, reject) {
+      var mask = document.createElement('div');
+      mask.className = 'ocr-src-mask';
+      var card = document.createElement('div');
+      card.className = 'ocr-src-card';
+      var title = document.createElement('div');
+      title.className = 'ocr-src-title';
+      title.textContent = '拍照识别营业执照';
+      var tip = document.createElement('div');
+      tip.className = 'ocr-src-tip';
+      tip.textContent = '请选择拍摄营业执照照片，或从相册选择已有照片；自动识别单位名称、营业执照代码与地址';
+      var bCam = document.createElement('button');
+      bCam.type = 'button';
+      bCam.className = 'btn btn-primary btn-block ocr-src-camera';
+      bCam.textContent = '拍照';
+      var bGal = document.createElement('button');
+      bGal.type = 'button';
+      bGal.className = 'btn btn-ghost btn-block ocr-src-gallery';
+      bGal.textContent = '从相册选择';
+      var bCancel = document.createElement('button');
+      bCancel.type = 'button';
+      bCancel.className = 'btn btn-ghost btn-block ocr-src-cancel';
+      bCancel.textContent = '取消';
+      var closed = false;
+      function close() {
+        if (closed) return;
+        closed = true;
+        try { document.body.removeChild(mask); } catch (e0) { /* 忽略 */ }
+      }
+      function pick(src) {
+        close();
+        resolve(src);
+      }
+      function cancel() {
+        close();
+        var err = new Error('已取消选择图片');
+        err.cancelled = true;
+        reject(err);
+      }
+      bCam.addEventListener('click', function () { pick('camera'); });
+      bGal.addEventListener('click', function () { pick('gallery'); });
+      bCancel.addEventListener('click', cancel);
+      mask.addEventListener('click', function (ev) { if (ev && ev.target === mask) cancel(); });
+      card.appendChild(title);
+      card.appendChild(tip);
+      card.appendChild(bCam);
+      card.appendChild(bGal);
+      card.appendChild(bCancel);
+      mask.appendChild(card);
+      document.body.appendChild(mask);
+    });
+  }
+
+  function pickFileWeb() {
+    return new Promise(function (resolve, reject) {
+      var inp = document.createElement('input');
+      inp.type = 'file';
+      inp.accept = 'image/*';
+      inp.className = 'file-hidden';
+      document.body.appendChild(inp);
+      var done = false;
+      function cleanup() {
+        try { document.body.removeChild(inp); } catch (e0) { /* 忽略 */ }
+      }
+      inp.addEventListener('change', function () {
+        if (done) return;
+        done = true;
+        var f = inp.files && inp.files[0];
+        cleanup();
+        if (f) {
+          resolve(f);
+        } else {
+          var err = new Error('已取消选择图片');
+          err.cancelled = true;
+          reject(err);
+        }
+      });
+      try {
+        inp.click();
+      } catch (e) {
+        cleanup();
+        reject(new Error('无法打开图片选择：' + (e && e.message ? e.message : '未知错误')));
+      }
+    });
+  }
+
+  async function pickAndRecognize() {
+    if (hasNativeSource()) {
+      var src = await chooseSourceOverlay();
+      return await recognizeSource(src);
+    }
+    var file = await pickFileWeb();
+    return await recognizeImage(file);
   }
 
   window.XFOcrEvent = function (ev) {
@@ -167,6 +292,9 @@
   MF.licenseOcr = {
     parse: parseLicenseText,
     recognizeImage: recognizeImage,
+    recognizeSource: recognizeSource,
+    pickAndRecognize: pickAndRecognize,
+    hasNativeSource: hasNativeSource,
     isAvailable: isAvailable
   };
 })();

@@ -3,7 +3,7 @@
   'use strict';
   var MF = window.MF = window.MF || {};
   var util = {};
-  var FALLBACK_APP_VERSION = '1.14.1';
+  var FALLBACK_APP_VERSION = '1.14.2';
   /* APK 壳会在页面加载完成后注入 window.XFAppVersion（真实安装包版本号）；动态读取避免页面里写死 1.0.0 */
   try {
     Object.defineProperty(util, 'APP_VERSION', {

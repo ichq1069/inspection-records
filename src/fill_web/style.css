@@ -591,4 +591,12 @@ body.route-messages .view { padding-bottom: 30px; }
 .ocr-status { font-size: 14px; color: #1a4392; text-align: center; padding: 10px 6px; }
 .ocr-tip { font-size: 13px; color: #5b6b82; line-height: 1.6; }
 .ocr-note { font-size: 13px; color: #92400e; background: #fef3c7; border-radius: 8px; padding: 6px 9px; line-height: 1.5; margin-bottom: 8px; }
+.ocr-src-mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; z-index: 9999; background: rgba(15, 30, 53, .55); display: flex; align-items: flex-end; justify-content: center; padding: 14px; }
+.ocr-src-card { width: 100%; max-width: 420px; background: #fff; border-radius: 16px; padding: 18px 16px; box-shadow: 0 12px 36px rgba(15, 30, 53, .28); margin-bottom: 12px; }
+.ocr-src-title { font-size: 17px; font-weight: 700; color: #0f1e35; text-align: center; margin-bottom: 6px; }
+.ocr-src-tip { font-size: 13px; color: #5b6b82; text-align: center; line-height: 1.55; margin-bottom: 12px; }
+.ocr-src-card .btn { margin-top: 8px; }
+.unit-ocr-row { display: flex; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.unit-ocr-btn { margin-right: 8px; }
+.unit-ocr-row .ocr-inline-status { line-height: 1.45; }
 

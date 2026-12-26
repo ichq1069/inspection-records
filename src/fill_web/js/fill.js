@@ -1210,6 +1210,67 @@
     paint('');
   }
 
+  /* ---------------- 表单内营业执照 OCR 辅助 ---------------- */
+
+  function normUnitName(s) {
+    return String(s == null ? '' : s).replace(/[\s（）()·.,，。]/g, '').toLowerCase();
+  }
+
+  /* 自动填写表单中名称类似「营业执照代码 / 统一社会信用代码 / 注册号」的文本字段 */
+  function fillLicenseCodeFields(session, code) {
+    if (!code) return 0;
+    var fields = session.form.fields || [];
+    var n = 0;
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
+      if (!f || !f.id) continue;
+      var t = ftype(f);
+      if (t !== 'text' && t !== 'textarea') continue;
+      var label = String(f.label || '');
+      if (!/(营业执照|统一社会信用代码|信用代码|注册号)/.test(label)) continue;
+      var dom = session.doms && session.doms[f.id];
+      var el = dom && dom.focusEl;
+      if (el && 'value' in el) {
+        el.value = code;
+        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e0) { session.data[f.id] = code; }
+      } else {
+        session.data[f.id] = code;
+      }
+      n++;
+    }
+    return n;
+  }
+
+  /* 把识别到的单位及营业执照代码记入本机单位库（标记手动新增，后续同步自动提交到主程序） */
+  async function rememberFormOcrUnit(pr, chosen) {
+    try {
+      var name = util.trim((chosen && chosen.name) || (pr && pr.name) || '');
+      if (!name) return;
+      var code = String((chosen && chosen.license_code) || (pr && pr.code) || '').replace(/\s+/g, '').toUpperCase().slice(0, 40);
+      var addr = String((chosen && chosen.address) || (pr && pr.address) || '').trim();
+      var cur = null;
+      try { cur = await store.get('units', name); } catch (e0) { cur = null; }
+      if (!cur && !code && !addr) return;
+      var rec = {
+        name: name,
+        id: (cur && cur.id !== undefined && cur.id !== null) ? cur.id : null,
+        address: (cur && cur.address) ? String(cur.address) : addr,
+        contact: (cur && cur.contact) ? String(cur.contact) : '',
+        phone: (cur && cur.phone) ? String(cur.phone) : '',
+        license_code: (cur && cur.license_code) ? String(cur.license_code) : code,
+        note: (cur && cur.note) ? String(cur.note) : '',
+        local: true,
+        updated_at: util.isoWithOffset(new Date())
+      };
+      if (cur && rec.address === String(cur.address || '') && rec.license_code === String(cur.license_code || '') &&
+          rec.contact === String(cur.contact || '') && rec.phone === String(cur.phone || '') &&
+          rec.note === String(cur.note || '') && rec.name === String(cur.name || '')) {
+        return;
+      }
+      await store.put('units', rec);
+    } catch (e) { /* 忽略单位库写入失败，不影响表单填写 */ }
+  }
+
   /* ---------------- 字段渲染 ---------------- */
 
   function buildField(session, field) {
@@ -1357,6 +1418,13 @@
       row.appendChild(nameInp);
       row.appendChild(pickBtn);
       ctl.appendChild(row);
+      var ocrRow = h('div', 'unit-ocr-row');
+      var ocrBtn = h('button', 'btn btn-ghost btn-mini unit-ocr-btn', '拍照识别营业执照');
+      ocrBtn.type = 'button';
+      var ocrStat = h('span', 'ocr-inline-status', '');
+      ocrRow.appendChild(ocrBtn);
+      ocrRow.appendChild(ocrStat);
+      ctl.appendChild(ocrRow);
       var subDefs = [
         { key: 'address', ph: '地址', tel: false },
         { key: 'contact', ph: '联系人', tel: false },
@@ -1443,6 +1511,82 @@
           restrict: true, unitNames: qinfo.units, used: qinfo.used, perUnit: qinfo.per_unit
         });
       });
+      /* 表单单位字段直接拍照 / 选图识别营业执照：自动填入单位信息、营业执照代码字段并记入本机单位库 */
+      var ocrBusy = false;
+      async function onFormOcr() {
+        if (ocrBusy) return;
+        if (!(MF.licenseOcr && MF.licenseOcr.pickAndRecognize)) {
+          ui.toast('当前环境不支持营业执照识别', 'info');
+          return;
+        }
+        ocrBusy = true;
+        ocrBtn.disabled = true;
+        ocrStat.textContent = '正在识别营业执照，请稍候…';
+        try {
+          var res = await MF.licenseOcr.pickAndRecognize();
+          var pr = (res && res.parsed) || {};
+          var code = String(pr.code || '').replace(/\s+/g, '').toUpperCase().slice(0, 40);
+          var ocrName = util.trim(pr.name || '');
+          if (!ocrName && !code) throw new Error('未能从图片中识别出单位名称或营业执照代码，请重试或手动填写');
+          var allUnits = session.units || [];
+          var byName = null, byCode = null;
+          for (var ui0 = 0; ui0 < allUnits.length; ui0++) {
+            var uu = allUnits[ui0];
+            if (!uu || !uu.name) continue;
+            if (ocrName && String(uu.name) === ocrName && !byName) byName = uu;
+            if (code && String(uu.license_code || '').replace(/\s+/g, '').toUpperCase() === code && !byCode) byCode = uu;
+          }
+          var qinfo = quotaUnitInfo(session.form, field, session);
+          var chosen = null;
+          if (qinfo) {
+            var quotaName = '';
+            if (ocrName) {
+              for (var qi = 0; qi < qinfo.units.length; qi++) {
+                if (String(qinfo.units[qi]) === ocrName) { quotaName = String(qinfo.units[qi]); break; }
+              }
+              if (!quotaName) {
+                var nn = normUnitName(ocrName);
+                for (var qj = 0; qj < qinfo.units.length; qj++) {
+                  if (normUnitName(qinfo.units[qj]) === nn) { quotaName = String(qinfo.units[qj]); break; }
+                }
+              }
+            }
+            if (!quotaName && byCode) {
+              for (var qk = 0; qk < qinfo.units.length; qk++) {
+                if (String(qinfo.units[qk]) === String(byCode.name)) { quotaName = String(qinfo.units[qk]); break; }
+              }
+            }
+            if (!quotaName) {
+              throw new Error('识别到「' + (ocrName || code || '单位') + '」不在本表单的配额单位名单中，请从「选择单位」选择或联系管理员维护名单');
+            }
+            var base = (byName && String(byName.name) === quotaName) ? byName : ((byCode && String(byCode.name) === quotaName) ? byCode : null);
+            chosen = base ? Object.assign({}, base) : { name: quotaName, address: pr.address || '', contact: '', phone: '' };
+            if (!chosen.address && pr.address) chosen.address = pr.address;
+            if (!chosen.license_code && code) chosen.license_code = code;
+          } else {
+            chosen = byCode || byName || null;
+            if (!chosen) {
+              if (!ocrName) throw new Error('未识别出单位名称，请重试或手动填写');
+              chosen = { name: ocrName, address: pr.address || '', contact: '', phone: '' };
+            }
+            if (!chosen.address && pr.address) chosen.address = pr.address;
+            if (!chosen.license_code && code) chosen.license_code = code;
+          }
+          applyPickedUnit(chosen);
+          var filled = fillLicenseCodeFields(session, code || chosen.license_code || '');
+          await rememberFormOcrUnit(pr, chosen);
+          ocrStat.textContent = '已识别：' + chosen.name + (filled ? '（已填营业执照代码）' : '');
+          ui.toast('已识别营业执照：' + chosen.name + (code ? ' · ' + code : ''), 'ok', 3000);
+        } catch (e) {
+          ocrStat.textContent = '';
+          if (e && e.cancelled) return;
+          ui.toast('识别失败：' + errMsg(e), 'err', 3800);
+        } finally {
+          ocrBusy = false;
+          ocrBtn.disabled = false;
+        }
+      }
+      ocrBtn.addEventListener('click', function () { onFormOcr(); });
       if (quotaField) {
         nameInp.addEventListener('click', function () { pickBtn.click(); });
         qtip = h('div', 'field-tip', '');

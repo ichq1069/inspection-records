@@ -79,6 +79,9 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 1001;
     private static final int REQ_SCAN = 1002;
     private static final int REQ_NOTIF = 1003;
+    private static final int REQ_OCR_CAMERA = 1004;
+    private static final int REQ_OCR_GALLERY = 1005;
+    private static final int REQ_CAMERA_PERM = 1006;
     private static final String NOTIF_CHANNEL = "memberfill_msg";
 
     private WebView webView;
@@ -95,6 +98,10 @@ public class MainActivity extends Activity {
     private ConnectivityManager connMgr;
     private ConnectivityManager.NetworkCallback netCallback;
     private TextRecognizer ocrRecognizer;
+    private Uri ocrCameraUri;
+    private File ocrCameraFile;
+    private String ocrPendingReqId = "";
+    private boolean ocrPendingCamera = false;
     private volatile String pendingShareName = "";
     private volatile String pendingShareText = "";
 
@@ -529,6 +536,136 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 启动原生相机拍摄营业执照（先申请相机权限） */
+    private void startOcrCamera(final String reqId) {
+        try {
+            if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                ocrPendingReqId = reqId == null ? "" : reqId;
+                ocrPendingCamera = true;
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA_PERM);
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        launchOcrCamera(reqId);
+    }
+
+    private void launchOcrCamera(final String reqId) {
+        String rid = reqId == null ? "" : reqId;
+        try {
+            File dir = new File(getCacheDir(), "capture");
+            if (!dir.exists() && !dir.mkdirs()) {
+                emitOcrEvent(rid, false, "", "无法创建拍照目录");
+                return;
+            }
+            File f = new File(dir, "ocr_" + System.currentTimeMillis() + ".jpg");
+            Uri u = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", f);
+            ocrCameraFile = f;
+            ocrCameraUri = u;
+            ocrPendingReqId = rid;
+            ocrPendingCamera = false;
+            Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+            i.putExtra(MediaStore.EXTRA_OUTPUT, u);
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(i, REQ_OCR_CAMERA);
+        } catch (Exception e) {
+            ocrCameraUri = null;
+            ocrCameraFile = null;
+            ocrPendingReqId = "";
+            String msg = (e == null || e.getMessage() == null || e.getMessage().trim().isEmpty())
+                    ? "未找到可用的相机应用" : e.getMessage();
+            emitOcrEvent(rid, false, "", "无法启动相机：" + msg);
+        }
+    }
+
+    /** 从系统相册 / 文件选择器选择营业执照图片 */
+    private void startOcrGallery(final String reqId) {
+        String rid = reqId == null ? "" : reqId;
+        try {
+            Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+            i.setType("image/*");
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            ocrPendingReqId = rid;
+            ocrPendingCamera = false;
+            startActivityForResult(Intent.createChooser(i, "选择营业执照图片"), REQ_OCR_GALLERY);
+        } catch (Exception e) {
+            ocrPendingReqId = "";
+            String msg = (e == null || e.getMessage() == null || e.getMessage().trim().isEmpty())
+                    ? "未找到可用的相册应用" : e.getMessage();
+            emitOcrEvent(rid, false, "", "无法打开相册：" + msg);
+        }
+    }
+
+    /** 对图片数据（dataURL base64）执行离线 OCR，结果通过 window.XFOcrEvent 回调 */
+    private void runOcrDataUrl(final String rawData, final String reqId) {
+        final String rid = reqId == null ? "" : reqId;
+        final String raw = rawData == null ? "" : rawData;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                final TextRecognizer rec;
+                try {
+                    rec = getOcrRecognizer();
+                } catch (Exception e) {
+                    emitOcrEvent(rid, false, "", "初始化文字识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                    return;
+                }
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            String b64 = raw;
+                            int comma = b64.indexOf(',');
+                            if (b64.startsWith("data:") && comma >= 0) {
+                                b64 = b64.substring(comma + 1);
+                            }
+                            byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                            if (bytes == null || bytes.length == 0) {
+                                emitOcrEvent(rid, false, "", "图片数据为空");
+                                return;
+                            }
+                            if (bytes.length > 12 * 1024 * 1024) {
+                                emitOcrEvent(rid, false, "", "图片过大（超过 12MB）");
+                                return;
+                            }
+                            BitmapFactory.Options probe = new BitmapFactory.Options();
+                            probe.inJustDecodeBounds = true;
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, probe);
+                            int maxSide = Math.max(probe.outWidth, probe.outHeight);
+                            int sample = 1;
+                            while (maxSide > 0 && (maxSide / sample) > 2400) {
+                                sample *= 2;
+                            }
+                            BitmapFactory.Options opts = new BitmapFactory.Options();
+                            opts.inSampleSize = sample;
+                            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                            if (bmp == null) {
+                                emitOcrEvent(rid, false, "", "无法解析图片，请确认选择了有效的图片文件");
+                                return;
+                            }
+                            bmp = fixImageOrientation(bytes, bmp);
+                            InputImage image = InputImage.fromBitmap(bmp, 0);
+                            rec.process(image).addOnSuccessListener(new OnSuccessListener<Text>() {
+                                @Override
+                                public void onSuccess(Text text) {
+                                    String all = text == null ? "" : text.getText();
+                                    emitOcrEvent(rid, true, all == null ? "" : all, "");
+                                }
+                            }).addOnFailureListener(new OnFailureListener() {
+                                @Override
+                                public void onFailure(Exception e) {
+                                    emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                                }
+                            });
+                        } catch (Exception e) {
+                            emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
+                        }
+                    }
+                }).start();
+            }
+        });
+    }
+
     /** 解码构建时加密注入的默认云端访问令牌（enc1: + XOR + Base64）；兼容直接填写明文 */
     private String decodeDefaultCloudToken(String raw) {
         String s = raw == null ? "" : raw.trim();
@@ -637,70 +774,22 @@ public class MainActivity extends Activity {
         /** 离线 OCR 识别营业执照图片（dataURL base64）；结果通过 window.XFOcrEvent 回调页面 */
         @JavascriptInterface
         public void ocrImageBase64(final String rawData, final String reqId) {
+            runOcrDataUrl(rawData == null ? "" : rawData, reqId == null ? "" : reqId);
+        }
+
+        /** 营业执照识别：直接调用原生相机（camera）或系统相册（gallery），结果通过 window.XFOcrEvent 回调页面 */
+        @JavascriptInterface
+        public void ocrLicenseImage(final String source, final String reqId) {
             final String rid = reqId == null ? "" : reqId;
-            final String raw = rawData == null ? "" : rawData;
+            final String src = source == null ? "" : source.trim().toLowerCase();
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    final TextRecognizer rec;
-                    try {
-                        rec = getOcrRecognizer();
-                    } catch (Exception e) {
-                        emitOcrEvent(rid, false, "", "初始化文字识别失败：" + (e == null ? "未知错误" : e.getMessage()));
-                        return;
+                    if ("camera".equals(src)) {
+                        startOcrCamera(rid);
+                    } else {
+                        startOcrGallery(rid);
                     }
-                    new Thread(new Runnable() {
-                        @Override
-                        public void run() {
-                            try {
-                                String b64 = raw;
-                                int comma = b64.indexOf(',');
-                                if (b64.startsWith("data:") && comma >= 0) {
-                                    b64 = b64.substring(comma + 1);
-                                }
-                                byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
-                                if (bytes == null || bytes.length == 0) {
-                                    emitOcrEvent(rid, false, "", "图片数据为空");
-                                    return;
-                                }
-                                if (bytes.length > 12 * 1024 * 1024) {
-                                    emitOcrEvent(rid, false, "", "图片过大（超过 12MB）");
-                                    return;
-                                }
-                                BitmapFactory.Options probe = new BitmapFactory.Options();
-                                probe.inJustDecodeBounds = true;
-                                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, probe);
-                                int maxSide = Math.max(probe.outWidth, probe.outHeight);
-                                int sample = 1;
-                                while (maxSide > 0 && (maxSide / sample) > 2400) {
-                                    sample *= 2;
-                                }
-                                BitmapFactory.Options opts = new BitmapFactory.Options();
-                                opts.inSampleSize = sample;
-                                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
-                                if (bmp == null) {
-                                    emitOcrEvent(rid, false, "", "无法解析图片，请确认选择了有效的图片文件");
-                                    return;
-                                }
-                                bmp = fixImageOrientation(bytes, bmp);
-                                InputImage image = InputImage.fromBitmap(bmp, 0);
-                                rec.process(image).addOnSuccessListener(new OnSuccessListener<Text>() {
-                                    @Override
-                                    public void onSuccess(Text text) {
-                                        String all = text == null ? "" : text.getText();
-                                        emitOcrEvent(rid, true, all == null ? "" : all, "");
-                                    }
-                                }).addOnFailureListener(new OnFailureListener() {
-                                    @Override
-                                    public void onFailure(Exception e) {
-                                        emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
-                                    }
-                                });
-                            } catch (Exception e) {
-                                emitOcrEvent(rid, false, "", "识别失败：" + (e == null ? "未知错误" : e.getMessage()));
-                            }
-                        }
-                    }).start();
                 }
             });
         }
@@ -906,6 +995,25 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA_PERM) {
+            boolean granted = false;
+            try {
+                granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            } catch (Exception ignored) {
+            }
+            String rid = ocrPendingReqId == null ? "" : ocrPendingReqId;
+            boolean wasCam = ocrPendingCamera;
+            ocrPendingReqId = "";
+            ocrPendingCamera = false;
+            if (wasCam) {
+                if (granted) {
+                    launchOcrCamera(rid);
+                } else {
+                    emitOcrEvent(rid, false, "", "需要相机权限才能拍照识别营业执照，请在系统设置中允许相机权限或改用「从相册选择」");
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_NOTIF) {
             try {
                 if (grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
@@ -1015,6 +1123,56 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_OCR_CAMERA || requestCode == REQ_OCR_GALLERY) {
+            String rid = ocrPendingReqId == null ? "" : ocrPendingReqId;
+            ocrPendingReqId = "";
+            ocrPendingCamera = false;
+            Uri uri = null;
+            if (resultCode == RESULT_OK) {
+                if (requestCode == REQ_OCR_CAMERA) {
+                    if (ocrCameraFile != null && ocrCameraFile.exists() && ocrCameraFile.length() > 0) {
+                        uri = ocrCameraUri;
+                    }
+                } else if (data != null) {
+                    if (data.getData() != null) {
+                        uri = data.getData();
+                    } else if (data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                        uri = data.getClipData().getItemAt(0).getUri();
+                    }
+                }
+            }
+            File camFile = ocrCameraFile;
+            ocrCameraUri = null;
+            ocrCameraFile = null;
+            if (uri == null) {
+                if (camFile != null && camFile.exists() && camFile.length() == 0) {
+                    try {
+                        camFile.delete();
+                    } catch (Exception ignored) {
+                    }
+                }
+                emitOcrEvent(rid, false, "", "已取消选择图片");
+                return;
+            }
+            try {
+                byte[] bytes = readStreamLimited(uri, 15 * 1024 * 1024);
+                if (bytes == null || bytes.length == 0) {
+                    emitOcrEvent(rid, false, "", "无法读取图片或图片过大（超过 15MB）");
+                } else {
+                    String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                    runOcrDataUrl("data:image/jpeg;base64," + b64, rid);
+                }
+            } catch (Exception e) {
+                emitOcrEvent(rid, false, "", "读取图片失败：" + (e == null || e.getMessage() == null ? "未知错误" : e.getMessage()));
+            }
+            if (camFile != null && camFile.exists()) {
+                try {
+                    camFile.delete();
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
         if (requestCode == REQ_SCAN) {
             if (webView != null) {
                 String js;

@@ -1614,22 +1614,16 @@
     var listBox = h('div', 'unit-list-box');
     page.appendChild(listBox);
 
-    /* 营业执照 OCR：选择/拍摄图片 → 原生离线识别 → 解析名称、营业执照代码、地址 */
-    var ocrInput = h('input', 'file-hidden');
-    ocrInput.type = 'file';
-    ocrInput.accept = 'image/*';
-    page.appendChild(ocrInput);
-    var ocrTarget = null;
+    /* 营业执照 OCR：拍照 / 从相册选择 → 原生离线识别 → 解析名称、营业执照代码、地址 */
     function ocrAvailable() {
-      return !!(MF.licenseOcr && MF.licenseOcr.isAvailable && MF.licenseOcr.isAvailable());
+      return !!(MF.licenseOcr && MF.licenseOcr.isAvailable && MF.licenseOcr.isAvailable() && MF.licenseOcr.pickAndRecognize);
     }
     function startOcr(target) {
       if (!ocrAvailable()) {
         ui.toast('营业执照识别仅支持安卓客户端（App）；网页版请手动填写单位信息', 'info', 3200);
         return;
       }
-      ocrTarget = target || null;
-      try { ocrInput.click(); } catch (eOc) { ui.toast('无法打开图片选择：' + util.errMsg(eOc), 'err'); }
+      doLicenseOcr(target || null);
     }
     function triggerUnitsSync() {
       try {
@@ -1640,45 +1634,29 @@
         }, 90);
       } catch (eS0) { /* 忽略 */ }
     }
-    async function doLicenseOcr(file, target) {
-      var osheet = null;
+    async function doLicenseOcr(target) {
       var statusEl = target && target.statusEl ? target.statusEl : null;
-      if (!statusEl) {
-        osheet = ui.openSheet('识别营业执照');
-        statusEl = h('div', 'ocr-status', '正在识别营业执照，请稍候…');
-        osheet.body.appendChild(statusEl);
-        osheet.body.appendChild(h('div', 'ocr-tip', '通过拍摄或从相册选择营业执照图片，自动提取单位名称、营业执照代码（统一社会信用代码）和地址；识别完成后请核对再保存。'));
-      } else {
-        statusEl.textContent = '正在识别营业执照，请稍候…';
-      }
+      if (statusEl) statusEl.textContent = '正在识别营业执照，请稍候…';
       try {
-        var res = await MF.licenseOcr.recognizeImage(file);
+        var res = await MF.licenseOcr.pickAndRecognize();
         var pr = (res && res.parsed) || {};
-        if (osheet) osheet.close();
         if (!pr.name && !pr.code) {
           if (statusEl) statusEl.textContent = '';
           ui.toast('未能从图片中识别出单位名称或营业执照代码，请重试或手动填写', 'err', 3600);
           return;
         }
         if (target && target.apply) {
+          if (statusEl) statusEl.textContent = '';
           target.apply(pr);
         } else {
           openUnitForm(null, { prefill: pr, ocr: true });
         }
       } catch (e) {
-        if (osheet) osheet.close();
-        if (statusEl) statusEl.textContent = '识别失败：' + util.errMsg(e);
+        if (statusEl) statusEl.textContent = '';
+        if (e && e.cancelled) return;
         ui.toast('识别失败：' + util.errMsg(e), 'err', 3600);
       }
     }
-    ocrInput.addEventListener('change', function () {
-      var file = ocrInput.files && ocrInput.files[0];
-      ocrInput.value = '';
-      if (!file) return;
-      var target = ocrTarget;
-      ocrTarget = null;
-      doLicenseOcr(file, target);
-    });
 
     function openUnitForm(existing, opts) {
       opts = opts || {};
