@@ -3454,6 +3454,64 @@ def run_selftest(outfile, app_cls=None):
                 pass
         result["checks"].append("auto_count_fields")
 
+        # 12.6) 配额统计表：按配额名单原顺序显示全部单位、已完成/未完成数与明细，Excel 导出留空未填单位
+        _qss = int(time.time() * 1000)
+        _qs_n1 = "丙小区_%d" % _qss
+        _qs_n2 = "甲小区_%d" % _qss
+        _qs_n3 = "乙小区_%d" % _qss
+        _qs_tpl = db.create_template("自检配额统计表_%d" % _qss, "自检", [
+            {"id": "f_qs_unit", "label": "受检小区", "type": "unit", "required": True},
+            {"id": "f_qs_date", "label": "检查日期", "type": "date"},
+            {"id": "f_qs_checker", "label": "检查人", "type": "text"},
+            {"id": "f_qs_x", "label": "具体隐患", "type": "textarea"},
+            {"id": "f_qs_w", "label": "发现一般隐患（处）", "type": "number", "auto_count_from": "f_qs_x"},
+        ], unit_quota={"enabled": True, "per_unit": 1, "field_id": "f_qs_unit",
+                       "units": [_qs_n1, _qs_n2, _qs_n3], "tags": []})
+        cleanup_template_ids.append(_qs_tpl["id"])
+        _qs_pub = _fs.publish_form(_qs_tpl["id"])
+        _qs_r1 = db.create_record(_qs_tpl["id"], {"f_qs_unit": {"name": _qs_n2, "address": "", "contact": "", "phone": ""},
+                                                  "f_qs_date": "2027-01-05", "f_qs_checker": "张三",
+                                                  "f_qs_x": "1. 消防栓缺失\n2. 疏散通道堵塞"})
+        _qs_r2 = db.create_record(_qs_tpl["id"], {"f_qs_unit": {"name": _qs_n3, "address": "", "contact": "", "phone": ""},
+                                                  "f_qs_date": "2027-01-06", "f_qs_checker": "李四", "f_qs_x": "1. 应急灯损坏"})
+        created_ids.extend([_qs_r1["id"], _qs_r2["id"]])
+        _qs_stats = _fs.quota_stats(_qs_tpl["id"])
+        assert _qs_stats["enabled"] and [r["name"] for r in _qs_stats["rows"]] == [_qs_n1, _qs_n2, _qs_n3], "quota stats order: %s" % [r["name"] for r in _qs_stats["rows"]]
+        _qs_sum = _qs_stats["summary"]
+        assert _qs_sum["total_units"] == 3 and _qs_sum["completed_units"] == 2 and _qs_sum["unfinished_units"] == 1 and _qs_sum["completed_count"] == 2 and _qs_sum["unfinished_count"] == 1, "quota stats summary: %s" % _qs_sum
+        _qs_row_map = {r["name"]: r for r in _qs_stats["rows"]}
+        assert _qs_row_map[_qs_n1]["status"] == "未完成" and _qs_row_map[_qs_n1]["used"] == 0 and _qs_row_map[_qs_n1]["unfinished_count"] == 1 and not _qs_row_map[_qs_n1]["entries"], "quota stats unfinished row: %s" % _qs_row_map[_qs_n1]
+        assert _qs_row_map[_qs_n2]["status"] == "已完成" and _qs_row_map[_qs_n2]["unfinished_count"] == 0 and _qs_row_map[_qs_n2]["entries"][0]["data"].get("f_qs_checker") == "张三" and _qs_row_map[_qs_n2]["entries"][0]["data"].get("f_qs_w") == 2, "quota stats detail: %s" % _qs_row_map[_qs_n2]
+        _qs_xlsx = os.path.join(_tempfile.gettempdir(), "selftest_quota_stats_%d.xlsx" % _qss)
+        cleanup_files.append(_qs_xlsx)
+        import quota_stats_io as _qs_io
+        _qs_io.export_xlsx(_qs_xlsx, _qs_stats)
+        _qs_wb = load_workbook(_qs_xlsx)
+        try:
+            assert _qs_wb.sheetnames[:3] == ["配额统计表", "统计汇总", "记录明细"], "quota stats sheets: %s" % _qs_wb.sheetnames
+            _qs_ws = _qs_wb["配额统计表"]
+            _qs_hdr = [c.value for c in next(_qs_ws.iter_rows(min_row=1, max_row=1))]
+            assert _qs_hdr[:5] == ["序号", "受检小区/单位名称", "完成状态", "已完成数", "未完成数"] and "发现一般隐患（处）" in _qs_hdr, "quota stats header: %s" % _qs_hdr
+            assert _qs_ws.max_row == 4, "quota stats row count: %d" % _qs_ws.max_row
+            _qs_names = [_qs_ws.cell(row=r, column=2).value for r in (2, 3, 4)]
+            assert _qs_names == [_qs_n1, _qs_n2, _qs_n3], "quota stats xlsx order: %s" % _qs_names
+            _qs_blank_row = [c.value for c in next(_qs_ws.iter_rows(min_row=2, max_row=2))]
+            assert _qs_blank_row[2] == "未完成" and _qs_blank_row[3] == 0 and _qs_blank_row[4] == 1 and all(v in (None, "") for v in _qs_blank_row[5:]), "quota stats blank row: %s" % _qs_blank_row
+            _qs_done_row = [c.value for c in next(_qs_ws.iter_rows(min_row=3, max_row=3))]
+            assert _qs_done_row[2] == "已完成" and _qs_done_row[5] and _qs_done_row[6] and "张三" in _qs_done_row and "消防栓缺失" in " ".join(str(x) for x in _qs_done_row if x is not None), "quota stats done row: %s" % _qs_done_row
+            _qs_done_row2 = [c.value for c in next(_qs_ws.iter_rows(min_row=4, max_row=4))]
+            assert _qs_done_row2[2] == "已完成" and "李四" in _qs_done_row2 and _qs_done_row2[-1] == 1, "quota stats done row2: %s" % _qs_done_row2
+            _qs_sumws = _qs_wb["统计汇总"]
+            _qs_summap = {_qs_sumws.cell(row=r, column=1).value: _qs_sumws.cell(row=r, column=2).value for r in range(2, _qs_sumws.max_row + 1)}
+            assert _qs_summap.get("已完成单位数") == 2 and _qs_summap.get("未完成单位数") == 1 and _qs_summap.get("配额单位总数") == 3, "quota stats summary sheet: %s" % _qs_summap
+            assert _qs_wb["记录明细"].max_row == 3, "quota stats detail sheet rows: %d" % _qs_wb["记录明细"].max_row
+        finally:
+            _qs_wb.close()
+        _fs.withdraw_form(_qs_tpl["id"])
+        import page_fill as _pf_mod
+        assert hasattr(_pf_mod.FillPage, "on_quota_stats") and hasattr(_pf_mod.FillPage, "on_quota_progress"), "fill page quota stats method"
+        result["checks"].append("quota_stats_table")
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

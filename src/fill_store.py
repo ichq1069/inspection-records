@@ -1425,6 +1425,129 @@ def quota_progress(template_id):
             "members": member_stats}
 
 
+def quota_stats(template_id):
+    """配额统计表数据：按配额名单原顺序返回每个单位的已完成 / 未完成数与记录明细。
+
+    返回 rows 顺序：先按配额名单原顺序（显式名单顺序 + 标签匹配单位），
+    再追加名单外已填写的单位；未填写的单位也会占一行（entries 为空），便于导出对齐。
+    """
+    prog = quota_progress(template_id)
+    uq = prog.get("unit_quota") or {}
+    if not uq.get("enabled"):
+        return {"enabled": False, "ok": True, "form_id": prog.get("form_id"), "template_id": prog.get("template_id"),
+                "form_name": prog.get("form_name") or "", "version": prog.get("version") or 1,
+                "published": bool(prog.get("published")), "unit_quota": uq, "fields": [], "unit_field_id": "",
+                "summary": {"total_units": 0, "completed_units": 0, "unfinished_units": 0, "per_unit": 0,
+                            "completed_count": 0, "unfinished_count": 0, "total_entries": 0, "extra_units": 0},
+                "rows": []}
+    try:
+        tpl = db.get_template(template_id)
+    except Exception:
+        tpl = {"fields": []}
+    fields = [dict(f) for f in (tpl.get("fields") or []) if isinstance(f, dict)]
+    unit_fid = str(uq.get("field_id") or "").strip()
+    if not unit_fid:
+        try:
+            unit_fid = str((db.unit_quota_field(tpl) or {}).get("id") or "")
+        except Exception:
+            unit_fid = ""
+    per = max(1, int(uq.get("per_unit") or 1))
+    cfg = {"enabled": True, "field_id": unit_fid, "per_unit": per,
+           "units": list(uq.get("configured_units") or []), "tags": list(uq.get("tags") or [])}
+    try:
+        ordered_names, dynamic = db.unit_quota_resolve_units(cfg, db.list_units())
+    except Exception:
+        ordered_names, dynamic = list(uq.get("configured_units") or []), bool(uq.get("dynamic"))
+    by_name = {}
+    for u in (prog.get("units") or []):
+        nm = str(u.get("name") or "").strip()
+        if nm and nm not in by_name:
+            by_name[nm] = u
+    # 读取记录完整内容用于明细（已删除 / 回收站记录不参与）
+    rec_map = {}
+    try:
+        with db.connect() as rc:
+            for rr in rc.execute("SELECT id, data, created_at, updated_at FROM records WHERE template_id=? AND deleted_at IS NULL",
+                                 (int(template_id),)).fetchall():
+                try:
+                    rid = int(rr["id"])
+                except Exception:
+                    continue
+                try:
+                    rd = json.loads(rr["data"] or "{}")
+                except Exception:
+                    rd = {}
+                rec_map[rid] = {"data": rd if isinstance(rd, dict) else {},
+                                "created_at": rr["created_at"] or "", "updated_at": rr["updated_at"] or ""}
+    except Exception:
+        rec_map = {}
+    rows = []
+    seen = set()
+
+    def _build_row(nm, in_list):
+        u = by_name.get(nm) or {"name": nm, "used": 0, "entries": []}
+        used = int(u.get("used") or 0)
+        entries_out = []
+        for e in (u.get("entries") or []):
+            ee = dict(e)
+            try:
+                rid = int(e.get("record_id")) if e.get("record_id") not in (None, "") else 0
+            except Exception:
+                rid = 0
+            rm = rec_map.get(rid) if rid else None
+            ee["record_id"] = rid or ee.get("record_id")
+            ee["data"] = dict(rm["data"]) if rm else {}
+            if not ee.get("filled_at") and rm:
+                ee["filled_at"] = rm.get("created_at") or rm.get("updated_at") or ""
+            ee["created_at"] = (rm or {}).get("created_at") or ""
+            ee["updated_at"] = (rm or {}).get("updated_at") or ""
+            entries_out.append(ee)
+        full = bool(per > 0 and used >= per)
+        unfinished = max(0, per - used) if per > 0 else 0
+        if full:
+            status = "已完成"
+        elif used > 0:
+            status = "部分完成"
+        else:
+            status = "未完成"
+        if not in_list:
+            status += "（名单外）"
+        return {"name": nm, "in_list": bool(in_list), "used": used, "limit": per, "completed": full,
+                "status": status, "unfinished_count": unfinished, "entries": entries_out}
+
+    for nm in ordered_names:
+        nm = str(nm or "").strip()
+        if not nm or nm in seen:
+            continue
+        seen.add(nm)
+        rows.append(_build_row(nm, True))
+    for u in (prog.get("units") or []):
+        nm = str(u.get("name") or "").strip()
+        if not nm or nm in seen:
+            continue
+        seen.add(nm)
+        rows.append(_build_row(nm, False))
+    configured_rows = [r for r in rows if r["in_list"]]
+    completed_units = sum(1 for r in configured_rows if r["completed"])
+    unfinished_units = len(configured_rows) - completed_units
+    completed_count = sum(int(r["used"]) for r in rows)
+    unfinished_count = sum(int(r["unfinished_count"]) for r in configured_rows)
+    total_entries = sum(len(r["entries"]) for r in rows)
+    return {"enabled": True, "ok": True, "form_id": prog.get("form_id"), "template_id": prog.get("template_id"),
+            "form_name": prog.get("form_name") or "", "version": prog.get("version") or 1,
+            "published": bool(prog.get("published")),
+            "unit_quota": {"enabled": True, "per_unit": per, "field_id": unit_fid,
+                           "configured_units": list(uq.get("configured_units") or []),
+                           "tags": list(uq.get("tags") or []), "dynamic": bool(dynamic)},
+            "fields": fields, "unit_field_id": unit_fid,
+            "summary": {"total_units": len(configured_rows), "completed_units": completed_units,
+                        "unfinished_units": unfinished_units, "per_unit": per,
+                        "completed_count": completed_count, "unfinished_count": unfinished_count,
+                        "total_entries": total_entries,
+                        "extra_units": sum(1 for r in rows if not r["in_list"])},
+            "rows": rows}
+
+
 def is_published(template_id):
     with db.connect() as c:
         return c.execute("SELECT 1 FROM fill_forms WHERE template_id=? AND published=1", (template_id,)).fetchone() is not None

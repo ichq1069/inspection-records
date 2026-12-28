@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """「队员填报」页面：同步服务状态、表单发布 / JSON 导出、队员与配对码、同步收件。"""
+import datetime
 import json
 import os
+import re
 import threading
 import tkinter as tk
 from tkinter import messagebox as tk_messagebox
@@ -9,6 +11,7 @@ from tkinter import messagebox as tk_messagebox
 import db
 import fill_store
 import quota_conflict_ui
+import quota_stats_io
 import tkutil as T
 from lan_server import get_lan_urls
 
@@ -118,6 +121,8 @@ class FillPage:
         self.btn_settings.pack(side="left", padx=(6, 0))
         self.btn_quota_progress = T.button(act, "配额进度", self.on_quota_progress, small=True)
         self.btn_quota_progress.pack(side="left", padx=(6, 0))
+        self.btn_quota_stats = T.button(act, "配额统计表", self.on_quota_stats, small=True)
+        self.btn_quota_stats.pack(side="left", padx=(6, 0))
         self.btn_export = T.button(act, "导出 JSON 文件", self.on_export_json, small=True)
         self.btn_export.pack(side="left", padx=(6, 0))
         self.btn_copy_json = T.button(act, "复制 JSON 文本", self.on_copy_json, small=True)
@@ -509,6 +514,7 @@ class FillPage:
             T.set_enabled(self.btn_publish, t is not None)
             T.set_enabled(self.btn_settings, bool(row))
             T.set_enabled(self.btn_quota_progress, bool(row))
+            T.set_enabled(self.btn_quota_stats, bool(row))
             T.set_enabled(self.btn_export, bool(row))
             T.set_enabled(self.btn_copy_json, bool(row))
             T.set_enabled(self.btn_withdraw, bool(row and int(row["published"])))
@@ -1038,6 +1044,136 @@ class FillPage:
         except Exception:
             pass
         top.grab_set()
+
+    # ------------------------------------------------------------------ 配额统计表（按名单原顺序 / 已完成 / 未完成 / 明细 / 导出）
+    def on_quota_stats(self):
+        t = self._current_template()
+        if t is None:
+            return
+        try:
+            stats = fill_store.quota_stats(t["id"])
+        except Exception as e:
+            T.show_warning(self.app.root, "提示", str(e))
+            return
+        if not stats.get("enabled"):
+            T.show_warning(self.app.root, "提示", "该表单未启用单位配额，暂无配额统计表。\n请先在「填报设置」或表单设计中启用单位配额。")
+            return
+        panel = T.COLORS["panel"]
+        summ = stats.get("summary") or {}
+        uq = stats.get("unit_quota") or {}
+        rows = stats.get("rows") or []
+        fields = stats.get("fields") or []
+        per = int(summ.get("per_unit") or uq.get("per_unit") or 1)
+        top = tk.Toplevel(self.app.root)
+        top.title("配额统计表 — %s" % stats.get("form_name"))
+        top.configure(bg=panel)
+        top.transient(self.app.root)
+        top.geometry("1060x700")
+        top.minsize(880, 540)
+        wrap = tk.Frame(top, bg=panel)
+        wrap.pack(padx=16, pady=12, fill="both", expand=True)
+        tk.Label(wrap, text="表单：%s（v%s）%s" % (stats.get("form_name"), stats.get("version"),
+                                                    "" if stats.get("published") else " · 已撤回"),
+                 bg=panel, fg=T.COLORS["ink"], font=T.f(11, True), anchor="w").pack(anchor="w")
+        _sum_txt = "已完成 %d 家 · 未完成 %d 家 · 配额名单 %d 家 · 每单位限填 %d 份 · 已入库 %d 条 · 尚缺 %d 份" % (
+            int(summ.get("completed_units") or 0), int(summ.get("unfinished_units") or 0),
+            int(summ.get("total_units") or 0), per, int(summ.get("completed_count") or 0),
+            int(summ.get("unfinished_count") or 0))
+        if int(summ.get("extra_units") or 0) > 0:
+            _sum_txt += " · 名单外已填 %d 家" % int(summ.get("extra_units") or 0)
+        tk.Label(wrap, text=_sum_txt, bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w",
+                 justify="left", wraplength=1000).pack(anchor="w", pady=(4, 2))
+        tk.Label(wrap, text="下表按配额单位名单原顺序列出全部单位（未完成也在其中）；明细列显示填报人 / 记录与关键信息；导出 Excel 后无记录的单位明细留空，便于按原小区排序复制粘贴。",
+                 bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=1000).pack(anchor="w", pady=(0, 6))
+        tf, tree = T.make_tree(wrap, ("seq", "name", "status", "done", "todo", "detail"),
+                              ("序号", "受检小区/单位名称", "完成状态", "已完成数", "未完成数", "明细"),
+                              widths=(54, 230, 110, 76, 76, 440), anchors=("center", "w", "w", "center", "center", "w"),
+                              height=18, selectmode="browse")
+        tf.pack(fill="both", expand=True, pady=(0, 6))
+        try:
+            tree.tag_configure("done", foreground="#1a7f37")
+            tree.tag_configure("todo", foreground="#b45309")
+        except Exception:
+            pass
+        for idx, r in enumerate(rows, start=1):
+            entries = r.get("entries") or []
+            if not entries:
+                detail = "-"
+            else:
+                parts = []
+                for e in entries[:4]:
+                    who = str(e.get("member_name") or "?").strip()
+                    rid = e.get("record_id")
+                    seg = who + (("#%s" % rid) if rid not in (None, "") else "")
+                    d = e.get("data") or {}
+                    extras = []
+                    for f in fields:
+                        lab = str(f.get("label") or "")
+                        if f.get("type") == "unit" or not any(k in lab for k in ("检查日期", "检查人", "检查次数", "填报人")):
+                            continue
+                        v = d.get(f.get("id"))
+                        if isinstance(v, dict):
+                            v = v.get("name")
+                        if v in (None, ""):
+                            continue
+                        extras.append("%s:%s" % (lab, str(v)[:18]))
+                        if len(extras) >= 2:
+                            break
+                    if extras:
+                        seg += "（" + " ".join(extras) + "）"
+                    parts.append(seg)
+                if len(entries) > 4:
+                    parts.append("等 %d 条" % len(entries))
+                detail = "；".join(parts)
+            tag = ("done",) if r.get("completed") else (("todo",) if int(r.get("used") or 0) == 0 else ("todo",))
+            tree.insert("", "end", values=(idx, r.get("name") or "", r.get("status") or "",
+                                           int(r.get("used") or 0), int(r.get("unfinished_count") or 0), detail), tags=tag)
+        if not rows:
+            tree.insert("", "end", values=("-", "（配额名单为空，请先在填报设置中维护单位名单）", "-", "-", "-", "-"))
+        btns = tk.Frame(wrap, bg=panel)
+        btns.pack(fill="x", pady=(4, 0))
+
+        def export_table():
+            safe = re.sub(r'[\\/:*?"<>|]', "_", str(stats.get("form_name") or "表单")).strip() or "表单"
+            default = "%s_配额统计表_%s.xlsx" % (safe, datetime.datetime.now().strftime("%Y%m%d"))
+            path = T.ask_save_path(self.app.root, "导出配额统计表", default, "xlsx")
+            if not path:
+                return
+            try:
+                quota_stats_io.export_xlsx(path, stats)
+            except Exception as e:
+                T.show_error(self.app.root, "导出失败", str(e))
+                return
+            T.toast(self.app.root, "已导出：%s" % os.path.basename(path), "success")
+
+        def copy_unfinished():
+            names = [r.get("name") for r in rows if r.get("in_list") and not r.get("completed")]
+            if not names:
+                T.toast(self.app.root, "所有配额单位均已完成", "info")
+                return
+            try:
+                self.app.root.clipboard_clear()
+                self.app.root.clipboard_append("\n".join(names))
+                self.app.root.update()
+            except Exception:
+                pass
+            T.toast(self.app.root, "已复制未完成单位 %d 家" % len(names), "success")
+
+        T.button(btns, "导出统计表（Excel）", export_table, kind="primary", small=True).pack(side="left")
+        T.button(btns, "复制未完成单位", copy_unfinished, small=True).pack(side="left", padx=(6, 0))
+        T.button(btns, "关闭", top.destroy, small=True).pack(side="right")
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - top.winfo_width()) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - top.winfo_height()) // 3
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        except Exception:
+            pass
+        try:
+            top.grab_set()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 表单填报设置（指定队员 / 配额 / 自动同步）
     def on_form_settings(self):
