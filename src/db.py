@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.16"
+APP_VERSION = "2.2.17"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -433,6 +433,41 @@ def init_db():
 # 字段定义规范化
 # ---------------------------------------------------------------------------
 
+_NO_HAZARD_WORDS = {"无", "暂无", "无隐患", "暂无隐患", "无问题", "无异常", "没有", "/", "—", "-", "0"}
+
+
+def count_items_from_text(text):
+    """把「具体隐患 / 整改具体隐患」等文本按条数计数：支持每条一行、1. 2. 3. 编号、或 1.xx 2.xx 同排编号。
+    空值或“无 / 暂无 / 无隐患 / —”等视为 0 条。"""
+    s = str(text or "").replace("\u3000", " ").strip()
+    if not s:
+        return 0
+
+    def _norm_no(x):
+        return re.sub(r"[\s。．.，,；;：:]+", "", str(x or ""))
+
+    if _norm_no(s) in _NO_HAZARD_WORDS:
+        return 0
+    parts = [p.strip() for p in re.split(r"[\r\n；;]+", s) if p.strip()]
+    parts = [p for p in parts if _norm_no(p) not in _NO_HAZARD_WORDS]
+    if not parts:
+        return 0
+    base = len(parts)
+    pos = 0
+    seq = 0
+    for n in range(1, 200):
+        m = re.search(r"(?:^|[\s\r\n；;])\s*%d\s*[.、．)）]" % n, s[pos:])
+        if not m:
+            break
+        seq += 1
+        pos += m.end()
+    markers = 0
+    for ln in re.split(r"\r?\n", s):
+        if re.match(r"^\s*\d{1,2}\s*[.、．)）]\s*\S", ln):
+            markers += 1
+    return max(base, seq, markers)
+
+
 def normalize_fields(raw):
     if raw is None:
         raw = []
@@ -531,6 +566,10 @@ def normalize_fields(raw):
             rec["default_from"] = "member"
         if f.get("title_field") and ftype not in ATTACHMENT_TYPES:
             rec["title_field"] = True
+        if ftype == "number":
+            _acf = str(f.get("auto_count_from") or "").strip()[:64]
+            if _acf:
+                rec["auto_count_from"] = _acf
         if ftype in ATTACHMENT_TYPES:
             for _k, _lo, _hi in (("min_count", 0, MAX_FIELD_ATTACHMENTS), ("max_count", 1, MAX_FIELD_ATTACHMENTS), ("max_mb", 1, 25)):
                 if f.get(_k) not in (None, ""):
@@ -540,6 +579,15 @@ def normalize_fields(raw):
                         continue
                     rec[_k] = max(_lo, min(_hi, _v))
         out.append(rec)
+    # 校验自动计数来源：必须是本模板内的文本 / 多行文本字段
+    _by_id = {x["id"]: x for x in out}
+    for x in out:
+        _acf = x.get("auto_count_from")
+        if not _acf:
+            continue
+        _src = _by_id.get(_acf)
+        if x.get("type") != "number" or _src is None or _src["id"] == x["id"] or _src.get("type") not in ("text", "textarea"):
+            x.pop("auto_count_from", None)
     return out
 
 
@@ -1158,7 +1206,9 @@ def clean_record_data(template, data):
     if not isinstance(data, dict):
         raise ValueError("数据格式不正确")
     out = {}
-    for f in template["fields"]:
+    _fields = template.get("fields") or []
+    _field_by_id = {x.get("id"): x for x in _fields if isinstance(x, dict) and x.get("id")}
+    for f in _fields:
         fid, label, ftype = f["id"], f["label"], f["type"]
         v = data.get(fid)
         if ftype == "unit":
@@ -1237,6 +1287,12 @@ def clean_record_data(template, data):
         else:
             s = str(v).strip()
         if ftype == "number":
+            _acf = str(f.get("auto_count_from") or "").strip()
+            if _acf:
+                _src_f = _field_by_id.get(_acf)
+                if _src_f is not None and _src_f.get("type") in ("text", "textarea") and _acf != fid:
+                    out[fid] = count_items_from_text(data.get(_acf, ""))
+                    continue
             if s == "":
                 if f.get("required"):
                     raise ValueError("「%s」为必填项" % label)

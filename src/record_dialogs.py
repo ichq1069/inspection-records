@@ -47,6 +47,7 @@ class RecordFormDialog:
         self.fields = template.get("fields") or []
         self.vars = {}
         self.widgets = {}
+        self._auto_pairs = []
         self.field_frames = {}
         self.err_labels = {}
         self.quota_hint_label = None
@@ -262,6 +263,7 @@ class RecordFormDialog:
         wrap.pack(side="top", fill="both", expand=True)
 
         self.scroll = wrap
+        self._setup_auto_counts()
         self._initial = self._collect()
         try:
             win.grab_set()
@@ -276,6 +278,44 @@ class RecordFormDialog:
                 self._drop_token = windnd.register_drop_target(win, self._on_files_dropped)
             except Exception:
                 self._drop_token = None
+
+    def _setup_auto_counts(self):
+        by_id = {x.get("id"): x for x in self.fields}
+        self._auto_pairs = []
+        for fd in self.fields:
+            if fd.get("type") != "number" or not fd.get("auto_count_from"):
+                continue
+            src = by_id.get(str(fd.get("auto_count_from")))
+            if not src or src.get("type") not in ("text", "textarea"):
+                continue
+            if fd.get("id") not in self.vars or src.get("id") not in self.vars:
+                continue
+            self._auto_pairs.append((fd, src))
+            if src.get("type") == "textarea":
+                txt = self.vars[src["id"]]
+                txt.bind("<KeyRelease>", lambda e: self._recalc_auto_counts(), add="+")
+                txt.bind("<FocusOut>", lambda e: self._recalc_auto_counts(), add="+")
+            else:
+                self.vars[src["id"]].trace_add("write", lambda *a: self._recalc_auto_counts())
+        self._recalc_auto_counts()
+
+    def _recalc_auto_counts(self):
+        pairs = getattr(self, "_auto_pairs", None)
+        if not pairs:
+            return
+        for fd, src in pairs:
+            try:
+                if src.get("type") == "textarea":
+                    txt = self.vars[src["id"]]
+                    raw = txt.get("1.0", "end-1c")
+                else:
+                    raw = self.vars[src["id"]].get()
+                s = str(db.count_items_from_text(raw))
+                nv = self.vars.get(fd["id"])
+                if nv is not None and nv.get() != s:
+                    nv.set(s)
+            except Exception:
+                pass
 
     def _focus_first(self):
         try:
@@ -352,6 +392,15 @@ class RecordFormDialog:
             var = tk.StringVar(value="" if val is None else str(val))
             e = T.entry(ff, textvariable=var)
             e.pack(fill="x", ipady=5, pady=(4, 0))
+            if fd.get("auto_count_from"):
+                try:
+                    e.configure(state="readonly", readonlybackground=T.COLORS["panel2"], takefocus=0)
+                except Exception:
+                    pass
+                _src_fd = next((x for x in self.fields if x.get("id") == fd.get("auto_count_from")), None)
+                _src_lab = (_src_fd or {}).get("label") or "具体内容"
+                tk.Label(ff, text="自动按「%s」的条数计算（每条一行、分号分隔，或按 1. 2. 3. 编号；空或“无”=0），不能手动填写" % _src_lab,
+                         bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=740).pack(fill="x", pady=(3, 0))
             self.vars[fid] = var
             self.widgets[fid] = e
         elif t == "textarea":
@@ -485,6 +534,7 @@ class RecordFormDialog:
             if isinstance(w, T.SearchableCombo):
                 w.refresh_options(self._unit_options(fd, value))
             self.vars[fid].set("" if value is None else str(value))
+        self._recalc_auto_counts()
 
     def _collect(self):
         data = {}
@@ -673,6 +723,7 @@ class RecordFormDialog:
         except Exception:
             pass
         self._refresh_quota_after_reset()
+        self._recalc_auto_counts()
         self._initial = self._collect()
         self._focus_first()
 

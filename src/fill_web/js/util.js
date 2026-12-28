@@ -3,7 +3,7 @@
   'use strict';
   var MF = window.MF = window.MF || {};
   var util = {};
-  var FALLBACK_APP_VERSION = '1.14.2';
+  var FALLBACK_APP_VERSION = '1.15.0';
   /* APK 壳会在页面加载完成后注入 window.XFAppVersion（真实安装包版本号）；动态读取避免页面里写死 1.0.0 */
   try {
     Object.defineProperty(util, 'APP_VERSION', {
@@ -190,6 +190,32 @@
         }
       }
     }
+  };
+
+  /* 隐患明细文本计数：每条一行、1. 2. 3. 编号，或 1.xx 2.xx 同排编号；空 / 无 / 暂无 / — 视为 0 条 */
+  util.countHazardItems = function (text) {
+    var s = String(text == null ? '' : text).replace(/\u3000/g, ' ').trim();
+    if (!s) return 0;
+    function normNo(x) { return String(x == null ? '' : x).replace(/[\s。．.，,；;：:]+/g, ''); }
+    var NO = { '无': 1, '暂无': 1, '无隐患': 1, '暂无隐患': 1, '无问题': 1, '无异常': 1, '没有': 1, '/': 1, '—': 1, '-': 1, '0': 1 };
+    if (NO[normNo(s)]) return 0;
+    var parts = s.split(/[\r\n；;]+/).map(function (x) { return x.trim(); }).filter(function (x) { return x && !NO[normNo(x)]; });
+    if (!parts.length) return 0;
+    var base = parts.length;
+    var pos = 0, seq = 0;
+    for (var n = 1; n <= 200; n++) {
+      var re = new RegExp('(?:^|[\\s\\r\\n；;])\\s*' + n + '\\s*[.、．)）]');
+      var m = re.exec(s.slice(pos));
+      if (!m) break;
+      seq++;
+      pos += m.index + m[0].length;
+    }
+    var markers = 0;
+    var lines = s.split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      if (/^\s*\d{1,2}\s*[.、．)）]\s*\S/.test(lines[i])) markers++;
+    }
+    return Math.max(base, seq, markers);
   };
 
   /* 云端访问令牌本机存储加密（e1: + XOR + Base64，避免 localStorage 中直接出现明文令牌） */

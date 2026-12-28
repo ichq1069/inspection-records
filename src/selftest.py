@@ -3407,6 +3407,53 @@ def run_selftest(outfile, app_cls=None):
             except Exception:
                 pass
 
+        # 12.5) 自动计数字段（隐患数按具体隐患文本条数自动计算）
+        _ac_fields = db.normalize_fields([
+            {"id": "f_ac_src", "label": "具体隐患", "type": "textarea"},
+            {"id": "f_ac_num", "label": "发现一般隐患（处）", "type": "number", "required": True, "auto_count_from": "f_ac_src", "default": "9"},
+            {"id": "f_ac_txt", "label": "整改具体隐患", "type": "text"},
+            {"id": "f_ac_num2", "label": "整改一般隐患（处）", "type": "number", "auto_count_from": "f_ac_txt"},
+            {"id": "f_ac_bad", "label": "错误自动计数", "type": "number", "auto_count_from": "f_ac_num"},
+            {"id": "f_ac_missing", "label": "缺失来源", "type": "number", "auto_count_from": "f_not_exist"},
+        ])
+        _ac_map = {x["id"]: x for x in _ac_fields}
+        assert _ac_map["f_ac_num"].get("auto_count_from") == "f_ac_src", "auto count normalize keep"
+        assert _ac_map["f_ac_num2"].get("auto_count_from") == "f_ac_txt", "auto count normalize text source"
+        assert "auto_count_from" not in _ac_map["f_ac_bad"] and "auto_count_from" not in _ac_map["f_ac_missing"], "auto count normalize strip invalid"
+        assert db.count_items_from_text("") == 0 and db.count_items_from_text("无") == 0 and db.count_items_from_text("暂无隐患。") == 0, "auto count empty/no"
+        assert db.count_items_from_text("1. 疏散通道堵塞\n2. 灭火器过期") == 2, "auto count lines"
+        assert db.count_items_from_text("1、甲\n2、乙\n3、丙") == 3, "auto count numbered"
+        assert db.count_items_from_text("1.甲 2.乙") == 2 and db.count_items_from_text("1.5米") == 1, "auto count inline/single"
+        assert db.count_items_from_text("甲；乙;丙") == 3, "auto count semicolon"
+        _ac_tpl = db.create_template("自检自动计数模板_%d" % int(time.time() * 1000), "自检", _ac_fields)
+        cleanup_template_ids.append(_ac_tpl["id"])
+        _ac_rec = db.create_record(_ac_tpl["id"], {"f_ac_src": "1. 疏散通道堵塞\n2. 灭火器过期", "f_ac_num": 99, "f_ac_txt": "已整改"})
+        created_ids.append(_ac_rec["id"])
+        assert _ac_rec["data"]["f_ac_num"] == 2 and _ac_rec["data"]["f_ac_num2"] == 1, "auto count save recompute: %s" % _ac_rec["data"]
+        _ac_rec0 = db.create_record(_ac_tpl["id"], {"f_ac_src": "无", "f_ac_num": 55, "f_ac_txt": ""})
+        created_ids.append(_ac_rec0["id"])
+        assert _ac_rec0["data"]["f_ac_num"] == 0 and _ac_rec0["data"]["f_ac_num2"] == 0, "auto count save zero: %s" % _ac_rec0["data"]
+        _ac_pub = _fs.publish_form(_ac_tpl["id"])
+        _ac_pkg = _fs.export_package(_ac_tpl["id"])
+        _ac_pf = {x["id"]: x for x in _ac_pkg["form"]["fields"]}
+        assert _ac_pf["f_ac_num"].get("auto_count_from") == "f_ac_src" and _ac_pf["f_ac_num2"].get("auto_count_from") == "f_ac_txt", "auto count publish snapshot"
+        _fs.withdraw_form(_ac_tpl["id"])
+        _ac_dlg = RecordFormDialog(app, _ac_tpl)
+        try:
+            assert str(_ac_dlg.widgets["f_ac_num"].cget("state")) == "readonly", "auto count num readonly"
+            _ac_dlg.set_value("f_ac_src", "1. 甲\n2. 乙\n3. 丙")
+            assert _ac_dlg.vars["f_ac_num"].get() == "3", "auto count gui recalc 3: %s" % _ac_dlg.vars["f_ac_num"].get()
+            _ac_dlg.set_value("f_ac_src", "无")
+            assert _ac_dlg.vars["f_ac_num"].get() == "0", "auto count gui recalc 0"
+            _ac_dlg.set_value("f_ac_txt", "1.甲 2.乙")
+            assert _ac_dlg.vars["f_ac_num2"].get() == "2", "auto count gui text"
+        finally:
+            try:
+                _ac_dlg._close()
+            except Exception:
+                pass
+        result["checks"].append("auto_count_fields")
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

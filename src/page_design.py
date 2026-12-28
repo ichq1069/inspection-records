@@ -940,10 +940,43 @@ class DesignPage:
         was_loading = self._loading
         self._loading = True
         try:
-            if t in ("text", "textarea", "number"):
+            if t in ("text", "textarea"):
                 tk.Label(wrap, text="默认值", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
                 d = f.get("default")
                 d = "" if (d is None or isinstance(d, list) or d == "@today") else str(d)
+                dv = tk.StringVar(value=d)
+                T.entry(wrap, textvariable=dv).pack(fill="x", ipady=4, pady=(4, 0))
+                self.form["default_var"] = dv
+                dv.trace_add("write", lambda *a: self._on_insp_attr("default", dv))
+            elif t == "number":
+                tk.Label(wrap, text="自动计数来源", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
+                _srcs = []
+                _seen_lab = set()
+                for _sf in ((self.draft or {}).get("fields") or []):
+                    if _sf.get("id") == f.get("id") or _sf.get("type") not in ("text", "textarea"):
+                        continue
+                    _slab = str(_sf.get("label") or "").strip() or "（未命名字段）"
+                    if _slab in _seen_lab:
+                        continue
+                    _seen_lab.add(_slab)
+                    _srcs.append((_slab, _sf.get("id")))
+                _smap = {lab: sid for lab, sid in _srcs}
+                _cur_src = str(f.get("auto_count_from") or "")
+                _cur_lab = next((lab for lab, sid in _srcs if sid == _cur_src), "不自动计数")
+                av = tk.StringVar(value=_cur_lab)
+                ab = T.combo(wrap, values=["不自动计数"] + [lab for lab, _sid in _srcs], textvariable=av)
+                ab.pack(fill="x", pady=(4, 0))
+                ab.bind("<<ComboboxSelected>>", self._on_insp_auto_from)
+                self.form["auto_from_var"] = av
+                self.form["auto_from_map"] = _smap
+                tk.Label(wrap, text="启用后该字段只读，按来源文本的条数自动计算（每条一行、分号分隔，或按 1. 2. 3. 编号；空或“无”=0），不能再手动填写，默认值失效。", bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w",
+                         justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
+                if _cur_src and _cur_lab != "不自动计数":
+                    d = ""
+                else:
+                    d = f.get("default")
+                    d = "" if (d is None or isinstance(d, list) or d == "@today") else str(d)
+                tk.Label(wrap, text="默认值", bg=panel, fg=T.COLORS["ink3"], font=T.f(8, True), anchor="w").pack(fill="x", pady=(12, 0))
                 dv = tk.StringVar(value=d)
                 T.entry(wrap, textvariable=dv).pack(fill="x", ipady=4, pady=(4, 0))
                 self.form["default_var"] = dv
@@ -1101,6 +1134,22 @@ class DesignPage:
             f[key] = max(lo, min(hi, v))
         self._mark_dirty()
 
+    def _on_insp_auto_from(self, e=None):
+        if self._loading:
+            return
+        f = self._current()
+        if f is None or f.get("type") != "number":
+            return
+        v = self.form.get("auto_from_var").get() if self.form.get("auto_from_var") is not None else ""
+        src = (self.form.get("auto_from_map") or {}).get(v)
+        if src:
+            f["auto_count_from"] = src
+            f["default"] = ""
+        else:
+            f.pop("auto_count_from", None)
+        self._mark_dirty()
+        self._render_default_control(f)
+
     def _on_insp_default_today(self, var):
         if self._loading:
             return
@@ -1256,6 +1305,8 @@ class DesignPage:
             f["unit_modes"] = db.unit_modes(f)
         if nt != "date":
             f["remind"] = False
+        if nt != "number":
+            f.pop("auto_count_from", None)
 
     # ------------------------------------------------------------------ JSON 转 Excel 模板
     def on_json_template(self):
@@ -1391,6 +1442,7 @@ class DesignPage:
             return False
         clean = []
         labels = set()
+        _auto_src_ids = set(str(x.get("id")) for x in (self.draft.get("fields") or []) if x.get("type") in ("text", "textarea"))
         for i, f in enumerate(self.draft["fields"]):
             label = str(f.get("label") or "").strip()
             if not label:
@@ -1457,6 +1509,10 @@ class DesignPage:
                     except Exception:
                         ok = False
                 nf["default"] = nd if ok else ""
+                _acf = str(f.get("auto_count_from") or "").strip()
+                if _acf and _acf in _auto_src_ids:
+                    nf["auto_count_from"] = _acf
+                    nf["default"] = ""
             else:
                 d = f.get("default")
                 nf["default"] = "" if (isinstance(d, list) or d is None or d == "@today") else str(d)

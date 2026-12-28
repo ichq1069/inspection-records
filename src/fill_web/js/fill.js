@@ -175,6 +175,23 @@
     return data;
   }
 
+  /* 自动计数：把带 auto_count_from 的数字字段按对应文本字段的条数实时重算（只读） */
+  function recalcAutoCounts(session) {
+    var fields = (session && session.form && session.form.fields) || [];
+    for (var i = 0; i < fields.length; i++) {
+      var f = fields[i];
+      if (!f || ftype(f) !== 'number' || !f.auto_count_from) continue;
+      var srcId = String(f.auto_count_from);
+      if (!(srcId in session.data)) continue;
+      var cnt = util.countHazardItems(session.data[srcId]);
+      session.data[f.id] = String(cnt);
+      var dom = session.doms && session.doms[f.id];
+      if (dom && dom.focusEl && 'value' in dom.focusEl) {
+        try { dom.focusEl.value = String(cnt); } catch (e0) { /* 忽略 */ }
+      }
+    }
+  }
+
   function normalizeLoadedValue(field, v) {
     var t = ftype(field);
     if (t === 'number') {
@@ -806,6 +823,7 @@
 
   function setValue(session, field, value) {
     session.data[field.id] = value;
+    recalcAutoCounts(session);
     session.dirty = true;
     session.changeSeq++;
     if (session.errors && session.errors[field.id]) {
@@ -1320,9 +1338,25 @@
       num.setAttribute('inputmode', 'decimal');
       num.autocomplete = 'off';
       num.placeholder = placeholder || '请输入数字';
+      var numAutoSrc = String(field.auto_count_from || '');
+      if (numAutoSrc) {
+        num.readOnly = true;
+        num.className = 'inp inp-readonly';
+        num.title = '自动根据对应的具体隐患条数计算，不能手动修改';
+      }
       num.value = session.data[field.id] == null ? '' : String(session.data[field.id]);
-      num.addEventListener('input', function () { setValue(session, field, num.value); });
+      if (!numAutoSrc) {
+        num.addEventListener('input', function () { setValue(session, field, num.value); });
+      }
       ctl.appendChild(num);
+      if (numAutoSrc) {
+        var autoSrcLabel = '具体隐患';
+        var allF = (session.form && session.form.fields) || [];
+        for (var ai0 = 0; ai0 < allF.length; ai0++) {
+          if (allF[ai0] && allF[ai0].id === numAutoSrc) { autoSrcLabel = String(allF[ai0].label || autoSrcLabel); break; }
+        }
+        ctl.appendChild(h('div', 'field-tip', '自动根据「' + autoSrcLabel + '」的条数计算（每条一行或按 1. 2. 3. 编号；空或“无”=0），不能手动修改'));
+      }
       dom.focusEl = num;
     } else if (t === 'date') {
       var dt = h('input', 'inp');
@@ -2067,6 +2101,7 @@
     }
     page.appendChild(fieldsWrap);
     container.appendChild(page);
+    recalcAutoCounts(session);
 
     var bar = h('div', 'fill-bar');
     var inner = h('div', 'fill-bar-inner');
