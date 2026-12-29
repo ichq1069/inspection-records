@@ -11,6 +11,7 @@ from tkinter import messagebox as tk_messagebox
 import db
 import fill_store
 import quota_conflict_ui
+import quota_import_ui
 import quota_stats_io
 import tkutil as T
 from lan_server import get_lan_urls
@@ -1300,6 +1301,7 @@ class FillPage:
                 _unit_by_name[_nm] = _u
         _unit_names_db = sorted(_unit_by_name.keys())
         u_iid_name = {}
+        _uq_order = list(_uq_units)
         for _idx, _nm in enumerate(_unit_names_db):
             _iid = "u%d" % _idx
             u_iid_name[_iid] = _nm
@@ -1344,6 +1346,43 @@ class FillPage:
             uttree = None
             tk.Label(wrap, text="单位库还没有标签，可先到「单位库」编辑单位为它添加标签（如：宾馆、餐饮）。",
                      bg=panel, fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=460).pack(anchor="w", pady=(3, 0))
+
+        def _rebuild_uq_tree(selected_names):
+            try:
+                _fresh = db.list_units()
+            except Exception:
+                _fresh = []
+            _byname = {}
+            for _u in _fresh:
+                _nm = str(_u.get("name") or "").strip()
+                if _nm and _nm not in _byname:
+                    _byname[_nm] = _u
+            try:
+                utree.delete(*utree.get_children())
+            except Exception:
+                pass
+            u_iid_name.clear()
+            for _idx2, _nm in enumerate(sorted(_byname.keys())):
+                _iid = "u%d" % _idx2
+                u_iid_name[_iid] = _nm
+                _u = _byname.get(_nm) or {}
+                _extra = " / ".join([x for x in [str(_u.get("address") or "").strip(), str(_u.get("contact") or "").strip()] if x])
+                utree.insert("", "end", iid=_iid, values=(_nm, T.truncate(_extra, 32) if _extra else "-"))
+            _pre = [_iid for _iid, _nm in u_iid_name.items() if _nm in set(selected_names or [])]
+            if _pre:
+                try:
+                    utree.selection_set(_pre)
+                except Exception:
+                    pass
+
+        def _apply_uq_import(final_names):
+            _uq_order[:] = list(final_names)
+            _rebuild_uq_tree(final_names)
+
+        def _import_uq_names():
+            _sel_now = set(u_iid_name[x] for x in utree.selection() if x in u_iid_name)
+            _cur = [x for x in _uq_order if x in _sel_now] + [_nm for _iid, _nm in u_iid_name.items() if _nm in _sel_now and _nm not in _uq_order]
+            quota_import_ui.open_quota_import_dialog(self.app, top, _cur, _apply_uq_import)
 
         avar = tk.BooleanVar(value=bool(int(row.get("auto_sync", 1))))
         tk.Checkbutton(wrap, text="自动同步：打开队员端时自动上传该表单的记录（关闭后需队员手动点同步或主程序拉取）", variable=avar,
@@ -1390,7 +1429,8 @@ class FillPage:
             if u_on and not u_field_sel:
                 T.show_warning(top, "提示", "请选择用于单位配额的「受检单位」字段。")
                 return
-            u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            _sel_set = set(u_iid_name[x] for x in utree.selection() if x in u_iid_name)
+            u_sel = [x for x in _uq_order if x in _sel_set] + [_nm for _iid, _nm in u_iid_name.items() if _nm in _sel_set and _nm not in _uq_order]
             u_tags = [x for x in ([_tag_iid_name[y] for y in uttree.selection() if y in _tag_iid_name] if uttree is not None else []) if x]
             try:
                 res = fill_store.update_form_settings(
@@ -1408,6 +1448,7 @@ class FillPage:
             self.reload_forms()
             self._update_actions()
 
+        T.button(btns, "导入配额名单…", _import_uq_names, small=True).pack(side="left")
         T.button(btns, "取消", top.destroy, small=True).pack(side="right")
         T.button(btns, "保存设置", save, kind="primary", small=True).pack(side="right", padx=(0, 6))
         top.bind("<Escape>", lambda e: top.destroy())

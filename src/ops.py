@@ -39,6 +39,33 @@ def save_bytes_dialog(app, initialfile, ext, data, title="保存文件"):
 def export_template_records(app, template_id, fmt="xlsx", scope="all", ids=None, q="", filters=None,
                             sort="created_at", order="desc", use_dialog=True, path=None):
     tpl = db.get_template(template_id)
+    # 启用单位配额的表单：常规 Excel 导出也按配额名单原顺序输出全部单位（未填留空）
+    if fmt == "xlsx" and scope in ("all", "filtered") and not str(q or "").strip() and not (filters or {}):
+        try:
+            _uq = tpl.get("unit_quota") or {}
+        except Exception:
+            _uq = {}
+        if isinstance(_uq, dict) and _uq.get("enabled"):
+            try:
+                import fill_store
+                import quota_stats_io
+                _stats = fill_store.quota_stats(template_id)
+            except Exception:
+                _stats = None
+            if _stats and _stats.get("enabled"):
+                _data = quota_stats_io.export_xlsx_bytes(_stats)
+                _base = safe_name(tpl["name"])
+                if use_dialog:
+                    path = save_bytes_dialog(app, "%s_配额统计表_%s.xlsx" % (_base, _ts()), "xlsx", _data, "导出配额统计表")
+                else:
+                    write_bytes(path, _data)
+                if path:
+                    _sm = _stats.get("summary") or {}
+                    T.toast(app.root, "已按配额顺序导出 %d 家单位（已完成 %d 家）：%s" % (
+                        int(_sm.get("total_units") or 0), int(_sm.get("completed_units") or 0),
+                        os.path.basename(path)), "success")
+                    return path
+                return None
     records = db.records_for_export(tpl, scope=scope, ids=ids, q=q, filters=filters, sort=sort, order=order)
     base = safe_name(tpl["name"])
     if fmt == "xlsx":

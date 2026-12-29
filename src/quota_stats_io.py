@@ -6,6 +6,7 @@
 未填写的单位仍保留一行：B 列显示配额单位名称，记录ID 与其余字段留空。
 """
 import datetime
+import io
 import os
 
 from openpyxl import Workbook
@@ -218,6 +219,13 @@ def build_workbook(stats):
     if len(dheaders) > 0:
         ws3.auto_filter.ref = "A1:%s%d" % (get_column_letter(len(dheaders)), max(ws3.max_row, 1))
     return wb
+
+
+def export_xlsx_bytes(stats):
+    wb = build_workbook(stats)
+    bio = io.BytesIO()
+    wb.save(bio)
+    return bio.getvalue()
 
 
 def export_xlsx(path, stats):

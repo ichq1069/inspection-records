@@ -8,6 +8,7 @@ import tkinter as tk
 import db
 import json_template
 import ops
+import quota_import_ui
 import quick_access
 import sheet_import_ui
 import tkutil as T
@@ -456,7 +457,8 @@ class DesignPage:
             u = _unit_by_name.get(nm) or {}
             extra = " / ".join([x for x in [str(u.get("address") or "").strip(), str(u.get("contact") or "").strip()] if x])
             utree.insert("", "end", iid=iid, values=(nm, T.truncate(extra, 32) if extra else "-"))
-        old_units = set(uq.get("units") or [])
+        quota_order = list(uq.get("units") or [])
+        old_units = set(quota_order)
         pre = [iid for iid, nm in u_iid_name.items() if nm in old_units]
         if pre:
             try:
@@ -497,6 +499,43 @@ class DesignPage:
         btns = tk.Frame(wrap, bg=panel)
         btns.pack(fill="x", pady=(12, 0))
 
+        def _rebuild_unit_tree(selected_names):
+            try:
+                fresh = db.list_units()
+            except Exception:
+                fresh = []
+            byname = {}
+            for u in fresh:
+                nm = str(u.get("name") or "").strip()
+                if nm and nm not in byname:
+                    byname[nm] = u
+            try:
+                utree.delete(*utree.get_children())
+            except Exception:
+                pass
+            u_iid_name.clear()
+            for idx2, nm in enumerate(sorted(byname.keys())):
+                iid = "u%d" % idx2
+                u_iid_name[iid] = nm
+                u = byname.get(nm) or {}
+                extra = " / ".join([x for x in [str(u.get("address") or "").strip(), str(u.get("contact") or "").strip()] if x])
+                utree.insert("", "end", iid=iid, values=(nm, T.truncate(extra, 32) if extra else "-"))
+            pre2 = [iid for iid, nm in u_iid_name.items() if nm in set(selected_names or [])]
+            if pre2:
+                try:
+                    utree.selection_set(pre2)
+                except Exception:
+                    pass
+
+        def apply_import(final_names):
+            quota_order[:] = list(final_names)
+            _rebuild_unit_tree(final_names)
+
+        def import_quota():
+            sel_now = set(u_iid_name[x] for x in utree.selection() if x in u_iid_name)
+            cur = [x for x in quota_order if x in sel_now] + [nm for iid, nm in u_iid_name.items() if nm in sel_now and nm not in quota_order]
+            quota_import_ui.open_quota_import_dialog(self.app, top, cur, apply_import)
+
         def save_q(*a):
             try:
                 uper = int(str(upervar.get() or "1").strip() or "1")
@@ -514,7 +553,8 @@ class DesignPage:
             if u_on and not u_field_sel:
                 T.show_warning(top, "提示", "请选择用于单位配额的受检单位字段。")
                 return
-            u_sel = [u_iid_name[x] for x in utree.selection() if x in u_iid_name]
+            _sel_set = set(u_iid_name[x] for x in utree.selection() if x in u_iid_name)
+            u_sel = [x for x in quota_order if x in _sel_set] + [nm for iid, nm in u_iid_name.items() if nm in _sel_set and nm not in quota_order]
             u_tags = [x for x in ([_tag_iid_name[y] for y in ttree.selection() if y in _tag_iid_name] if ttree is not None else []) if x]
             try:
                 uq_new = db.normalize_unit_quota({
@@ -529,6 +569,7 @@ class DesignPage:
             self._mark_dirty()
             top.destroy()
 
+        T.button(btns, "导入配额名单…", import_quota, small=True).pack(side="left")
         T.button(btns, "取消", top.destroy, small=True).pack(side="right")
         T.button(btns, "确定", save_q, kind="primary", small=True).pack(side="right", padx=(0, 6))
         top.bind("<Escape>", lambda e: top.destroy())

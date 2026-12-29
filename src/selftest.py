@@ -3505,6 +3505,18 @@ def run_selftest(outfile, app_cls=None):
             assert _qs_wb["记录明细"].max_row == 3, "quota stats detail sheet rows: %d" % _qs_wb["记录明细"].max_row
         finally:
             _qs_wb.close()
+        _qs_xp2 = os.path.join(_tempfile.gettempdir(), "selftest_quota_ops_%d.xlsx" % _qss)
+        cleanup_files.append(_qs_xp2)
+        import ops as _ops_mod
+        _ops_mod.export_template_records(app, _qs_tpl["id"], fmt="xlsx", scope="all", use_dialog=False, path=_qs_xp2)
+        _qs_wb2 = load_workbook(_qs_xp2)
+        try:
+            assert "配额统计表" in _qs_wb2.sheetnames, "quota ops export sheet: %s" % _qs_wb2.sheetnames
+            _qs_ws2 = _qs_wb2["配额统计表"]
+            assert _qs_ws2.max_row == 4 and [c.value for c in next(_qs_ws2.iter_rows(min_row=1, max_row=1))][:2] == ["记录ID", "受检小区"], "quota ops export layout"
+            assert _qs_ws2.cell(row=2, column=2).value == _qs_n1 and _qs_ws2.cell(row=3, column=1).value == _qs_r1["id"], "quota ops export rows"
+        finally:
+            _qs_wb2.close()
         _fs.withdraw_form(_qs_tpl["id"])
         import page_fill as _pf_mod
         import page_records as _pr_mod
@@ -3563,6 +3575,51 @@ def run_selftest(outfile, app_cls=None):
         assert _h_lan_new.get("f_hh") == "隐藏默认", "hidden lan default: %s" % _h_lan_new
         _fs.withdraw_form(_h_tpl["id"])
         result["checks"].append("hidden_fields")
+
+        # 12.8) 配额名单导入：表格/文本解析、与本地单位匹配预览、匹配沿用 / 未匹配新增、顺序保持
+        _iss = int(time.time() * 1000)
+        _iu = db.create_unit("自检配额已有单位_%d" % _iss, "原联系人", "13900000000", "原地址")
+        _iname_match = _iu["name"]
+        unit_ids_cleanup.append(_iu["id"])
+        _iname_new = "自检配额新增单位_%d" % _iss
+        import quota_import_ui as _qiu
+        from openpyxl import Workbook as _WB
+        _qpath = os.path.join(_tempfile.gettempdir(), "selftest_quota_names_%d.xlsx" % _iss)
+        cleanup_files.append(_qpath)
+        _qwb = _WB()
+        _qws = _qwb.active
+        _qws.title = "配额名单"
+        _qws.append(["序号", "受检小区", "地址", "联系人", "联系电话"])
+        _qws.append([1, _iname_match, "不应覆盖地址", "不应覆盖联系人", "13000000000"])
+        _qws.append([2, _iname_new, "新地址1号", "新联系人", "13800000000"])
+        _qwb.save(_qpath)
+        _qwb.close()
+        _qsheets = _qiu.load_quota_file(_qpath)
+        assert len(_qsheets) == 1 and _qsheets[0][0] == "配额名单", "quota import sheet"
+        _qinfo = _qiu.detect_sheet_info(_qsheets[0][1])
+        assert _qinfo["header_row"] == 0 and _qinfo["name_col"] == 1, "quota import detect header"
+        _qitems = _qiu.extract_quota_items(_qinfo)
+        assert [x["name"] for x in _qitems] == [_iname_match, _iname_new], "quota import items: %s" % _qitems
+        _qcls = _qiu.classify_items(_qitems)
+        assert _qcls["total"] == 2 and _qcls["matched"] == 1 and _qcls["new"] == 1 and _qcls["rows"][0]["matched"] and not _qcls["rows"][1]["matched"], "quota import classify: %s" % _qcls
+        _qadded, _qerrs = _qiu.add_unmatched_units(_qcls)
+        assert _qadded == 1 and not _qerrs, "quota import add unmatched: %s %s" % (_qadded, _qerrs)
+        _qnewunit = next((u for u in db.list_units() if u.get("name") == _iname_new), None)
+        assert _qnewunit and _qnewunit.get("address") == "新地址1号" and _qnewunit.get("contact") == "新联系人", "quota import new unit fields"
+        if _qnewunit:
+            unit_ids_cleanup.append(_qnewunit["id"])
+        _qm_unit = next((u for u in db.list_units() if u.get("name") == _iname_match), None)
+        assert _qm_unit and _qm_unit.get("contact") == "原联系人" and _qm_unit.get("address") == "原地址", "quota import matched unit untouched"
+        assert _qiu.compose_final_order(["旧甲", "旧乙"], [_iname_match, _iname_new], replace=True) == [_iname_match, _iname_new], "quota import replace order"
+        assert _qiu.compose_final_order(["旧甲", "旧乙"], [_iname_new, "旧甲"], replace=False) == ["旧甲", "旧乙", _iname_new], "quota import append order"
+        _qtxt = os.path.join(_tempfile.gettempdir(), "selftest_quota_names_%d.txt" % _iss)
+        cleanup_files.append(_qtxt)
+        with open(_qtxt, "w", encoding="utf-8") as _qfh:
+            _qfh.write("甲小区_%d\n乙小区_%d\n甲小区_%d\n" % (_iss, _iss, _iss))
+        _qtxt_info = _qiu.detect_sheet_info(_qiu.load_quota_file(_qtxt)[0][1])
+        _qtxt_items = _qiu.extract_quota_items(_qtxt_info)
+        assert [x["name"] for x in _qtxt_items] == ["甲小区_%d" % _iss, "乙小区_%d" % _iss], "quota import txt dedupe: %s" % _qtxt_items
+        result["checks"].append("quota_import_names")
 
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
