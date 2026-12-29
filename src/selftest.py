@@ -3507,7 +3507,10 @@ def run_selftest(outfile, app_cls=None):
             _qs_wb.close()
         _fs.withdraw_form(_qs_tpl["id"])
         import page_fill as _pf_mod
+        import page_records as _pr_mod
+        import quota_stats_ui as _qs_ui
         assert hasattr(_pf_mod.FillPage, "on_quota_stats") and hasattr(_pf_mod.FillPage, "on_quota_progress"), "fill page quota stats method"
+        assert callable(_qs_ui.open_quota_stats_dialog) and hasattr(_pr_mod.RecordsPage, "on_quota_stats"), "records page quota stats entry"
         result["checks"].append("quota_stats_table")
 
         # 12.7) 隐藏字段：设计保存 / 规范化 / 发布透传 / 主程序录入表单不显示且必填豁免 / 历史值保留

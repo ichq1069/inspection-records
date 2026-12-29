@@ -6,6 +6,7 @@ import tkinter as tk
 import db
 import json_import
 import ops
+import quota_stats_ui
 import tkutil as T
 from record_dialogs import RecordFormDialog, show_record_detail
 
@@ -232,6 +233,8 @@ class RecordsPage:
         T.button(top, "导入", self.on_import).pack(side="right", padx=(0, 8))
         self.btn_json_import = T.button(top, "JSON 导入", self.on_json_import)
         self.btn_json_import.pack(side="right", padx=(0, 8))
+        self.btn_quota_stats = T.button(top, "配额统计表", self.on_quota_stats)
+        self.btn_quota_stats.pack(side="right", padx=(0, 8))
 
         # 搜索栏
         bar = tk.Frame(self.card, bg=panel)
@@ -795,6 +798,12 @@ class RecordsPage:
     def export_all_templates(self):
         return ops.export_all_templates(self.app)
 
+    def on_quota_stats(self):
+        if self.tpl is None:
+            return None
+        self.quota_stats_window = quota_stats_ui.open_quota_stats_dialog(self.app, self.tpl["id"])
+        return self.quota_stats_window
+
     def on_import(self):
         return self.app.show_page("io", template_id=self.tpl["id"], focus_import=True)
 
@@ -813,6 +822,8 @@ class RecordsPage:
         menu.add_separator()
         menu.add_command(label="导出该表单全部记录（Excel）", command=self.export_all)
         menu.add_command(label="导出全部表单（Excel 多工作表）", command=self.export_all_templates)
+        menu.add_separator()
+        menu.add_command(label="配额统计表（按原顺序导出 Excel）", command=self.on_quota_stats)
         try:
             x = self.tpl_combo.winfo_rootx() if False else self.card.winfo_rootx() + self.card.winfo_width() - 140
             y = self.card.winfo_rooty() + 46
