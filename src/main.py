@@ -7,6 +7,13 @@ import time
 import traceback
 import tkinter as tk
 
+# Linux / UOS 包内置 vendor 纯 Python 依赖（openpyxl / et_xmlfile）
+if sys.platform.startswith("linux"):
+    _base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _vendor_dir = os.path.join(_base_dir, "vendor")
+    if os.path.isdir(_vendor_dir) and _vendor_dir not in sys.path:
+        sys.path.insert(0, _vendor_dir)
+
 import db
 import tkutil as T
 import page_home
@@ -118,7 +125,13 @@ class App:
         try:
             ico = resource_path("app.ico")
             if os.path.exists(ico):
-                root.iconbitmap(default=ico)
+                try:
+                    root.iconbitmap(default=ico)
+                except Exception:
+                    png = resource_path("app.png")
+                    if os.path.exists(png):
+                        self._icon_img = tk.PhotoImage(file=png)
+                        root.iconphoto(True, self._icon_img)
         except Exception:
             pass
         sb_bg = T.COLORS["sidebar"]
@@ -306,10 +319,9 @@ class App:
         return True
 
     def open_data_dir(self):
-        try:
-            os.startfile(db.DATA_DIR)
-        except Exception:
-            T.ask_ok(self.root, "数据目录", "无法自动打开文件夹，请在资源管理器中手动打开：\n%s" % db.DATA_DIR)
+        if T.open_external_path(db.DATA_DIR):
+            return
+        T.ask_ok(self.root, "数据目录", "无法自动打开文件夹，请在文件管理器中手动打开：\n%s" % db.DATA_DIR)
 
     # ------------------------------------------------------------------ 托盘 / 快捷键 / 提醒
     def _init_tray(self):
@@ -845,14 +857,39 @@ def _single_instance():
     """同一时间只允许运行一个实例；返回 False 表示已有实例在运行。"""
     if os.environ.get("INSPECTION_ALLOW_MULTI") == "1":
         return True
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            handle = kernel32.CreateMutexW(None, False, "Local\\InspectionRecords_SingleInstance_Tk_v1")
+            if kernel32.GetLastError() == 183:
+                return False
+            _MUTEX_HANDLE[0] = handle
+            return True
+        except Exception:
+            return True
+    # Linux / UOS：用数据目录文件锁实现单实例
     try:
-        import ctypes
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateMutexW.restype = ctypes.c_void_p
-        handle = kernel32.CreateMutexW(None, False, "Local\\InspectionRecords_SingleInstance_Tk_v1")
-        if kernel32.GetLastError() == 183:
+        import fcntl
+        lock_path = os.path.join(db.DATA_DIR, ".inspection.lock")
+        fh = open(lock_path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except Exception:
+            try:
+                fh.close()
+            except Exception:
+                pass
             return False
-        _MUTEX_HANDLE[0] = handle
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
+        except Exception:
+            pass
+        _MUTEX_HANDLE[0] = fh
         return True
     except Exception:
         return True
@@ -902,11 +939,15 @@ def main():
                 sent = False
         if sent:
             sys.exit(0)
+        _msg = "「检查记录管理」已经在运行中。\n如果它已最小化到系统托盘，请点击托盘图标，或按 Ctrl+Alt+1 呼出主界面、Ctrl+Alt+2 快速录入。"
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, "「检查记录管理」已经在运行中。\n如果它已最小化到系统托盘，请点击托盘图标，或按 Ctrl+Alt+1 呼出主界面、Ctrl+Alt+2 快速录入。", "检查记录管理", 0x40)
+            ctypes.windll.user32.MessageBoxW(None, _msg, "检查记录管理", 0x40)
         except Exception:
-            pass
+            try:
+                print(_msg, file=sys.stderr)
+            except Exception:
+                pass
         sys.exit(0)
     db.init_db()
     _ensure_streams()

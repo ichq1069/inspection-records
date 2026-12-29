@@ -3621,6 +3621,13 @@ def run_selftest(outfile, app_cls=None):
         assert [x["name"] for x in _qtxt_items] == ["甲小区_%d" % _iss, "乙小区_%d" % _iss], "quota import txt dedupe: %s" % _qtxt_items
         result["checks"].append("quota_import_names")
 
+        # 12.9) 跨平台（Windows / UOS Linux）基础适配
+        import windnd as _windnd_mod
+        assert callable(T.open_external_path) and T.open_external_path("") is False, "cross-platform open path"
+        assert _windnd_mod.clipboard_has_text() in (True, False), "windnd portability"
+        assert os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(db.__file__)), "app.ico")), "app icon exists"
+        result["checks"].append("cross_platform")
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

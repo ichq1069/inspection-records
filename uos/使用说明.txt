@@ -1,0 +1,55 @@
+检查记录管理 · UOS / 龙芯兼容版（v__VERSION__）
+================================================
+
+一、适用环境
+-----------
+· 银河麒麟桌面操作系统 V10 SP1 / 统信 UOS / 深度 / Debian 系 Linux 64 位（LoongArch64 龙芯  3A5000 / x86_64 均可）。
+· 运行底座：系统 Python 3.7+（目标机为 3.8.2）+ 系统 Tkinter（python3-tk）+ 系统 Pillow（python3-pil）+ 内置 vendor 纯 Python 依赖（openpyxl 3.1.2、et_xmlfile 1.1.0）+ 内置 segno 二维码库。
+· 不需要 PyInstaller，不需要联网安装 pip 包，不需要 WebKit2GTK / PyGObject（主程序是原生 Tkinter 桌面界面）。
+· 目标机已装 python3-gi、libwebkit2gtk-4.0-37 等系统包不影响本程序；本程序不依赖它们。
+
+二、首次使用（三步）
+-------------------
+1. 把压缩包解压到本机有写权限的目录（例如 ～/文档/检查记录管理-UOS兼容版），不要直接在压缩包内运行。
+2. 建议先运行环境诊断（输出会保存到 ~/.local/share/InspectionRecords/diagnose_uos.txt）：
+       bash diagnose_uos.sh
+3. 检查 / 安装依赖并启动：
+       bash install_uos.sh                # 只检查环境
+       bash install_uos.sh --apt          # 尝试用 sudo apt 安装缺失的 python3-tk / python3-pil 等
+       bash install_uos.sh --install-desktop   # 可选：创建应用菜单与桌面快捷方式
+       bash start_uos.sh                  # 启动检查记录管理
+
+如果提示缺少 Tkinter（python3-tk）或 Pillow（python3-pil），在终端执行：
+       sudo apt update && sudo apt install -y python3-tk python3-pil fonts-noto-cjk
+（可选）sudo apt install -y python3-pil.imagetk   # 图片缩略图 / 预览更完整；未安装也可正常使用文字、导入导出与局域网填报
+
+三、功能说明
+-----------
+· 主程序完整保留：记录管理、表单设计（字段隐藏、自动计数来源、单位配额设置）、单位库、导入导出（Excel / CSV / JSON / 数据包 / 备份）、待确认入库、回收站、归档、数据统计、改动日志、设置 / 启动密码 / 自动锁定。
+· 单位配额表单：记录管理页「配额统计表」按钮与导出菜单；常规 Excel 导出自动按配额名单原顺序输出全部单位（A 记录ID、B 受检小区、C 起检查字段；未填写单位明细留空）。
+· 单位配额设置 / 填报设置：支持「导入配额名单…」（Excel / CSV / TXT / JSON，预览工作表与名称列，与本地单位库匹配：匹配沿用、未匹配新增，保持导入顺序）。
+· 队员填报：主程序「队员填报」页可发布表单给手机 App（APK）或局域网网页；本机 Linux 同样可开启局域网 / 队员填报同步服务（手机需与电脑同一局域网）。
+· 不包含 / 与 Windows 版差异：
+    - 无 Windows 系统托盘与全局快捷键（Ctrl+Alt+1/2）；关闭窗口即退出，请先保存。
+    - 不支持 Windows 资源管理器文件拖拽到附件区域（可用「选择文件」「粘贴」按钮录入；Linux 剪贴板图片支持情况取决于桌面环境与 xclip/xsel）。
+    - 快捷方式不创建 Windows .lnk；请用 install_uos.sh --install-desktop 创建应用菜单 / 桌面快捷方式。
+    - 自动备份 / 数据目录均在本地，不联网。
+
+四、数据位置
+-----------
+· 首次启动后数据默认保存在本程序目录下的 data/（包含 inspection.db、附件目录、备份等）；整个文件夹可拷贝迁移。
+· 若程序目录不可写，自动回退到 ~/.local/share/InspectionRecords/data/。
+· Windows 电脑上的 data 文件夹可直接复制到本程序目录下继续使用（SQLite 数据库结构一致）。
+
+五、银河麒麟 KySec 说明
+----------------------
+· 本包所有脚本均避免使用 python3 - <<'PY' 的 stdin 方式（该方式在部分麒麟系统会被 KySec 提示 Permission denied by kysec）；启动脚本使用普通 .py 文件和 python3 -c 做检查。
+· 如启动仍被安全中心拦截，请按单位安全规定由管理员在「安全中心 → 应用控制 / 应用程序执行控制」中允许本目录的 python3 或 bash，不要把全局安全策略关闭。
+· 不要用 sudo 运行本程序（避免 data 目录变成 root 所有，导致普通用户无法写入）。
+
+六、常见问题
+-----------
+· 界面中文不显示 / 方块字：安装 fonts-noto-cjk（目标机已自带 Noto Sans CJK SC，可直接使用）。
+· 无法打开数据目录：需系统提供 xdg-open（xdg-utils）；也可手动到程序目录 data/ 查看。
+· 局域网手机打不开：确认电脑与手机同一局域网，系统防火墙放行主程序端口（默认 8765 / 队员填报同步端口见主程序「队员填报」页），并保持主程序运行。
+· 更多诊断信息：bash diagnose_uos.sh，把输出的 diagnose_uos.txt 反馈给开发者。

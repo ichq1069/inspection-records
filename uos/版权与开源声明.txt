@@ -1,0 +1,9 @@
+检查记录管理 · UOS / 龙芯兼容版 —— 第三方组件与开源声明
+
+1. Python 3（PSF License）：系统自带解释器。
+2. Tkinter / Tcl / Tk（PSF / BSD 风格许可）：系统 python3-tk 提供桌面图形界面。
+3. Pillow / PIL（MIT-CMU License）：系统 python3-pil 提供图片压缩、缩略图；本程序不重新分发 Pillow 二进制。
+4. openpyxl 3.1.2（MIT License）：纯 Python 内置在 vendor/openpyxl，用于 Excel 导入导出；许可证见 licenses/openpyxl-MIT.txt。
+5. et_xmlfile 1.1.0（MIT License）：纯 Python 内置在 vendor/et_xmlfile，openpyxl 依赖；许可证见 licenses/et_xmlfile-MIT.txt。
+6. segno（BSD License）：纯 Python 内置在 src/segno，用于队员填报二维码生成；许可证见 src/segno/LICENSE。
+7. 本程序不包含 PyInstaller 可执行文件、WebKit2GTK、PyGObject、pywebview、Node.js 等组件。

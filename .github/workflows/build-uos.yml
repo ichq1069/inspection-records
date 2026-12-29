@@ -1,0 +1,73 @@
+name: Build UOS (Linux) package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'uos/**'
+      - '.github/workflows/build-uos.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-uos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  uos:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies (Tk / Pillow / Xvfb / CJK fonts)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-tk python3-pil python3-pil.imagetk xvfb fonts-noto-cjk unzip
+
+      - name: Shell syntax and Python compile
+        run: |
+          bash -n uos/start_uos.sh uos/install_uos.sh uos/diagnose_uos.sh
+          python3 -m py_compile uos/check_env.py uos/test_uos_smoke.py src/build_uos.py
+          python3 -m compileall -q src
+
+      - name: Backend + Tk GUI smoke test (Xvfb, vendor openpyxl)
+        env:
+          PYTHONIOENCODING: utf-8
+        run: xvfb-run -a -s "-screen 0 1440x900x24" python3 uos/test_uos_smoke.py
+
+      - name: Build UOS offline zip
+        run: python3 src/build_uos.py
+
+      - name: Verify packaged offline zip
+        run: |
+          set -e
+          rm -rf /tmp/uos_pkg && mkdir -p /tmp/uos_pkg
+          unzip -q dist/检查记录管理-UOS兼容版-v*.zip -d /tmp/uos_pkg
+          PKG="$(find /tmp/uos_pkg -maxdepth 1 -mindepth 1 -type d | head -1)"
+          echo "PKG=$PKG"
+          cd "$PKG"
+          python3 check_env.py
+          ls -l start_uos.sh install_uos.sh diagnose_uos.sh assets/icon.png
+          bash -n start_uos.sh install_uos.sh diagnose_uos.sh
+          set +e
+          timeout 10s xvfb-run -a -s "-screen 0 1280x800x24" bash start_uos.sh > /tmp/uos_start.log 2>&1
+          code=$?
+          set -e
+          cat /tmp/uos_start.log || true
+          echo "start exit code=$code"
+          if grep -q "Traceback" /tmp/uos_start.log; then echo "startup traceback"; exit 1; fi
+          if [ "$code" != "124" ] && [ "$code" != "0" ]; then echo "unexpected start exit"; exit 1; fi
+
+      - name: Upload UOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspection-records-uos
+          path: |
+            dist/检查记录管理-UOS兼容版-v*.zip
+            dist/v*-uos-checksums.txt
+          if-no-files-found: error
+          retention-days: 30

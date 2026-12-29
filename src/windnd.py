@@ -7,8 +7,12 @@
     windnd.unregister_drop_target(token)
 """
 import ctypes
-import ctypes.wintypes as wt
 import sys
+
+try:
+    import ctypes.wintypes as wt
+except Exception:
+    wt = None
 
 IS_WINDOWS = sys.platform.startswith("win")
 WM_DROPFILES = 0x0233

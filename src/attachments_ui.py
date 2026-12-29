@@ -464,9 +464,7 @@ def _open_with_default_app(parent, att):
         path = os.path.join(folder, "%s_%s" % (str(att.get("uid") or "att")[:8], fn))
         with open(path, "wb") as fh:
             fh.write(att.get("data") or b"")
-        if hasattr(os, "startfile"):
-            os.startfile(path)
-        else:
+        if not T.open_external_path(path):
             T.show_warning(parent, "无法打开", "当前系统不支持直接调用默认程序，请使用「另存为…」。")
     except Exception as e:
         T.show_error(parent, "无法打开", "无法调用默认程序打开附件：\n%s" % e)

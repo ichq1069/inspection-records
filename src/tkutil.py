@@ -2,8 +2,12 @@
 """Tkinter 界面公共工具：配色、字体、控件、弹窗、提示、日历。"""
 import calendar
 import datetime
+import os
 import random
 import re
+import shutil
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import ttk, font as tkfont, messagebox, filedialog
 
@@ -20,6 +24,7 @@ COLORS = {
 }
 
 _FAMILY = "Microsoft YaHei"
+_MONO = "Consolas"
 _TOASTS = []
 
 
@@ -29,19 +34,49 @@ def f(size=10, bold=False):
 
 def mono(size=9, bold=False):
     """等宽数字字体（记录ID、时间、快捷键等数据感内容）。"""
-    return ("Consolas", size, "bold") if bold else ("Consolas", size)
+    return (_MONO, size, "bold") if bold else (_MONO, size)
 
 
 def pick_family(root):
-    global _FAMILY
+    global _FAMILY, _MONO
     try:
         fams = set(tkfont.families(root))
     except Exception:
         fams = set()
-    for name in ("Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "SimHei", "SimSun"):
+    for name in ("Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "SimHei", "SimSun",
+                 "Noto Sans CJK SC", "Noto Sans CJK TC", "Source Han Sans CN", "WenQuanYi Micro Hei",
+                 "WenQuanYi Zen Hei", "Droid Sans Fallback", "AR PL UMing CN", "DejaVu Sans"):
         if name in fams:
             _FAMILY = name
-            return
+            break
+    for name in ("Consolas", "DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Liberation Mono", "WenQuanYi Micro Hei Mono"):
+        if name in fams:
+            _MONO = name
+            break
+
+
+def open_external_path(path):
+    """用系统默认程序打开文件或文件夹（Windows: startfile；Linux/UOS: xdg-open / gio）。"""
+    p = str(path or "")
+    if not p:
+        return False
+    try:
+        if sys.platform.startswith("win") and hasattr(os, "startfile"):
+            os.startfile(p)
+            return True
+    except Exception:
+        pass
+    if sys.platform.startswith("win"):
+        return False
+    exe = shutil.which("xdg-open") or shutil.which("gio") or shutil.which("gvfs-open")
+    if not exe:
+        return False
+    try:
+        cmd = [exe, "open", p] if os.path.basename(exe) == "gio" else [exe, p]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+        return True
+    except Exception:
+        return False
 
 
 def setup_theme(root):

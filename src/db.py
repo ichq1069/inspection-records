@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.21"
+APP_VERSION = "2.2.22"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -88,7 +88,13 @@ def resolve_data_dir():
         portable = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data"))
     if _writable(portable):
         return portable
-    fallback = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "InspectionRecords", "data")
+    if os.environ.get("APPDATA"):
+        _fb_root = os.environ.get("APPDATA")
+    elif sys.platform.startswith("win"):
+        _fb_root = os.path.expanduser("~")
+    else:
+        _fb_root = os.path.join(os.path.expanduser("~"), ".local", "share")
+    fallback = os.path.join(_fb_root, "InspectionRecords", "data")
     os.makedirs(fallback, exist_ok=True)
     return fallback
 
