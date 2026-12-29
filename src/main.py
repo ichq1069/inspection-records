@@ -482,7 +482,7 @@ class App:
             return
         self._last_activity = time.time()
         try:
-            for seq in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>"):
+            for seq in ("<KeyPress>", "<ButtonPress>", "<MouseWheel>", "<Button-4>", "<Button-5>"):
                 self.root.bind_all(seq, self._on_user_activity, add="+")
         except Exception:
             pass

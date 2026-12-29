@@ -3628,6 +3628,17 @@ def run_selftest(outfile, app_cls=None):
         assert os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(db.__file__)), "app.ico")), "app icon exists"
         result["checks"].append("cross_platform")
 
+        # 12.10) 滚轮方向解析（Windows MouseWheel / Linux X11 Button-4 Button-5）
+        class _Wev(object):
+            pass
+        _we4 = _Wev(); _we4.num = 4; _we4.delta = 0
+        _we5 = _Wev(); _we5.num = 5; _we5.delta = 0
+        _wew = _Wev(); _wew.num = None; _wew.delta = -120
+        _weu = _Wev(); _weu.num = None; _weu.delta = 1
+        assert T.wheel_delta(_we4) == 120.0 and T.wheel_delta(_we5) == -120.0, "wheel delta linux"
+        assert T.wheel_delta(_wew) == -120.0 and T.wheel_delta(_weu) == 120.0, "wheel delta mousewheel"
+        result["checks"].append("wheel_scroll")
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

@@ -460,6 +460,20 @@ def _inner_can_scroll(widget, delta):
     return False
 
 
+def wheel_delta(event):
+    """取滚轮方向增量：Windows/macOS 用 delta（上正下负），Linux/UOS X11 用 Button-4（上）/Button-5（下）。"""
+    num = getattr(event, "num", None)
+    if num in (4, 5):
+        return 120.0 if num == 4 else -120.0
+    try:
+        delta = float(getattr(event, "delta", 0) or 0)
+    except Exception:
+        delta = 0.0
+    if delta != 0 and abs(delta) < 2.0:
+        delta = 120.0 if delta > 0 else -120.0
+    return delta
+
+
 def on_mousewheel(event):
     """全局滚轮分发：优先滚动指针下方可滚动的控件，否则滚动外层 Scrollable。"""
     try:
@@ -468,10 +482,7 @@ def on_mousewheel(event):
             w = event.widget
     except Exception:
         return
-    try:
-        delta = float(getattr(event, "delta", 0) or 0)
-    except Exception:
-        delta = 0.0
+    delta = wheel_delta(event)
     if delta == 0:
         return
     cur = w
@@ -507,6 +518,9 @@ def ensure_wheel_binding(widget):
             return
         root._wheel_bound = True
         root.bind_all("<MouseWheel>", on_mousewheel, add="+")
+        # Linux / UOS X11 的滚轮是 Button-4 / Button-5，必须单独绑定才能滚动
+        root.bind_all("<Button-4>", on_mousewheel, add="+")
+        root.bind_all("<Button-5>", on_mousewheel, add="+")
     except Exception:
         pass
 
@@ -1549,7 +1563,7 @@ class SearchableCombo(tk.Frame):
     def _on_list_wheel(self, event=None):
         try:
             if event is not None and self._pop_list is not None:
-                delta = getattr(event, "delta", 0) or 0
+                delta = wheel_delta(event)
                 self._pop_list.yview_scroll(-1 if delta > 0 else 1, "units")
         except Exception:
             pass

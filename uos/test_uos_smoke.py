@@ -73,7 +73,33 @@ def main():
             assert resp.status == 200 and len(body) > 500
     finally:
         srv.stop()
+    # 滚轮滚动回归：Linux/UOS X11 使用 Button-4 / Button-5（Windows 使用 MouseWheel）
+    import types
     import tkinter as tk
+    r0 = tk.Tk()
+    r0.geometry("380x240+30+30")
+    T.ensure_wheel_binding(r0)
+    sc = T.Scrollable(r0, bg="#ffffff")
+    sc.pack(fill="both", expand=True)
+    for i in range(36):
+        tk.Label(sc.inner, text="滚动测试行 %d" % i, anchor="w").pack(fill="x", pady=2)
+    r0.update()
+    child = sc.inner.winfo_children()[6]
+    x = child.winfo_rootx() + 4
+    y = child.winfo_rooty() + 4
+    ev5 = types.SimpleNamespace(widget=child, x_root=x, y_root=y, num=5, delta=0)
+    ev4 = types.SimpleNamespace(widget=child, x_root=x, y_root=y, num=4, delta=0)
+    evw = types.SimpleNamespace(widget=child, x_root=x, y_root=y, num="??", delta=-120)
+    assert T.wheel_delta(ev4) == 120.0 and T.wheel_delta(ev5) == -120.0 and T.wheel_delta(evw) == -120.0
+    T.on_mousewheel(ev5)
+    r0.update()
+    y_after_down = sc.canvas.yview()
+    assert y_after_down[0] > 0.0001, "wheel Button-5 should scroll down: %s" % (y_after_down,)
+    T.on_mousewheel(ev4)
+    r0.update()
+    y_after_up = sc.canvas.yview()
+    assert y_after_up[0] < y_after_down[0], "wheel Button-4 should scroll up: %s -> %s" % (y_after_down, y_after_up)
+    r0.destroy()
     root = tk.Tk()
     root.withdraw()
     T.SILENT = True
