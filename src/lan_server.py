@@ -549,6 +549,7 @@ def _render_field(f, value, unit_names=None, unit_rows=None):
 def _form_body(tid, user, values=None, error="", rid=None):
     tpl = db.get_template(tid)
     fields = tpl.get("fields") or []
+    visible_fields = [f for f in fields if not f.get("hidden")]
     if values is None:
         if rid is not None:
             rec = db.get_record(rid)
@@ -561,7 +562,7 @@ def _form_body(tid, user, values=None, error="", rid=None):
     title = ("编辑记录 · " if rid is not None else "") + (tpl.get("name") or "")
     back = ("/t/%d/r/%d" % (tid, rid)) if rid is not None else ("/t/%d" % tid)
     action = ("/t/%d/r/%d/edit" % (tid, rid)) if rid is not None else ("/t/%d/new" % tid)
-    has_att = any(f.get("type") in db.ATTACHMENT_TYPES for f in fields)
+    has_att = any(f.get("type") in db.ATTACHMENT_TYPES for f in visible_fields)
     parts = [
         "<div class='row' style='margin-bottom:4px'><a href='" + back + "' class='back'>‹ 返回</a></div>",
         "<h1>" + _esc(title) + "</h1>",
@@ -575,18 +576,18 @@ def _form_body(tid, user, values=None, error="", rid=None):
     unit_names = [u.get("name") or "" for u in unit_rows if (u.get("name") or "").strip()]
     has_unit_text = any(
         f.get("type") == "text" and any(k in str(f.get("label") or "") for k in db.UNIT_LABEL_KEYWORDS)
-        for f in fields)
-    has_unit_field = any(f.get("type") == "unit" for f in fields)
-    for f in fields:
+        for f in visible_fields)
+    has_unit_field = any(f.get("type") == "unit" for f in visible_fields)
+    for f in visible_fields:
         _def = [] if f.get("type") in ("checkbox", "multiselect", "image", "file") else ({} if f.get("type") == "unit" else "")
         parts.append(_render_field(f, values.get(f.get("id"), _def), unit_names=unit_names, unit_rows=unit_rows))
-    if not fields:
-        parts.append("<div class='card empty'>该表单还没有字段，请先在电脑端配置表单。</div>")
+    if not visible_fields:
+        parts.append("<div class='card empty'>该表单还没有可填写的字段。</div>")
     else:
         parts.append("<div class='actions'><a class='btn' href='" + back + "'>取消</a><button class='btn primary' type='submit'>" +
                      ("保存修改" if rid is not None else "提交保存") + "</button></div>")
     parts.append("</form>")
-    if fields and (has_unit_text or has_unit_field) and unit_names:
+    if visible_fields and (has_unit_text or has_unit_field) and unit_names:
         units_html = "".join(
             "<button type='button' class='unit-option' data-name='" + _esc(u.get("name") or "") +
             "' data-address='" + _esc(u.get("address") or "") + "' data-contact='" + _esc(u.get("contact") or "") +
@@ -659,6 +660,12 @@ def _record_data_from_form(tpl, form, existing_data=None):
         fid = f.get("id")
         vals = form.get(fid, [])
         t = f.get("type")
+        if f.get("hidden") and not vals:
+            if isinstance(existing_data, dict) and fid in existing_data:
+                data[fid] = existing_data.get(fid)
+                continue
+            data[fid] = _field_defaults([f]).get(fid)
+            continue
         if t in ("checkbox", "multiselect"):
             data[fid] = [str(v).strip() for v in vals if str(v).strip()]
         elif t == "unit":

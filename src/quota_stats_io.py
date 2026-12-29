@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
-"""配额统计表导出：按配额名单原顺序输出全部单位，未完成单位的明细留空。"""
+"""配额统计表导出：主表按配额名单原顺序输出全部单位，列与原检查表字段顺序一致。
+
+主表列：A 记录ID、B 受检小区、C 起为表单全部记录字段（不含受检小区单位字段）——
+2027 季度表为 19 字段，导出主表共 20 列（A–T），C–T 可直接粘贴到原表 S 列起的检查字段。
+未填写的单位仍保留一行：B 列显示配额单位名称，记录ID 与其余字段留空。
+"""
 import datetime
 import os
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
 import excel_io as X
@@ -96,50 +100,59 @@ def build_workbook(stats):
     wb = Workbook()
     fields = [f for f in (stats.get("fields") or []) if isinstance(f, dict)]
     unit_fid = str(stats.get("unit_field_id") or "")
+    unit_field = next((f for f in fields if str(f.get("id") or "") == unit_fid), None)
     detail_fields = [f for f in fields if str(f.get("id") or "") != unit_fid]
     rows = stats.get("rows") or []
     summary = stats.get("summary") or {}
     uq = stats.get("unit_quota") or {}
 
-    # 1) 主表：一行一个单位，顺序与配额名单一致；无记录的明细列留空
+    # 1) 主表：一行一个配额单位，顺序与配额名单一致；无记录的单位除名称外全部留空
     ws = wb.active
     ws.title = "配额统计表"
-    headers = (["序号", "受检小区/单位名称", "完成状态", "已完成数", "未完成数", "填报人", "记录ID", "填报时间"]
-               + [str(f.get("label") or "") for f in detail_fields])
+    headers = ["记录ID", "受检小区"] + [str(f.get("label") or "") for f in detail_fields]
     for ci, h in enumerate(headers, start=1):
         X._put(ws, 1, ci, h)
     X._style_header(ws, len(headers))
     out_rows = []
     for ri, r in enumerate(rows, start=2):
         entries = r.get("entries") or []
-        members = [str(e.get("member_name") or "").strip() for e in entries]
-        members = [m for m in members if m]
-        rids = []
+        record_ids = []
         for e in entries:
             rid = e.get("record_id")
             if rid not in (None, "", 0):
-                rids.append(str(rid))
-        times = [_fmt_time(e.get("filled_at") or e.get("created_at")) for e in entries]
-        times = [t for t in times if t]
-        vals = [ri - 1, r.get("name") or "", r.get("status") or "", int(r.get("used") or 0),
-                int(r.get("unfinished_count") or 0),
-                ("、".join(members) if members else None),
-                ("、".join(rids) if rids else None),
-                ("\n".join(times) if times else None)]
+                record_ids.append(rid)
+        if len(record_ids) == 1:
+            rid_val = record_ids[0]
+        elif record_ids:
+            rid_val = "、".join(str(x) for x in record_ids)
+        else:
+            rid_val = None
         if entries:
+            unit_names = []
+            if unit_field is not None:
+                for e in entries:
+                    d = e.get("data") or {}
+                    uv = _disp(unit_field, d.get(unit_fid))
+                    if uv is not None:
+                        unit_names.append(uv)
+            unit_val = _join_vals(unit_names, "\n") or (r.get("name") or None)
+            vals = [rid_val, unit_val]
             for f in detail_fields:
                 vals.append(_field_join(entries, f))
         else:
-            vals.extend([None] * len(detail_fields))
+            vals = [None, (r.get("name") or None)] + [None] * len(detail_fields)
         out_rows.append(vals)
         for ci, v in enumerate(vals, start=1):
             cell = ws.cell(row=ri, column=ci)
             cell.value = v
             if isinstance(v, str):
                 cell.data_type = "s"
-            _style_body(cell, center=(ci in (1, 3, 4, 5, 7)))
-    _auto_widths(ws, headers, out_rows, big_cols=tuple(8 + i for i, f in enumerate(detail_fields)
-                                                       if (f.get("type") in ("textarea", "text"))))
+            _style_body(cell, center=(ci == 1))
+    _auto_widths(ws, headers, out_rows, big_cols=tuple(2 + i for i, f in enumerate(detail_fields)
+                                                       if f.get("type") in ("textarea", "text")))
+    if len(headers) >= 2:
+        ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 8, 10)
+        ws.column_dimensions["B"].width = max(ws.column_dimensions["B"].width or 8, 26)
     ws.freeze_panes = "A2"
     if len(headers) > 0:
         ws.auto_filter.ref = "A1:%s%d" % (get_column_letter(len(headers)), max(ws.max_row, 1))
@@ -162,7 +175,7 @@ def build_workbook(stats):
         ["未完成数（尚缺份数）", int(summary.get("unfinished_count") or 0)],
         ["记录总数", int(summary.get("total_entries") or 0)],
         ["名单外已填单位数", int(summary.get("extra_units") or 0)],
-        ["说明", "主表按配额单位名单原顺序列出全部单位；没有记录的单位明细列留空；名单外已填单位排在名单之后。"],
+        ["说明", "主表按配额单位名单原顺序列出全部单位，列顺序为记录ID、受检小区、表单字段；没有记录的单位仅保留受检小区名称，其余明细列留空；名单外已填单位排在名单之后。"],
     ]
     for ri, vals in enumerate(sum_rows, start=2):
         for ci, v in enumerate(vals, start=1):
@@ -172,10 +185,10 @@ def build_workbook(stats):
                 cell.data_type = "s"
             _style_body(cell, center=False)
     ws2.column_dimensions["A"].width = 28
-    ws2.column_dimensions["B"].width = 76
+    ws2.column_dimensions["B"].width = 86
     ws2.freeze_panes = "A2"
 
-    # 3) 记录明细表：每条记录一行
+    # 3) 记录明细表：每条已入库记录一行（含受检小区字段）
     ws3 = wb.create_sheet("记录明细")
     dheaders = ["序号", "单位名称", "完成状态", "填报人", "记录ID", "填报时间"] + [str(f.get("label") or "") for f in fields]
     for ci, h in enumerate(dheaders, start=1):

@@ -1083,7 +1083,7 @@ class FillPage:
             _sum_txt += " · 名单外已填 %d 家" % int(summ.get("extra_units") or 0)
         tk.Label(wrap, text=_sum_txt, bg=panel, fg=T.COLORS["ink"], font=T.f(10, True), anchor="w",
                  justify="left", wraplength=1000).pack(anchor="w", pady=(4, 2))
-        tk.Label(wrap, text="下表按配额单位名单原顺序列出全部单位（未完成也在其中）；明细列显示填报人 / 记录与关键信息；导出 Excel 后无记录的单位明细留空，便于按原小区排序复制粘贴。",
+        tk.Label(wrap, text="下表按配额单位名单原顺序列出全部单位（未完成也在其中）；导出 Excel 主表为 A 记录ID、B 受检小区、C 起为检查字段（2027 季度表 C–T 共 18 列），未填写单位仅保留小区名称、其余字段为空，可按原顺序复制 C–T 粘贴到原检查表对应行。",
                  bg=panel, fg=T.COLORS["ink3"], font=T.f(8), anchor="w", justify="left", wraplength=1000).pack(anchor="w", pady=(0, 6))
         tf, tree = T.make_tree(wrap, ("seq", "name", "status", "done", "todo", "detail"),
                               ("序号", "受检小区/单位名称", "完成状态", "已完成数", "未完成数", "明细"),

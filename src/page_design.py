@@ -594,6 +594,8 @@ class DesignPage:
             flags.append("到期提醒")
         if f.get("title_field") and f.get("type") not in ("image", "file"):
             flags.append("标题")
+        if f.get("hidden"):
+            flags.append("隐藏")
         return (f.get("label") or "未命名字段", T.type_label(f.get("type")), " / ".join(flags) if flags else "—")
 
     def _refresh_tree_all(self):
@@ -773,14 +775,22 @@ class DesignPage:
         sw.pack(fill="x", pady=(12, 0))
         rv = tk.BooleanVar(value=bool(f.get("required")))
         sv = tk.BooleanVar(value=bool(f.get("show_in_list")))
+        hv = tk.BooleanVar(value=bool(f.get("hidden")))
         self.form["req_var"] = rv
         self.form["show_var"] = sv
+        self.form["hidden_var"] = hv
         tk.Checkbutton(sw, text="必填项", variable=rv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
                        selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(7, 2))
         tk.Checkbutton(sw, text="在记录列表中显示为一列", variable=sv, bg=T.COLORS["panel2"], activebackground=T.COLORS["panel2"],
-                       selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(2, 7))
+                       selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(2, 2))
+        tk.Checkbutton(sw, text="隐藏字段（填写时不在主程序 / 队员端 / 手机网页显示）", variable=hv, bg=T.COLORS["panel2"],
+                       activebackground=T.COLORS["panel2"], selectcolor="#ffffff", font=T.f(9), anchor="w",
+                       highlightthickness=0, bd=0, cursor="hand2").pack(anchor="w", padx=10, pady=(2, 7))
         rv.trace_add("write", lambda *a: self._on_insp_flag("required", rv))
         sv.trace_add("write", lambda *a: self._on_insp_flag("show_in_list", sv))
+        hv.trace_add("write", lambda *a: self._on_insp_flag("hidden", hv))
+        tk.Label(self.insp, text="隐藏字段：录入表单不显示，必填校验自动豁免，历史数据保留；记录详情与导出仍可见。", bg=panel,
+                 fg=T.COLORS["ink4"], font=T.f(8), anchor="w", justify="left", wraplength=280).pack(fill="x", pady=(3, 0))
 
         # 选项来源（下拉单选 / 下拉多选可选「手动选项」或「引用单位库」）
         if f["type"] in ("select", "multiselect"):
@@ -1468,6 +1478,8 @@ class DesignPage:
                 nf["default_from"] = "member"
             if f.get("title_field") and ft not in ("image", "file"):
                 nf["title_field"] = True
+            if f.get("hidden"):
+                nf["hidden"] = True
             if ft in ("image", "file"):
                 for _k in ("min_count", "max_count", "max_mb"):
                     _v = f.get(_k)

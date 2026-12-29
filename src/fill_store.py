@@ -161,6 +161,8 @@ def _field_for_publish(f):
         out["unit_modes"] = db.unit_modes(f)
     if ft == "number" and f.get("auto_count_from"):
         out["auto_count_from"] = str(f.get("auto_count_from") or "")[:64]
+    if f.get("hidden"):
+        out["hidden"] = True
     if ft == "text" and f.get("default_from") == "member":
         out["default_from"] = "member"
     if f.get("title_field") and ft not in ("image", "file"):

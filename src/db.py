@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 import field_types
 
 APP_NAME = "检查记录管理"
-APP_VERSION = "2.2.18"
+APP_VERSION = "2.2.19"
 FIELD_TYPES = list(field_types.FIELD_TYPES)
 CHOICE_TYPES = tuple(field_types.CHOICE_TYPES)
 ATTACHMENT_TYPES = tuple(field_types.ATTACHMENT_TYPES)
@@ -570,6 +570,8 @@ def normalize_fields(raw):
             _acf = str(f.get("auto_count_from") or "").strip()[:64]
             if _acf:
                 rec["auto_count_from"] = _acf
+        if f.get("hidden"):
+            rec["hidden"] = True
         if ftype in ATTACHMENT_TYPES:
             for _k, _lo, _hi in (("min_count", 0, MAX_FIELD_ATTACHMENTS), ("max_count", 1, MAX_FIELD_ATTACHMENTS), ("max_mb", 1, 25)):
                 if f.get(_k) not in (None, ""):
@@ -1211,6 +1213,7 @@ def clean_record_data(template, data):
     for f in _fields:
         fid, label, ftype = f["id"], f["label"], f["type"]
         v = data.get(fid)
+        _req = bool(f.get("required")) and not f.get("hidden")
         if ftype == "unit":
             if v is None:
                 v = {}
@@ -1227,7 +1230,7 @@ def clean_record_data(template, data):
             u_addr = _uval("address", 120, "单位地址")
             u_contact = _uval("contact", 40, "单位联系人")
             u_phone = _uval("phone", 40, "单位联系电话")
-            if f.get("required") and not u_name:
+            if _req and not u_name:
                 raise ValueError("「%s」为必填项，请填写单位名称" % label)
             _modes = unit_modes(f)
             out[fid] = {
@@ -1255,7 +1258,7 @@ def clean_record_data(template, data):
                     vals.append(s)
                 if len(vals) >= MAX_FIELD_ATTACHMENTS:
                     break
-            if f.get("required") and not vals:
+            if _req and not vals:
                 raise ValueError("「%s」为必填项，请至少上传%s" % (label, "一张图片" if ftype == "image" else "一个附件"))
             out[fid] = vals
             continue
@@ -1276,7 +1279,7 @@ def clean_record_data(template, data):
                     raise ValueError("「%s」包含无效选项：%s（可选：%s）" % (label, s[:20], "、".join(f["options"])))
                 if s not in vals:
                     vals.append(s)
-            if f.get("required") and not vals:
+            if _req and not vals:
                 raise ValueError("「%s」为必填项" % label)
             out[fid] = vals
             continue
@@ -1294,7 +1297,7 @@ def clean_record_data(template, data):
                     out[fid] = count_items_from_text(data.get(_acf, ""))
                     continue
             if s == "":
-                if f.get("required"):
+                if _req:
                     raise ValueError("「%s」为必填项" % label)
                 out[fid] = ""
                 continue
@@ -1308,7 +1311,7 @@ def clean_record_data(template, data):
             continue
         if len(s) > 50000:
             raise ValueError("「%s」内容过长" % label)
-        if f.get("required") and s == "":
+        if _req and s == "":
             raise ValueError("「%s」为必填项" % label)
         if s != "":
             if ftype == "date":
@@ -2272,11 +2275,18 @@ def update_record(rid, data, operator=""):
             raise ValueError("该记录为游客提交，待管理员确认入库后才能编辑")
         tpl = _template_row(c, r["template_id"])
         tpl["fields"] = json.loads(tpl["fields"] or "[]")
-        clean = clean_record_data(tpl, data)
         try:
             old = json.loads(r["data"] or "{}")
         except Exception:
             old = {}
+        data_for_clean = data
+        if isinstance(data, dict) and isinstance(old, dict):
+            data_for_clean = dict(data)
+            for _hf in (tpl.get("fields") or []):
+                _hfid = _hf.get("id")
+                if _hf.get("hidden") and _hfid not in data_for_clean and _hfid in old:
+                    data_for_clean[_hfid] = old.get(_hfid)
+        clean = clean_record_data(tpl, data_for_clean)
         if _has_changes(tpl["fields"], old, clean):
             ts = now_str()
             c.execute("UPDATE records SET data=?, updated_at=? WHERE id=?",

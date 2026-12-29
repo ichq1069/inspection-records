@@ -678,6 +678,7 @@
   }
 
   function validateField(session, field) {
+    if (field && field.hidden) return '';
     var t = ftype(field);
     var req = isReq(field);
     var label = String(field.label || field.id || '');
@@ -760,7 +761,7 @@
     var fields = session.form.fields || [];
     for (var i = 0; i < fields.length; i++) {
       var field = fields[i];
-      if (!field || !field.id) continue;
+      if (!field || !field.id || field.hidden) continue;
       var t = ftype(field);
       if (t !== 'image' && t !== 'file') continue;
       var list = Array.isArray(session.data[field.id]) ? session.data[field.id] : [];
@@ -2094,9 +2095,13 @@
     }
     var fieldsWrap = h('div', 'fields');
     var fields = session.form.fields || [];
-    if (!fields.length) fieldsWrap.appendChild(h('div', 'field-empty-hint', '该表单没有可填写的字段，可直接提交。'));
+    var visibleCount = 0;
+    for (var vi = 0; vi < fields.length; vi++) {
+      if (fields[vi] && fields[vi].id && !fields[vi].hidden) visibleCount++;
+    }
+    if (!visibleCount) fieldsWrap.appendChild(h('div', 'field-empty-hint', '该表单没有可填写的字段，可直接提交。'));
     for (var i = 0; i < fields.length; i++) {
-      if (!fields[i] || !fields[i].id) continue;
+      if (!fields[i] || !fields[i].id || fields[i].hidden) continue;
       fieldsWrap.appendChild(buildField(session, fields[i]));
     }
     page.appendChild(fieldsWrap);

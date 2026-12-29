@@ -3491,16 +3491,14 @@ def run_selftest(outfile, app_cls=None):
             assert _qs_wb.sheetnames[:3] == ["配额统计表", "统计汇总", "记录明细"], "quota stats sheets: %s" % _qs_wb.sheetnames
             _qs_ws = _qs_wb["配额统计表"]
             _qs_hdr = [c.value for c in next(_qs_ws.iter_rows(min_row=1, max_row=1))]
-            assert _qs_hdr[:5] == ["序号", "受检小区/单位名称", "完成状态", "已完成数", "未完成数"] and "发现一般隐患（处）" in _qs_hdr, "quota stats header: %s" % _qs_hdr
+            assert _qs_hdr == ["记录ID", "受检小区", "检查日期", "检查人", "具体隐患", "发现一般隐患（处）"], "quota stats header: %s" % _qs_hdr
             assert _qs_ws.max_row == 4, "quota stats row count: %d" % _qs_ws.max_row
-            _qs_names = [_qs_ws.cell(row=r, column=2).value for r in (2, 3, 4)]
-            assert _qs_names == [_qs_n1, _qs_n2, _qs_n3], "quota stats xlsx order: %s" % _qs_names
             _qs_blank_row = [c.value for c in next(_qs_ws.iter_rows(min_row=2, max_row=2))]
-            assert _qs_blank_row[2] == "未完成" and _qs_blank_row[3] == 0 and _qs_blank_row[4] == 1 and all(v in (None, "") for v in _qs_blank_row[5:]), "quota stats blank row: %s" % _qs_blank_row
+            assert _qs_blank_row[0] is None and _qs_blank_row[1] == _qs_n1 and all(v in (None, "") for v in _qs_blank_row[2:]), "quota stats blank row: %s" % _qs_blank_row
             _qs_done_row = [c.value for c in next(_qs_ws.iter_rows(min_row=3, max_row=3))]
-            assert _qs_done_row[2] == "已完成" and _qs_done_row[5] and _qs_done_row[6] and "张三" in _qs_done_row and "消防栓缺失" in " ".join(str(x) for x in _qs_done_row if x is not None), "quota stats done row: %s" % _qs_done_row
+            assert _qs_done_row[0] == _qs_r1["id"] and _qs_n2 in str(_qs_done_row[1]) and _qs_done_row[2] == "2027-01-05" and _qs_done_row[3] == "张三" and "消防栓缺失" in str(_qs_done_row[4]) and _qs_done_row[5] == 2, "quota stats done row: %s" % _qs_done_row
             _qs_done_row2 = [c.value for c in next(_qs_ws.iter_rows(min_row=4, max_row=4))]
-            assert _qs_done_row2[2] == "已完成" and "李四" in _qs_done_row2 and _qs_done_row2[-1] == 1, "quota stats done row2: %s" % _qs_done_row2
+            assert _qs_done_row2[0] == _qs_r2["id"] and _qs_n3 in str(_qs_done_row2[1]) and _qs_done_row2[2] == "2027-01-06" and _qs_done_row2[3] == "李四" and _qs_done_row2[5] == 1, "quota stats done row2: %s" % _qs_done_row2
             _qs_sumws = _qs_wb["统计汇总"]
             _qs_summap = {_qs_sumws.cell(row=r, column=1).value: _qs_sumws.cell(row=r, column=2).value for r in range(2, _qs_sumws.max_row + 1)}
             assert _qs_summap.get("已完成单位数") == 2 and _qs_summap.get("未完成单位数") == 1 and _qs_summap.get("配额单位总数") == 3, "quota stats summary sheet: %s" % _qs_summap
@@ -3511,6 +3509,57 @@ def run_selftest(outfile, app_cls=None):
         import page_fill as _pf_mod
         assert hasattr(_pf_mod.FillPage, "on_quota_stats") and hasattr(_pf_mod.FillPage, "on_quota_progress"), "fill page quota stats method"
         result["checks"].append("quota_stats_table")
+
+        # 12.7) 隐藏字段：设计保存 / 规范化 / 发布透传 / 主程序录入表单不显示且必填豁免 / 历史值保留
+        _hss = int(time.time() * 1000)
+        _h_fields = db.normalize_fields([
+            {"id": "f_hs", "label": "可见来源", "type": "text"},
+            {"id": "f_hh", "label": "隐藏必填", "type": "text", "required": True, "hidden": True, "default": "隐藏默认"},
+            {"id": "f_hn", "label": "隐藏自动数", "type": "number", "hidden": True, "auto_count_from": "f_hs"},
+        ])
+        _h_map = {x["id"]: x for x in _h_fields}
+        assert _h_map["f_hh"].get("hidden") is True and _h_map["f_hn"].get("hidden") is True and not _h_map["f_hs"].get("hidden"), "hidden normalize"
+        _h_tpl = db.create_template("自检隐藏字段_%d" % _hss, "自检", _h_fields)
+        cleanup_template_ids.append(_h_tpl["id"])
+        _h_pub = _fs.publish_form(_h_tpl["id"])
+        _h_pkg = _fs.export_package(_h_tpl["id"])
+        _h_pf = {x["id"]: x for x in _h_pkg["form"]["fields"]}
+        assert _h_pf["f_hh"].get("hidden") is True and _h_pf["f_hn"].get("hidden") is True and not _h_pf["f_hs"].get("hidden"), "hidden publish snapshot"
+        _h_dlg = RecordFormDialog(app, _h_tpl)
+        try:
+            assert "f_hh" not in _h_dlg.vars and "f_hh" not in _h_dlg.widgets and "f_hn" not in _h_dlg.vars, "hidden field not rendered"
+            _h_dlg.set_value("f_hs", "1.甲\n2.乙")
+            _h_col = _h_dlg._collect()
+            assert _h_col.get("f_hh") == "隐藏默认" and _h_col.get("f_hn") == 2 and _h_col.get("f_hs") == "1.甲\n2.乙", "hidden collect: %s" % _h_col
+            assert _h_dlg.save(False), "hidden required field save"
+        finally:
+            try:
+                _h_dlg._close()
+            except Exception:
+                pass
+        _h_items = db.query_records(_h_tpl["id"]).get("items") or []
+        assert _h_items, "hidden record saved"
+        _h_rid = _h_items[0]["id"]
+        created_ids.append(_h_rid)
+        _h_rec = db.get_record(_h_rid)
+        assert _h_rec["data"].get("f_hh") == "隐藏默认" and _h_rec["data"].get("f_hn") == 2, "hidden saved data: %s" % _h_rec["data"]
+        _h_upd = db.update_record(_h_rid, {"f_hs": "1.甲\n2.乙\n3.丙"})
+        assert _h_upd["data"].get("f_hh") == "隐藏默认" and _h_upd["data"].get("f_hn") == 3, "hidden preserved on update: %s" % _h_upd["data"]
+        _h_edlg = RecordFormDialog(app, _h_tpl, mode="edit", record=_h_upd)
+        try:
+            assert "f_hh" not in _h_edlg.vars and _h_edlg._collect().get("f_hh") == "隐藏默认", "hidden edit preserve"
+        finally:
+            try:
+                _h_edlg._close()
+            except Exception:
+                pass
+        import lan_server as _lsrv
+        _h_lan_keep = _lsrv._record_data_from_form({"fields": _h_fields}, {}, existing_data={"f_hh": "旧值"})
+        assert _h_lan_keep.get("f_hh") == "旧值", "hidden lan preserve: %s" % _h_lan_keep
+        _h_lan_new = _lsrv._record_data_from_form({"fields": _h_fields}, {})
+        assert _h_lan_new.get("f_hh") == "隐藏默认", "hidden lan default: %s" % _h_lan_new
+        _fs.withdraw_form(_h_tpl["id"])
+        result["checks"].append("hidden_fields")
 
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray

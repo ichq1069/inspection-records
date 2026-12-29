@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """记录表单对话框（新增 / 编辑 / 复制）与记录详情对话框。"""
+import copy
 import datetime
 import re
 import tkinter as tk
@@ -48,6 +49,7 @@ class RecordFormDialog:
         self.vars = {}
         self.widgets = {}
         self._auto_pairs = []
+        self.hidden_values = {}
         self.field_frames = {}
         self.err_labels = {}
         self.quota_hint_label = None
@@ -219,10 +221,16 @@ class RecordFormDialog:
             values.update(self.source["data"])
         if self.mode == "edit" and self.record and isinstance(self.record.get("data"), dict):
             values.update(self.record["data"])
+        self.hidden_values = {}
+        for fd in self.fields:
+            if fd.get("hidden"):
+                self.hidden_values[fd["id"]] = copy.deepcopy(values.get(fd["id"]))
 
         row = 0
         col = 0
         for fd in self.fields:
+            if fd.get("hidden"):
+                continue
             t = fd["type"]
             wide = t in ("textarea", "checkbox", "unit", "image", "file")
             if wide and col == 1:
@@ -490,6 +498,9 @@ class RecordFormDialog:
     # ------------------------------------------------------------- values IO
     def set_value(self, fid, value):
         fd = next(x for x in self.fields if x["id"] == fid)
+        if fd.get("hidden"):
+            self.hidden_values[fid] = copy.deepcopy(value)
+            return
         t = fd["type"]
         if t in ("image", "file"):
             w = self.widgets.get(fid)
@@ -539,6 +550,8 @@ class RecordFormDialog:
     def _collect(self):
         data = {}
         for fd in self.fields:
+            if fd.get("hidden"):
+                continue
             fid = fd["id"]
             t = fd["type"]
             if t in ("image", "file"):
@@ -564,11 +577,21 @@ class RecordFormDialog:
                 data[fid] = T.normalize_date_text(self.vars[fid].get())
             else:
                 data[fid] = self.vars[fid].get()
+        for fd in self.fields:
+            if not fd.get("hidden"):
+                continue
+            fid = fd["id"]
+            if fd.get("type") == "number" and fd.get("auto_count_from") and str(fd.get("auto_count_from")) in data:
+                data[fid] = db.count_items_from_text(data.get(str(fd.get("auto_count_from")), ""))
+            else:
+                data[fid] = copy.deepcopy(self.hidden_values.get(fid))
         return data
 
     def _validate(self, data):
         errs = {}
         for fd in self.fields:
+            if fd.get("hidden"):
+                continue
             fid, t, name = fd["id"], fd["type"], fd["label"]
             v = data.get(fid)
             msg = ""
@@ -713,6 +736,9 @@ class RecordFormDialog:
 
     def _reset(self):
         values = _defaults(self.fields)
+        for fd in self.fields:
+            if fd.get("hidden"):
+                self.hidden_values[fd["id"]] = copy.deepcopy(values.get(fd["id"]))
         for fd in self.fields:
             self.set_value(fd["id"], values.get(fd["id"]))
         for lab in self.err_labels.values():
