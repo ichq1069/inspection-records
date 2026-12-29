@@ -100,6 +100,16 @@ def main():
     y_after_up = sc.canvas.yview()
     assert y_after_up[0] < y_after_down[0], "wheel Button-4 should scroll up: %s -> %s" % (y_after_down, y_after_up)
     r0.destroy()
+    if sys.platform.startswith("linux"):
+        import quick_access as qa
+        _sdir = os.path.join(TMP, "shortcut_test")
+        os.makedirs(_sdir, exist_ok=True)
+        _sp = qa.create_template_shortcut(tpl["id"], "UOS快捷方式测试", filename="测试表单.desktop", directory=_sdir)
+        assert _sp.endswith(".desktop") and os.path.isfile(_sp), _sp
+        _stxt = open(_sp, "r", encoding="utf-8").read()
+        assert "[Desktop Entry]" in _stxt and "--quick-form" in _stxt and "Exec=" in _stxt and "Icon=" in _stxt, _stxt
+        assert os.access(_sp, os.X_OK), "desktop shortcut not executable"
+        assert qa.shortcut_filename("测试表单").endswith(".desktop"), "linux shortcut extension"
     root = tk.Tk()
     root.withdraw()
     T.SILENT = True
@@ -111,6 +121,9 @@ def main():
         ok = app.show_page(pg, _force=True, **kw)
         root.update()
         assert ok, "show_page %s" % pg
+    ok = app.show_page("design", _force=True)
+    root.update()
+    assert ok and getattr(app.current_obj, "view_mode", "") == "list" and getattr(app.current_obj, "_list_tree", None) is not None, "design list view"
     root.destroy()
     print("UOS_SMOKE_OK")
 

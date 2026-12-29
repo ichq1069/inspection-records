@@ -5,6 +5,7 @@ import os
 import time
 import tkinter as tk
 
+import app_upgrade
 import db
 import ops
 import quick_access
@@ -366,6 +367,22 @@ class SettingsPage:
         self.att_tpl_hint.pack(fill="x", pady=(10, 0))
         self._update_attachment_hint()
 
+        # ---------------- 本地离线升级 ----------------
+        card = T.card(wrap)
+        card.pack(fill="x", pady=(0, 12))
+        body = tk.Frame(card, bg=panel)
+        body.pack(fill="x", padx=20, pady=16)
+        self._card_head(body, "升", "软件升级（离线升级包）",
+                        "选择官方离线升级包（.zip）：自动校验平台、版本与文件完整性，升级前自动备份数据库，原有 data 数据保留；升级完成后程序自动重启。升级包为完整累计包，通常可直接跨版本升级（如升级包注明最低版本要求，则需先升级到该版本）。",
+                        pat["primary_soft"], pat["primary"])
+        urow = tk.Frame(body, bg=panel)
+        urow.pack(fill="x", pady=(12, 0))
+        _plat_cn = "Windows" if app_upgrade.current_platform() == "win" else "UOS / Linux"
+        tk.Label(urow, text="当前版本 v%s（%s） · 离线升级无需联网，升级包请按平台选择对应 zip" % (db.APP_VERSION, _plat_cn),
+                 bg=panel, fg=pat["ink2"], font=T.f(9), anchor="w").pack(side="left")
+        self.btn_local_upgrade = T.button(urow, "选择离线升级包…", self.on_local_upgrade, kind="primary")
+        self.btn_local_upgrade.pack(side="right")
+
         # ---------------- 数据目录 ----------------
         card = T.card(wrap)
         card.pack(fill="x")
@@ -385,6 +402,9 @@ class SettingsPage:
                                     justify="left", wraplength=820)
         self.backup_hint.pack(fill="x", padx=20, pady=(0, 12))
         self._update_backup_hint()
+
+    def on_local_upgrade(self):
+        return app_upgrade.upgrade_ui(self.app, self)
 
     def _render_security(self):
         for w in self.security_body.winfo_children():

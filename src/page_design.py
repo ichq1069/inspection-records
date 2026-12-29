@@ -224,6 +224,15 @@ class DesignPage:
         ink = T.COLORS["ink"]
         self.frame = tk.Frame(self.host, bg=bg)
         self.frame.pack(fill="both", expand=True)
+        self.view_mode = "list"
+        self._list_tree = None
+        if template_id is None or template_id == 0 or not self.templates:
+            self._build_list_view()
+            return
+        if not any(t["id"] == template_id for t in self.templates):
+            self._build_list_view()
+            return
+        self.view_mode = "editor"
         hdr = tk.Frame(self.frame, bg=bg)
         hdr.pack(fill="x", pady=(0, 14))
         left = tk.Frame(hdr, bg=bg)
@@ -232,6 +241,7 @@ class DesignPage:
         tk.Label(left, text="自定义字段、选项与默认值，保存后立即生效", bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
         act = tk.Frame(hdr, bg=bg)
         act.pack(side="right", anchor="n")
+        T.button(act, "← 表单列表", self.on_back_to_list, small=True).pack(side="left", padx=(0, 6))
         T.button(act, "新建模板", self.on_new_template, small=True).pack(side="left")
         T.button(act, "复制模板", self.on_duplicate_template, small=True).pack(side="left", padx=(5, 0))
         T.button(act, "导入模板包", self.on_import_template_package, small=True).pack(side="left", padx=(5, 0))
@@ -262,6 +272,226 @@ class DesignPage:
         self._build_workspace()
         self._render_all()
         self.app.set_guard(self._guard)
+
+    # ------------------------------------------------------------------ 表单列表页
+    def _build_list_view(self):
+        bg = T.COLORS["bg"]
+        ink = T.COLORS["ink"]
+        panel = T.COLORS["panel"]
+        self.draft = None
+        self.selected_id = None
+        self.dirty = False
+        self.tree = None
+        self._list_tree = None
+        try:
+            self.app.set_guard(None)
+        except Exception:
+            pass
+        hdr = tk.Frame(self.frame, bg=bg)
+        hdr.pack(fill="x", pady=(0, 14))
+        left = tk.Frame(hdr, bg=bg)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text="表单设计", bg=bg, fg=ink, font=T.f(18, True)).pack(anchor="w")
+        tk.Label(left, text="表单列表：搜索并选择要编辑的表单模板；表单较多时请使用列表页和搜索，不再依赖下拉框查找",
+                 bg=bg, fg=T.COLORS["ink3"], font=T.f(9)).pack(anchor="w", pady=(3, 0))
+        act = tk.Frame(hdr, bg=bg)
+        act.pack(side="right", anchor="n")
+        T.button(act, "新建模板", self.on_new_template, small=True).pack(side="left")
+        T.button(act, "导入模板包", self.on_import_template_package, small=True).pack(side="left", padx=(6, 0))
+        T.button(act, "刷新列表", self.on_refresh_list, small=True).pack(side="left", padx=(6, 0))
+        if not self.templates:
+            c = T.card(self.frame)
+            c.pack(fill="x")
+            box = tk.Frame(c, bg=panel)
+            box.pack(pady=34)
+            tk.Label(box, text="还没有表单模板", bg=panel, fg=T.COLORS["ink2"], font=T.f(11, True)).pack()
+            tk.Label(box, text="创建第一个表单模板，可以从空白开始，也可以直接使用内置的「通用检查记录」模板字段。",
+                     bg=panel, fg=T.COLORS["ink3"], font=T.f(9)).pack(pady=(4, 12))
+            T.button(box, "＋ 新建模板", self.on_new_template, kind="primary").pack()
+            return
+        # 搜索栏
+        scard = T.card(self.frame)
+        scard.pack(fill="x", pady=(0, 10))
+        sbar = tk.Frame(scard, bg=panel)
+        sbar.pack(fill="x", padx=14, pady=10)
+        tk.Label(sbar, text="搜索表单", bg=panel, fg=T.COLORS["ink3"], font=T.f(9, True)).pack(side="left")
+        self.list_search_var = tk.StringVar(value="")
+        self.list_search_entry = T.entry(sbar, textvariable=self.list_search_var, width=32)
+        self.list_search_entry.pack(side="left", padx=(8, 8), ipady=4)
+        T.button(sbar, "清除搜索", self.on_clear_list_search, small=True).pack(side="left")
+        self.list_count_label = tk.Label(sbar, text="", bg=panel, fg=T.COLORS["ink3"], font=T.f(9))
+        self.list_count_label.pack(side="right")
+        self.list_search_var.trace_add("write", lambda *a: self._refresh_list_rows())
+        # 表单列表
+        lcard = T.card(self.frame)
+        lcard.pack(fill="both", expand=True)
+        self._list_tree_frame, self._list_tree = T.make_tree(
+            lcard, ("name", "fields", "records", "quota", "published", "updated", "desc"),
+            ("表单名称", "字段数", "记录数", "单位配额", "队员端", "最近更新", "说明"),
+            widths=(250, 64, 64, 92, 96, 142, 250), height=14, selectmode="browse")
+        self._list_tree_frame.pack(fill="both", expand=True, padx=14, pady=(10, 8))
+        self._list_tree.bind("<<TreeviewSelect>>", lambda e: self._update_list_buttons())
+        self._list_tree.bind("<Double-1>", self.on_open_list_selected)
+        self._list_tree.bind("<Return>", self.on_open_list_selected)
+        btns = tk.Frame(lcard, bg=panel)
+        btns.pack(fill="x", padx=14, pady=(0, 12))
+        self.btn_list_open = T.button(btns, "打开设计", self.on_open_list_selected, kind="primary", small=True)
+        self.btn_list_open.pack(side="left")
+        self.btn_list_dup = T.button(btns, "复制模板", self.on_duplicate_list_template, small=True)
+        self.btn_list_dup.pack(side="left", padx=(6, 0))
+        self.btn_list_del = T.button(btns, "删除模板", self.on_delete_list_template, kind="danger_ghost", small=True)
+        self.btn_list_del.pack(side="left", padx=(6, 0))
+        tk.Label(btns, text="双击某一行或选中后点「打开设计」进入字段设计；支持按表单名称 / 说明搜索",
+                 bg=panel, fg=T.COLORS["ink4"], font=T.f(8)).pack(side="right")
+        self._refresh_list_rows()
+
+    def _refresh_list_rows(self):
+        tree = getattr(self, "_list_tree", None)
+        if tree is None:
+            return
+        q = ""
+        try:
+            q = str(self.list_search_var.get() or "").strip().lower()
+        except Exception:
+            pass
+        try:
+            self.app.refresh_templates()
+            self.templates = self.app.templates
+        except Exception:
+            pass
+        try:
+            import fill_store as _fs
+            pub_map = {}
+            for row in (_fs.list_forms_admin() or []):
+                try:
+                    if int(row.get("published") or 0):
+                        pub_map[int(row.get("template_id"))] = row
+                except Exception:
+                    continue
+        except Exception:
+            pub_map = {}
+        try:
+            tree.delete(*tree.get_children())
+        except Exception:
+            pass
+        shown = 0
+        for t in self.templates:
+            name = str(t.get("name") or "")
+            desc = str(t.get("description") or "")
+            if q and q not in name.lower() and q not in desc.lower():
+                continue
+            uq = t.get("unit_quota") or {}
+            quota_txt = "已启用" if uq.get("enabled") else "—"
+            pub = pub_map.get(int(t.get("id") or 0))
+            pub_txt = ("已发布 v%s" % pub.get("version")) if pub else "未发布"
+            vals = (name, len(t.get("fields") or []), int(t.get("record_count") or 0), quota_txt, pub_txt,
+                    str(t.get("updated_at") or "")[:16], desc or "—")
+            tree.insert("", "end", iid=str(t["id"]), values=vals)
+            shown += 1
+        try:
+            self.list_count_label.configure(text="共 %d 个表单（显示 %d 个）" % (len(self.templates), shown))
+        except Exception:
+            pass
+        self._update_list_buttons()
+
+    def _update_list_buttons(self):
+        tree = getattr(self, "_list_tree", None)
+        has = bool(tree is not None and tree.selection())
+        for btn in (getattr(self, "btn_list_open", None), getattr(self, "btn_list_dup", None), getattr(self, "btn_list_del", None)):
+            if btn is not None:
+                T.set_enabled(btn, has)
+
+    def _selected_list_template(self):
+        tree = getattr(self, "_list_tree", None)
+        sel = tree.selection() if tree is not None else ()
+        if not sel:
+            return None
+        try:
+            tid = int(sel[0])
+        except Exception:
+            return None
+        return next((t for t in self.templates if t["id"] == tid), None)
+
+    def on_clear_list_search(self):
+        try:
+            self.list_search_var.set("")
+        except Exception:
+            pass
+        return True
+
+    def on_refresh_list(self):
+        try:
+            self.app.refresh_templates()
+            self.templates = self.app.templates
+        except Exception:
+            pass
+        for w in self.frame.winfo_children():
+            w.destroy()
+        self._build_list_view()
+        return True
+
+    def on_back_to_list(self):
+        if self.draft is not None and self.dirty:
+            if not self._guard():
+                return None
+        self.dirty = False
+        self.app.show_page("design", _force=True)
+        return True
+
+    def on_open_list_selected(self, event=None):
+        tpl = self._selected_list_template()
+        if tpl is None:
+            T.show_warning(self.app.root, "提示", "请先在列表中选择一个表单模板。")
+            return None
+        return self._goto_template(tpl["id"])
+
+    def on_duplicate_list_template(self):
+        tpl = self._selected_list_template()
+        if tpl is None:
+            return None
+        try:
+            created = db.duplicate_template(tpl["id"])
+        except ValueError as e:
+            T.show_error(self.app.root, "复制失败", str(e))
+            return None
+        T.toast(self.app.root, "已复制为「%s」" % created["name"], "success")
+        self.on_refresh_list()
+        try:
+            if getattr(self, "_list_tree", None) is not None and self._list_tree.exists(str(created["id"])):
+                self._list_tree.selection_set(str(created["id"]))
+                self._list_tree.see(str(created["id"]))
+                self._update_list_buttons()
+        except Exception:
+            pass
+        return created
+
+    def on_delete_list_template(self):
+        tpl = self._selected_list_template()
+        if tpl is None:
+            return False
+        rc = int(tpl.get("record_count") or 0)
+        msg = "确定删除模板「%s」吗？\n" % (tpl.get("name") or "未命名模板")
+        if rc > 0:
+            msg += "该模板下的 %d 条记录（含回收站 / 待确认记录）会自动移入「归档」保存，避免直接永久删除；\n可在左侧「归档」页查看、搜索或导出。\n" % rc
+        else:
+            msg += "该模板暂无记录。\n"
+        msg += "模板本身删除后不可恢复，是否继续？"
+        if not T.ask_confirm(self.app.root, "删除模板（记录自动归档）", msg, danger=True):
+            return False
+        try:
+            del_res = db.delete_template(tpl["id"])
+        except ValueError as e:
+            T.show_error(self.app.root, "删除失败", str(e))
+            return False
+        if LAST_TID["id"] == tpl["id"]:
+            LAST_TID["id"] = 0
+        archived = int((del_res or {}).get("records_archived") or 0)
+        if archived > 0:
+            T.toast(self.app.root, "模板已删除，%d 条记录已移入归档" % archived, "success")
+        else:
+            T.toast(self.app.root, "模板已删除", "success")
+        self.on_refresh_list()
+        return True
 
     def _load_template(self, tid):
         t = next((x for x in self.templates if x["id"] == tid), self.templates[0])

@@ -919,6 +919,14 @@ def _parse_quick_arg(argv):
 
 
 def main():
+    if "--apply-upgrade" in sys.argv:
+        _idx = sys.argv.index("--apply-upgrade")
+        _plan = sys.argv[_idx + 1] if len(sys.argv) > _idx + 1 else ""
+        try:
+            import app_upgrade
+            sys.exit(app_upgrade.run_apply_upgrade(_plan))
+        except Exception:
+            sys.exit(1)
     if "--selftest" in sys.argv:
         idx = sys.argv.index("--selftest")
         out = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "selftest.json")

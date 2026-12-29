@@ -3639,6 +3639,132 @@ def run_selftest(outfile, app_cls=None):
         assert T.wheel_delta(_wew) == -120.0 and T.wheel_delta(_weu) == 120.0, "wheel delta mousewheel"
         result["checks"].append("wheel_scroll")
 
+        # 12.11) 本地离线升级：升级包校验 / 版本规则 / UOS 文件应用与备份 / Windows 更新计划与实际替换
+        import app_upgrade as _au
+        import hashlib as _hashlib
+        import zipfile as _zipf
+        _up_ts = int(time.time() * 1000)
+        _utmp = _tempfile.gettempdir()
+        assert _au.version_tuple("v2.2.24") == (2, 2, 24) and _au.version_tuple("2.2.9") < _au.version_tuple("2.2.24"), "upgrade version tuple"
+        def _mk_up_zip(_zp, _plat, _files, _ver="99.0.0", _minver="", _notes="自检升级包"):
+            _fm = [{"path": _rel, "size": len(_data), "sha256": _hashlib.sha256(_data).hexdigest()} for _rel, _data in _files.items()]
+            _man = {"kind": "inspection-records-upgrade", "schema": 1, "app": "inspection-records",
+                    "version": _ver, "platform": _plat, "min_version": _minver, "notes": _notes, "files": _fm}
+            with _zipf.ZipFile(_zp, "w") as _zf:
+                _zf.writestr("upgrade.json", _json.dumps(_man, ensure_ascii=False))
+                for _rel, _data in _files.items():
+                    _zf.writestr("payload/" + _rel, _data)
+        _up_root = os.path.join(_utmp, "selftest_uos_up_%d" % _up_ts)
+        os.makedirs(os.path.join(_up_root, "src"), exist_ok=True)
+        with open(os.path.join(_up_root, "src", "old.py"), "w", encoding="utf-8") as _fh:
+            _fh.write("OLD")
+        with open(os.path.join(_up_root, "start_uos.sh"), "w", encoding="utf-8") as _fh:
+            _fh.write("#!/usr/bin/env bash\necho old\n")
+        cleanup_dirs.append(_up_root)
+        _up_zip_uos = os.path.join(_utmp, "selftest_up_uos_%d.zip" % _up_ts)
+        cleanup_files.append(_up_zip_uos)
+        _mk_up_zip(_up_zip_uos, "uos", {
+            "src/old.py": b"NEW",
+            "src/new.py": b"NEWFILE",
+            "start_uos.sh": b"#!/usr/bin/env bash\necho new\n",
+        })
+        _up_info = _au.inspect_package(_up_zip_uos, current_version=db.APP_VERSION, platform_name="uos")
+        assert _up_info["version"] == "99.0.0" and _up_info["platform"] == "uos" and len(_up_info["files"]) == 3, "upgrade inspect uos"
+        try:
+            _au.inspect_package(_up_zip_uos, current_version=db.APP_VERSION, platform_name="win")
+            raise AssertionError("upgrade platform mismatch not rejected")
+        except _au.UpgradeError:
+            pass
+        for _curv, _frag in (("99.0.0", "无需"), ("100.0.0", "低于")):
+            try:
+                _au.inspect_package(_up_zip_uos, current_version=_curv, platform_name="uos")
+                raise AssertionError("upgrade version check not rejected: " + _curv)
+            except _au.UpgradeError as _ue:
+                assert _frag in str(_ue), str(_ue)
+        _up_zip_min = os.path.join(_utmp, "selftest_up_min_%d.zip" % _up_ts)
+        cleanup_files.append(_up_zip_min)
+        _mk_up_zip(_up_zip_min, "uos", {"src/old.py": b"NEW"}, _minver="98.0.0")
+        try:
+            _au.inspect_package(_up_zip_min, current_version=db.APP_VERSION, platform_name="uos")
+            raise AssertionError("upgrade min_version gate not rejected")
+        except _au.UpgradeError as _ue:
+            assert "不低于" in str(_ue), str(_ue)
+        assert _au.inspect_package(_up_zip_min, current_version="98.0.0", platform_name="uos")["version"] == "99.0.0", "upgrade min_version accept"
+        try:
+            _au._safe_rel("../evil")
+            raise AssertionError("upgrade unsafe path not rejected")
+        except _au.UpgradeError:
+            pass
+        _up_work = os.path.join(_utmp, "selftest_uos_up_work_%d" % _up_ts)
+        cleanup_dirs.append(_up_work)
+        _up_res = _au.apply_uos_package(_up_zip_uos, _up_info, app_root=_up_root, work_dir=_up_work)
+        assert open(os.path.join(_up_root, "src", "old.py"), "r", encoding="utf-8").read() == "NEW", "upgrade uos apply old"
+        assert open(os.path.join(_up_root, "src", "new.py"), "r", encoding="utf-8").read() == "NEWFILE", "upgrade uos apply new"
+        assert "echo new" in open(os.path.join(_up_root, "start_uos.sh"), "r", encoding="utf-8").read(), "upgrade uos apply script"
+        assert os.path.isfile(_up_res.get("backup_db") or "") and os.path.isfile(os.path.join(_up_work, "files_backup", "src", "old.py")), "upgrade uos backup"
+        assert _up_res.get("restart_script", "").replace("\\", "/").endswith("/start_uos.sh"), "upgrade uos restart script"
+        # Windows 更新计划 + 辅助进程替换（用假 exe 文件测试，不实际运行 exe）
+        _up_win_tgt = os.path.join(_utmp, "selftest_win_target_%d.exe" % _up_ts)
+        _up_win_upd = os.path.join(_utmp, "selftest_win_updater_%d.exe" % _up_ts)
+        cleanup_files.extend([_up_win_tgt, _up_win_upd])
+        with open(_up_win_tgt, "wb") as _fh:
+            _fh.write(b"OLDEXE")
+        with open(_up_win_upd, "wb") as _fh:
+            _fh.write(b"UPDATER")
+        _up_zip_win = os.path.join(_utmp, "selftest_up_win_%d.zip" % _up_ts)
+        cleanup_files.append(_up_zip_win)
+        _mk_up_zip(_up_zip_win, "win", {"检查记录管理.exe": b"NEWEXE"})
+        _up_wi = _au.inspect_package(_up_zip_win, current_version=db.APP_VERSION, platform_name="win")
+        _up_wwork = os.path.join(_utmp, "selftest_win_up_work_%d" % _up_ts)
+        cleanup_dirs.append(_up_wwork)
+        _up_prep = _au.prepare_windows_update(_up_zip_win, _up_wi, target_exe=_up_win_tgt, updater_source=_up_win_upd,
+                                               work_dir=_up_wwork, wait_pid=0, restart=False)
+        assert open(_up_prep["new_exe"], "rb").read() == b"NEWEXE" and open(_up_prep["updater"], "rb").read() == b"UPDATER", "upgrade win prepare"
+        assert os.path.isfile(_up_prep.get("backup_db") or ""), "upgrade win db backup"
+        assert _au.run_apply_upgrade(_up_prep["plan"]) == 0, "upgrade win apply exit"
+        assert open(_up_win_tgt, "rb").read() == b"NEWEXE", "upgrade win target replaced"
+        assert open(_up_prep["backup_exe"], "rb").read() == b"OLDEXE", "upgrade win old exe backed up"
+        assert "升级完成" in open(_up_prep["plan_data"]["log"], "r", encoding="utf-8").read(), "upgrade win log"
+        import page_settings as _ps_mod
+        assert hasattr(_ps_mod.SettingsPage, "on_local_upgrade"), "upgrade settings entry"
+        result["checks"].append("local_upgrade")
+
+        # 12.12) 表单设计列表页 + UOS .desktop 快捷方式文本
+        app.show_page("design", _force=True)
+        root.update()
+        _dp = app.current_obj
+        assert getattr(_dp, "view_mode", "") == "list" and getattr(_dp, "_list_tree", None) is not None, "design list view"
+        _dp_all = _dp._list_tree.get_children()
+        assert len(_dp_all) == len(app.templates), "design list rows: %d != %d" % (len(_dp_all), len(app.templates))
+        _dp.list_search_var.set(str(app.templates[0]["name"]))
+        root.update()
+        assert len(_dp._list_tree.get_children()) >= 1, "design list search"
+        _dp.on_clear_list_search()
+        root.update()
+        _dp_iid = _dp._list_tree.get_children()[0]
+        _dp_tid = int(_dp_iid)
+        _dp._list_tree.selection_set(_dp_iid)
+        root.update()
+        _dp.on_open_list_selected()
+        root.update()
+        _dp2 = app.current_obj
+        assert getattr(_dp2, "view_mode", "") == "editor" and _dp2.draft.get("id") == _dp_tid, "design open from list"
+        _dp2.on_back_to_list()
+        root.update()
+        assert getattr(app.current_obj, "view_mode", "") == "list", "design back to list"
+        import quick_access as _qa_mod
+        _dicon = os.path.join(_tempfile.gettempdir(), "selftest_desktop_icon_%d.png" % _up_ts)
+        with open(_dicon, "wb") as _dh:
+            _dh.write(b"PNG")
+        cleanup_files.append(_dicon)
+        _dtxt = _qa_mod.build_desktop_entry("/tmp/测试表单.desktop", "/usr/bin/bash",
+                                            '"/opt/app/start_uos.sh" --quick-form 3', "/opt/app",
+                                            _dicon, "测试说明")
+        assert "[Desktop Entry]" in _dtxt and "Exec=/usr/bin/bash" in _dtxt and "--quick-form 3" in _dtxt, "desktop entry exec"
+        assert "Name=测试表单" in _dtxt and "Path=/opt/app" in _dtxt and ("Icon=" + _dicon) in _dtxt, "desktop entry fields: %s" % _dtxt
+        result["checks"].append("design_list_page")
+        result["checks"].append("desktop_shortcut_linux")
+
         # 13) 托盘与全局快捷键模块可用性（不实际创建托盘图标，避免自检残留）
         import tray_hotkeys as _tray
         assert _tray.available() and callable(_tray.TrayHotkeys), "tray module"

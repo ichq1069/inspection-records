@@ -3,6 +3,8 @@
 import ctypes
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tkinter as tk
 from tkinter import filedialog
@@ -131,12 +133,53 @@ def _known_folder(csidl, fallback):
         return ""
 
 
+def _is_windows():
+    return sys.platform.startswith("win")
+
+
+def _linux_user_dir(kind, fallback_names):
+    home = os.path.expanduser("~")
+    exe = shutil.which("xdg-user-dir")
+    if exe:
+        try:
+            p = subprocess.check_output([exe, kind], stderr=subprocess.DEVNULL, timeout=4).decode("utf-8", "replace").strip()
+            if p and os.path.abspath(p) != os.path.abspath(home):
+                return p
+        except Exception:
+            pass
+    cfg = os.path.join(home, ".config", "user-dirs.dirs")
+    key = "XDG_%s_DIR" % kind
+    if os.path.isfile(cfg):
+        try:
+            with open(cfg, "r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    s = ln.strip()
+                    if s.startswith(key + "="):
+                        val = s.split("=", 1)[1].strip().strip('"')
+                        val = val.replace("$HOME", home)
+                        if val and os.path.abspath(val) != os.path.abspath(home):
+                            return val
+        except Exception:
+            pass
+    for nm in fallback_names:
+        p = os.path.join(home, nm)
+        if os.path.isdir(p):
+            return p
+    return os.path.join(home, fallback_names[0] if fallback_names else "Desktop")
+
+
 def desktop_dir():
+    if not _is_windows():
+        return _linux_user_dir("DESKTOP", ("桌面", "Desktop"))
     return _known_folder(CSIDL_DESKTOPDIRECTORY,
                          lambda: os.path.join(os.environ.get("USERPROFILE") or os.path.expanduser("~"), "Desktop"))
 
 
 def programs_dir():
+    if not _is_windows():
+        p = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+        os.makedirs(p, exist_ok=True)
+        return p
     return _known_folder(CSIDL_PROGRAMS,
                          lambda: os.path.join(os.environ.get("APPDATA") or "", "Microsoft", "Windows", "Start Menu", "Programs"))
 
@@ -172,10 +215,63 @@ def _release(ptr):
         pass
 
 
+def _desktop_exec_token(s):
+    s = str(s or "")
+    if re.match(r"^[A-Za-z0-9_./+:@=%-]+$", s):
+        return s.replace("%", "%%")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$").replace("%", "%%") + '"'
+
+
+def build_desktop_entry(path, target, arguments="", working_dir="", icon_path="", description="", name=None):
+    """生成 Linux / UOS 可用的 .desktop 快捷方式文本。"""
+    nm = str(name or os.path.splitext(os.path.basename(str(path or "")))[0] or "检查记录管理").replace("\n", " ").strip()
+    exec_line = _desktop_exec_token(target)
+    args = str(arguments or "").strip()
+    if args:
+        exec_line += " " + args
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.0",
+        "Name=" + nm,
+        "Comment=" + str(description or "检查记录管理").replace("\n", " "),
+        "Exec=" + exec_line,
+        "Terminal=false",
+        "Categories=Office;Utility;",
+        "StartupNotify=true",
+    ]
+    if working_dir:
+        lines.append("Path=" + str(working_dir))
+    if icon_path and os.path.isfile(str(icon_path)):
+        lines.append("Icon=" + str(icon_path))
+    return "\n".join(lines) + "\n"
+
+
 def create_lnk(path, target, arguments="", working_dir="", icon_path="", icon_index=0, description=""):
-    """用 Windows 自带 COM 接口（IShellLinkW + IPersistFile）创建 .lnk 快捷方式，无需第三方库。"""
-    if not sys.platform.startswith("win"):
-        raise OSError("仅支持 Windows")
+    """创建快捷方式：Windows 使用自带 COM 接口生成 .lnk；Linux / UOS 生成可执行 .desktop 文件。"""
+    if not _is_windows():
+        if not str(path).lower().endswith(".desktop"):
+            path = str(path) + ".desktop"
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        text = build_desktop_entry(path, target, arguments=arguments, working_dir=working_dir,
+                                   icon_path=icon_path, description=description)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.chmod(path, 0o755)
+        except Exception:
+            pass
+        # 尽量把桌面启动器标记为可信（没有 gio / 元数据不支持时忽略）
+        gio = shutil.which("gio")
+        if gio:
+            try:
+                subprocess.run([gio, "set", path, "metadata::trusted", "true"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+            except Exception:
+                pass
+        return path
     if not path.lower().endswith(".lnk"):
         path = path + ".lnk"
     parent = os.path.dirname(os.path.abspath(path))
@@ -233,6 +329,19 @@ def shortcut_target(template_id):
         return exe, "--quick-form %d" % int(template_id), os.path.dirname(exe), exe
     here = os.path.dirname(os.path.abspath(__file__))
     main_py = os.path.join(here, "main.py")
+    if not _is_windows():
+        root = os.path.dirname(here)
+        start_sh = os.path.join(root, "start_uos.sh")
+        icon = os.path.join(here, "app.png")
+        if not os.path.isfile(icon):
+            icon = os.path.join(root, "assets", "icon.png")
+        if not os.path.isfile(icon):
+            icon = os.path.join(here, "app.ico")
+        if os.path.isfile(start_sh):
+            bash = shutil.which("bash") or "/bin/bash"
+            return bash, '"%s" --quick-form %d' % (start_sh, int(template_id)), root, icon
+        target = os.path.abspath(sys.executable)
+        return target, '"%s" --quick-form %d' % (main_py, int(template_id)), here, icon
     icon = os.path.join(here, "app.ico")
     target = os.path.abspath(sys.executable)
     args = '"%s" --quick-form %d' % (main_py, int(template_id))
@@ -252,20 +361,26 @@ def shortcut_filename(template_name=None, custom_name=None):
     else:
         base = "检查记录管理"
     base = _safe_filename(base)
-    if base.lower().endswith(".lnk"):
-        base = base[:-4]
-    return base + ".lnk"
+    for _ext in (".lnk", ".desktop"):
+        if base.lower().endswith(_ext):
+            base = base[:-len(_ext)]
+    return base + (".lnk" if _is_windows() else ".desktop")
 
 
 def create_template_shortcut(template_id, template_name, filename=None, directory=None):
-    """创建直接打开指定表单录入窗口的快捷方式，返回 .lnk 完整路径。"""
+    """创建直接打开指定表单录入窗口的快捷方式，返回快捷方式完整路径（Windows .lnk / UOS .desktop）。"""
     target_dir = directory or desktop_dir()
     if not target_dir:
         raise ValueError("无法确定快捷方式保存位置")
+    _ext = ".lnk" if _is_windows() else ".desktop"
     if filename is None:
         filename = shortcut_filename(template_name)
-    elif not filename.lower().endswith(".lnk"):
-        filename = _safe_filename(filename) + ".lnk"
+    else:
+        _low = filename.lower()
+        if not _low.endswith(_ext):
+            if _low.endswith(".lnk") or _low.endswith(".desktop"):
+                filename = filename[:-len(os.path.splitext(filename)[1])]
+            filename = _safe_filename(filename) + _ext
     path = os.path.join(target_dir, filename)
     target, args, workdir, icon = shortcut_target(template_id)
     create_lnk(path, target, arguments=args, working_dir=workdir, icon_path=icon,
@@ -374,7 +489,8 @@ class QuickAccessDialog:
         row3.pack(fill="x", pady=(10, 0))
         tk.Label(row3, text="创建到", bg=panel, fg=T.COLORS["ink2"], font=T.f(9)).pack(side="left")
         self.loc_var = tk.StringVar(value="desktop")
-        for val, text in (("desktop", "桌面"), ("start_menu", "开始菜单"), ("custom", "指定文件夹…")):
+        _loc_opts = (("desktop", "桌面"), ("start_menu", "开始菜单" if _is_windows() else "应用菜单"), ("custom", "指定文件夹…"))
+        for val, text in _loc_opts:
             tk.Radiobutton(row3, text=text, value=val, variable=self.loc_var, bg=panel, activebackground=panel,
                            selectcolor="#ffffff", font=T.f(9), anchor="w", highlightthickness=0, bd=0,
                            cursor="hand2").pack(side="left", padx=(8, 0))
@@ -569,7 +685,10 @@ class QuickAccessDialog:
             T.show_error(self.win, "创建快捷方式失败", "无法创建快捷方式：%s" % e)
             return None
         self.last_shortcut = saved
-        self.shortcut_hint.configure(text="已创建：%s\n双击该快捷方式即可直接打开「%s」的录入窗口。" % (saved, tpl["name"]), fg=T.COLORS["success"])
+        _hint = "已创建：%s\n双击该快捷方式即可直接打开「%s」的录入窗口。" % (saved, tpl["name"])
+        if not _is_windows():
+            _hint += "\n如桌面提示「未信任的启动器」或不显示图标，右键该文件选择「允许启动」即可（文件已设置可执行权限）。"
+        self.shortcut_hint.configure(text=_hint, fg=T.COLORS["success"])
         T.toast(self.app.root, "已创建快捷方式：%s" % os.path.basename(saved), "success")
         return saved
 
